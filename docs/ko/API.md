@@ -619,7 +619,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/config/client-identity/check
@@ -632,7 +632,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.7.25","latestCliVersion":"3.3.0","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.7.25","latestCliVersion":"3.10.2","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
 ```
 
 ### PUT /api/admin/config/client-identity
@@ -644,11 +644,11 @@ PUT /api/admin/config/client-identity
 Authorization: Bearer <adminApiKey>
 Content-Type: application/json
 
-{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"cli"}
 ```
 
 ```json
-{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/credentials
@@ -708,7 +708,7 @@ curl http://localhost:8080/api/admin/credentials \
 > - 기존 IDE 클라이언트 버전이 업스트림에서 중단되어 업그레이드가 필수입니다. 기본값은 IDE `1.7.25`, Node `24.22.1`, 대화 SDK `1.0.44`입니다. `config.json`에 `"kiroVersion": "0.11.107"`을 명시했다면 수정하거나 삭제하세요.
 > - Social / Builder ID는 시작 시 기본 `profileArn`을 오프라인으로 채웁니다. 기업 IAM Identity Center에 없으면 `ListAvailableProfiles`로 조회해 1개면 사용, 여러 개면 경고 후 첫 번째 사용, 0개면 설정 오류를 반환합니다. 결과는 자격 증명에 저장되며 관리자가 직접 설정할 수 있습니다.
 > - 지원되지 않는 클라이언트 버전은 전역 오류입니다. 재시도·계정 전환·실패 기록 없이 프로토콜별 형식으로 400을 반환하고, error 로그에 기록하며 이번 실행의 최근 시각을 패널에 표시합니다. `profileArn`이 없거나 무효이거나 조회되지 않으면 해당 계정만의 문제로 보고 실패로 기록하지 않은 채 다음 계정으로 재시도하며, 모든 계정이 실패할 때만 400을 반환합니다. 「조회 결과 없음」은 10분, 조회 네트워크 실패는 30초 동안 재사용하고(계정을 수정하면 무효화), 조회 중 401/403이 오면 먼저 토큰을 강제 갱신한 뒤 한 번 더 조회합니다.
-> - 선택적 CLI 식별 엔드포인트의 기본값은 `ide`입니다. `cli`에서는 대화·웹 검색·모델 목록·잔액이 공식 CLI 3.3.0과 같은 방식으로 새 서비스를 사용합니다(잔액은 `management.{region}.kiro.dev`에 `POST /?origin=KIRO_CLI&isEmailRequired=false`, 본문에 `profileArn`). 요청 헤더에는 `x-amz-user-agent`와 `x-amzn-kiro-attempt`가 포함되며 토큰 갱신은 그대로입니다. 실제 계정으로 대화·모델 목록·잔액을 검증했습니다.
+> - 선택적 CLI 식별 엔드포인트의 기본값은 `ide`입니다. `cli`에서는 대화·웹 검색·모델 목록·잔액이 공식 CLI 3.10.2과 같은 방식으로 새 서비스를 사용합니다(잔액은 `management.{region}.kiro.dev`에 `POST /?origin=KIRO_CLI&isEmailRequired=false`, 본문에 `profileArn`). 요청 헤더에는 `x-amz-user-agent`와 `x-amzn-kiro-attempt`가 포함되며 토큰 갱신은 그대로입니다. 실제 계정으로 대화·모델 목록·잔액을 검증했습니다.
 > - 관리 패널에서 공식 IDE / CLI 최신 버전 확인, 구버전 강조, 식별 설정 저장이 가능하며 재시작 후 적용됩니다. API는 실행 중인 값과 재시작 대기 중인 저장값(`saved`, `restartRequired`)을 함께 반환하고, 패널은 저장값을 편집해 바뀐 항목만 전송합니다. IDE 버전만 바꿔서는 서비스가 전환되지 않습니다.
 >
 > **v0.19.0: 스트리밍 재시도, 계정 상태와 사용량 기록**

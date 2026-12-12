@@ -112,7 +112,7 @@ impl Default for Config {
             credentials_path: "credentials.json".into(),
             kiro_version: "1.7.25".into(),
             upstream_endpoint: "ide-runtime".into(),
-            kiro_cli_version: "3.3.0".into(),
+            kiro_cli_version: "3.10.2".into(),
             system_version: "win32#10.0.22631".into(),
             node_version: "24.22.1".into(),
             machine_id: None,
@@ -406,7 +406,7 @@ mod tests {
         // 不写该字段 → 取默认身份(官方 IDE 1.4.x 默认的新服务地址)。
         let old: Config = serde_json::from_str(r#"{"kiroVersion":"1.2.3"}"#).unwrap();
         assert_eq!(old.upstream_endpoint, "ide-runtime");
-        assert_eq!(old.kiro_cli_version, "3.3.0");
+        assert_eq!(old.kiro_cli_version, "3.10.2");
         let cli: Config =
             serde_json::from_str(r#"{"upstreamEndpoint":"cli","kiroCliVersion":"4.5.6"}"#).unwrap();
         assert_eq!(cli.upstream_endpoint, "cli");

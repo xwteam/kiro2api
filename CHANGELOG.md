@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-12-12
+
+### Changed
+
+- **CLI 客户端身份升级至官方 3.10.2。** 默认 `kiroCliVersion` 从 `3.3.0` 升到 `3.10.2`,对齐官方 Kiro CLI 当前版本。基于官方 3.10.2 安装包取证:端点(`runtime`/`management.{region}.kiro.dev`)、调用风格(`x-amz-target` RPC、`AmazonCodeWhispererStreamingService.GenerateAssistantResponse`)、UA 结构(`…app/AmazonQ-For-CLI md/appVersion-<版本>`)、`origin`(`KIRO_CLI`)均未变,仅版本号变化(底层 crate 虽重构为 chat-cli-v2,但上游请求指纹不变)。用真实 social 账号以 CLI 身份实测对话、模型列表、余额、联网搜索四条调用均 200。CLI 为可选兜底身份,默认仍为 `ide-runtime`;未显式设 `kiroCliVersion` 的部署升级后自动用 `3.10.2`。
+
 ## [0.22.0] - 2026-12-12
 
 ### Changed

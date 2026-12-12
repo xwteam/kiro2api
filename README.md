@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.22.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.0-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -58,6 +58,7 @@
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-12-12 | v0.23.0 - 🎯 **CLI 客户端身份升级至官方 3.10.2**。默认 `kiroCliVersion` `3.3.0` → `3.10.2`,对齐官方 Kiro CLI;端点/调用风格(x-amz-target RPC)/UA 结构/origin 均不变,仅版本号(底层重构为 chat-cli-v2 不影响请求指纹)。已用真实 social 账号以 CLI 身份实测四条调用 200。CLI 为可选兜底,默认仍 ide-runtime。 |
 | 2026-12-12 | v0.22.0 - 🎯 **IDE 客户端身份升级至官方 1.7.25**。默认 IDE 版本 `1.4.178` → `1.7.25`、内置 agent 运行时(KAS) `0.66.102-hotfix.1` → `0.66.164`,对齐官方 Kiro IDE 当前形态;端点、路由、请求体结构不变,CLI 身份与 Node 版本不变。对话/模型列表/余额/联网搜索四条调用已真机验证。 |
 | 2026-11-15 | v0.21.0 - 🎯 **新增「IDE 新地址」身份并设为默认**。官方 IDE 1.4.x 默认已改走新服务 `runtime`/`management.kiro.dev`;`upstreamEndpoint` 现为 `ide`(旧地址兜底)/`ide-runtime`(默认)/`cli`(官方 CLI)。四条调用均真机验证;升级后未显式配置的部署自动从已停用的旧地址切到新服务。 |
 | 2026-11-15 | v0.20.0 - 🛠️ **旧客户端版本已被上游停用，必须升级至本版本**。① 默认 IDE 版本改为 1.4.178；若配置中显式设置 `kiroVersion` 为 `0.11.107`，请修改或删除。② 自动补齐并保存 `profileArn`；版本被停用、profile 配置错误都不罚账号，profile 有问题的账号会换号再试。③ 可选 CLI 端点，管理面板支持查询官方版本和修改客户端身份，重启生效。 |
@@ -495,13 +496,13 @@ resp = client.chat.completions.create(
   "logCapacity": 5000,
   "kiroVersion": "1.7.25",
   "upstreamEndpoint": "ide",
-  "kiroCliVersion": "3.3.0",
+  "kiroCliVersion": "3.10.2",
   "systemVersion": "win32#10.0.22631",
   "nodeVersion": "24.22.1"
 }
 ```
 
-`upstreamEndpoint` 可设为 `ide`（默认）或 `cli`；`kiroCliVersion` 默认 `3.3.0`。仅更新 IDE 版本号不会切换服务，使用新服务须选择 CLI。凭据文件可选 `provider`（`social`、`builder_id`、`idc`、`api_key`）、`profileArn` 和账号级 `endpoint`（`ide` / `cli`，覆盖全局设置）。
+`upstreamEndpoint` 可设为 `ide`（默认）或 `cli`；`kiroCliVersion` 默认 `3.10.2`。仅更新 IDE 版本号不会切换服务，使用新服务须选择 CLI。凭据文件可选 `provider`（`social`、`builder_id`、`idc`、`api_key`）、`profileArn` 和账号级 `endpoint`（`ide` / `cli`，覆盖全局设置）。
 
 - `logCapacity`：实时日志环形缓冲条数，`>0` 启用日志捕获（管理面板日志页回放/SSE），`0` 关闭（日志端点返回 503）；默认 `5000`。
 - `kiroVersion`/`systemVersion`/`nodeVersion`：伪装 UA 版本号，从配置注入。

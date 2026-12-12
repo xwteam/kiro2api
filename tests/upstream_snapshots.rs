@@ -82,7 +82,7 @@ async fn snapshot(identity: &str, operation: &str) {
         node_version: "24.22.1".into(),
         system_version: "win32#10.0.22631".into(),
         upstream_endpoint: identity.into(),
-        kiro_cli_version: "3.3.0".into(),
+        kiro_cli_version: "3.10.2".into(),
         ..Default::default()
     };
     let imp = provider::Impersonation::for_credential(&c, &cfg);

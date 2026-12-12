@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.22.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.0-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -61,6 +61,7 @@
 
 | 日付 | 更新内容 |
 |------|----------|
+| 2026-12-12 | v0.23.0 - 🎯 **CLI クライアント識別を公式 3.10.2 に更新**。既定 `kiroCliVersion` `3.3.0` → `3.10.2`、公式 Kiro CLI に対応;エンドポイント・呼び出し方式(x-amz-target RPC)・UA 構造・origin は不変、版本番号のみ(基盤 crate は chat-cli-v2 へ再構成されたがリクエスト指紋は不変)。実 social アカウントで CLI 識別の 4 呼び出しを 200 検証済み。CLI は任意の予備で既定は ide-runtime のまま。 |
 | 2026-12-12 | v0.22.0 - 🎯 **IDE クライアント識別を公式 1.7.25 に更新**。既定 IDE バージョン `1.4.178` → `1.7.25`、内蔵 agent ランタイム(KAS) `0.66.102-hotfix.1` → `0.66.164`。公式 Kiro IDE の現行形態に合わせました;エンドポイント・ルート・リクエストボディ構造は不変、CLI 識別と Node バージョンも不変。対話/モデル一覧/残高/Web 検索の 4 呼び出しを実アカウントで検証済み。 |
 | 2026-11-15 | v0.21.0 - 🎯 **「IDE 新接続先」識別を追加し既定に**。公式 IDE 1.4.x は既定で新サービス `runtime`/`management.kiro.dev` を使用。`upstreamEndpoint` は `ide`(旧ホスト・予備)/`ide-runtime`(既定)/`cli`(公式 CLI)。4 つの呼び出しを実アカウントで確認。未設定の環境は更新後、停止済みの旧ホストから自動的に切り替わります。 |
 | 2026-11-15 | v0.20.0 - 🛠️ **旧クライアントバージョンは上流で無効化されたため、この版への更新が必須です**。① IDE の既定値は 1.4.178。`kiroVersion` に `0.11.107` を明示している場合は変更または削除してください。② `profileArn` を自動補完・保存します。バージョン無効化や profile の設定エラーでアカウントにペナルティは科さず、profile に問題のあるアカウントは次のアカウントで再試行します。③ CLI 端点を選択可能。管理画面で公式バージョンの確認とクライアント識別情報の変更ができ、再起動後に反映されます。 |
@@ -448,13 +449,13 @@ resp = client.chat.completions.create(
   "logCapacity": 5000,
   "kiroVersion": "1.7.25",
   "upstreamEndpoint": "ide",
-  "kiroCliVersion": "3.3.0",
+  "kiroCliVersion": "3.10.2",
   "systemVersion": "win32#10.0.22631",
   "nodeVersion": "24.22.1"
 }
 ```
 
-`upstreamEndpoint` は `ide`（既定）または `cli`、`kiroCliVersion` の既定値は `3.3.0` です。IDE のバージョン変更だけではサービスは切り替わらず、新サービスには CLI を選択します。認証情報ファイルには任意で `provider`（`social`、`builder_id`、`idc`、`api_key`）、`profileArn`、アカウント単位の `endpoint`（`ide` / `cli`、全体設定を上書き）を指定できます。
+`upstreamEndpoint` は `ide`（既定）または `cli`、`kiroCliVersion` の既定値は `3.10.2` です。IDE のバージョン変更だけではサービスは切り替わらず、新サービスには CLI を選択します。認証情報ファイルには任意で `provider`（`social`、`builder_id`、`idc`、`api_key`）、`profileArn`、アカウント単位の `endpoint`（`ide` / `cli`、全体設定を上書き）を指定できます。
 
 - `logCapacity`：リアルタイムログのリングバッファ件数、`>0` でログキャプチャを有効化（管理パネルのログページで再生/SSE）、`0` で無効化（ログエンドポイントは 503 を返却）；既定 `5000`。
 - `kiroVersion`/`systemVersion`/`nodeVersion`：偽装 UA のバージョン番号、設定から注入。

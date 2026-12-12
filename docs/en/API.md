@@ -596,7 +596,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/config/client-identity/check
@@ -609,7 +609,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.7.25","latestCliVersion":"3.3.0","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.7.25","latestCliVersion":"3.10.2","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
 ```
 
 ### PUT /api/admin/config/client-identity
@@ -621,11 +621,11 @@ PUT /api/admin/config/client-identity
 Authorization: Bearer <adminApiKey>
 Content-Type: application/json
 
-{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"cli"}
 ```
 
 ```json
-{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.10.2","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/credentials
@@ -685,7 +685,7 @@ curl http://localhost:8080/api/admin/credentials \
 > - The old IDE client version is disabled upstream; upgrading is required. Defaults are IDE `1.7.25`, Node `24.22.1` and conversation SDK `1.0.44`. Change or remove an explicit `"kiroVersion": "0.11.107"` in `config.json` or requests remain rejected.
 > - Social and Builder ID receive the default `profileArn` offline at startup. Missing enterprise IAM Identity Center profiles are looked up with `ListAvailableProfiles`: use the sole result, warn and use the first of several, or report a configuration error for none. The result is persisted; administrators can set it manually.
 > - An unsupported client version is a global error: no retries, no account switching, no failure penalty; 400 is returned in the protocol-native error shape, logged at error level, and the panel shows the latest occurrence in this run. A missing, invalid or undiscoverable `profileArn` only concerns the current account: it is not penalized, the request moves on to the next account, and 400 is returned only when every account fails. A "no profile found" result is cached for 10 minutes and a failed lookup backs off for 30 seconds (both reset when the account is edited); a 401/403 during lookup forces a token refresh and one retry first.
-> - The optional CLI identity endpoint is off by default (`ide`). With `cli`, conversations, web search, model listings and balance follow official CLI 3.3.0 on the new services (balance is `POST /?origin=KIRO_CLI&isEmailRequired=false` on `management.{region}.kiro.dev` with `profileArn` in the body), and requests carry `x-amz-user-agent` and `x-amzn-kiro-attempt`. Token refresh is unchanged. Conversation, model listing and balance were verified with real accounts.
+> - The optional CLI identity endpoint is off by default (`ide`). With `cli`, conversations, web search, model listings and balance follow official CLI 3.10.2 on the new services (balance is `POST /?origin=KIRO_CLI&isEmailRequired=false` on `management.{region}.kiro.dev` with `profileArn` in the body), and requests carry `x-amz-user-agent` and `x-amzn-kiro-attempt`. Token refresh is unchanged. Conversation, model listing and balance were verified with real accounts.
 > - The panel checks current official IDE / CLI versions, highlights outdated versions and saves identity settings for the next restart. The API returns both the running values and the saved values pending restart (`saved`, `restartRequired`); the panel edits the saved values and submits only changed fields. Changing only the IDE version does not switch services.
 >
 > **v0.19.0: streaming retries, account status and usage records**

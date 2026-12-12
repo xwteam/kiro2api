@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.22.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.0-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -58,6 +58,7 @@
 
 | 날짜 | 업데이트 내용 |
 |------|----------|
+| 2026-12-12 | v0.23.0 - 🎯 **CLI 클라이언트 식별을 공식 3.10.2로 업그레이드**. 기본 `kiroCliVersion` `3.3.0` → `3.10.2`, 공식 Kiro CLI에 맞춤; 엔드포인트·호출 방식(x-amz-target RPC)·UA 구조·origin 불변, 버전 번호만(기반 crate는 chat-cli-v2로 리팩터링됐지만 요청 지문은 불변). 실제 social 계정으로 CLI 식별 4개 호출을 200 검증. CLI는 선택적 폴백이며 기본은 여전히 ide-runtime. |
 | 2026-12-12 | v0.22.0 - 🎯 **IDE 클라이언트 식별을 공식 1.7.25로 업그레이드**. 기본 IDE 버전 `1.4.178` → `1.7.25`, 내장 agent 런타임(KAS) `0.66.102-hotfix.1` → `0.66.164`. 공식 Kiro IDE 현재 형태에 맞춤; 엔드포인트·라우트·요청 본문 구조는 변경 없음, CLI 식별과 Node 버전도 변경 없음. 대화/모델 목록/잔액/웹 검색 4개 호출을 실제 계정으로 검증. |
 | 2026-11-15 | v0.21.0 - 🎯 **「IDE 새 주소」 식별 추가, 기본값으로 설정**. 공식 IDE 1.4.x는 기본적으로 새 서비스 `runtime`/`management.kiro.dev`를 사용합니다. `upstreamEndpoint`는 `ide`(이전 호스트, 폴백)/`ide-runtime`(기본)/`cli`(공식 CLI). 네 가지 호출을 실제 계정으로 검증했으며, 명시 설정이 없는 배포는 업그레이드 시 중단된 이전 호스트에서 자동 전환됩니다. |
 | 2026-11-15 | v0.20.0 - 🛠️ **기존 클라이언트 버전이 업스트림에서 중단되어 이번 버전으로 반드시 업그레이드해야 합니다**. ① IDE 기본 버전은 1.4.178입니다. `kiroVersion`을 `0.11.107`로 명시했다면 수정하거나 삭제하세요. ② `profileArn`을 자동 보완·저장합니다. 버전 중단이나 profile 설정 오류로 계정에 불이익을 주지 않으며, profile에 문제가 있는 계정은 다음 계정으로 재시도합니다. ③ 선택적인 CLI 엔드포인트와 공식 버전 확인 및 클라이언트 식별 설정을 추가했으며 재시작 후 적용됩니다. |
@@ -444,13 +445,13 @@ resp = client.chat.completions.create(
   "logCapacity": 5000,
   "kiroVersion": "1.7.25",
   "upstreamEndpoint": "ide",
-  "kiroCliVersion": "3.3.0",
+  "kiroCliVersion": "3.10.2",
   "systemVersion": "win32#10.0.22631",
   "nodeVersion": "24.22.1"
 }
 ```
 
-`upstreamEndpoint`는 `ide`(기본값) 또는 `cli`이며 `kiroCliVersion` 기본값은 `3.3.0`입니다. IDE 버전만 변경해도 서비스가 전환되지 않으므로 새 서비스에는 CLI를 선택하세요. 자격 증명 파일에는 선택적으로 `provider`(`social`, `builder_id`, `idc`, `api_key`), `profileArn`, 계정별 `endpoint`(`ide` / `cli`, 전역 설정보다 우선)를 지정할 수 있습니다.
+`upstreamEndpoint`는 `ide`(기본값) 또는 `cli`이며 `kiroCliVersion` 기본값은 `3.10.2`입니다. IDE 버전만 변경해도 서비스가 전환되지 않으므로 새 서비스에는 CLI를 선택하세요. 자격 증명 파일에는 선택적으로 `provider`(`social`, `builder_id`, `idc`, `api_key`), `profileArn`, 계정별 `endpoint`(`ide` / `cli`, 전역 설정보다 우선)를 지정할 수 있습니다.
 
 - `logCapacity`: 실시간 로그 링 버퍼 개수, `>0`이면 로그 캡처 활성화(관리 패널 로그 페이지 재생/SSE), `0`이면 비활성화(로그 엔드포인트 503 반환); 기본값 `5000`.
 - `kiroVersion`/`systemVersion`/`nodeVersion`: 위장 UA 버전 번호, 설정에서 주입.
