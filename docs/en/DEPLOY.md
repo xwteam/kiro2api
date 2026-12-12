@@ -302,7 +302,7 @@ Precedence: **command-line flags > environment variables > `config.json` > built
   "loadBalancingMode": "priority",
   "maxRpmPerCredential": 0,
   "logCapacity": 5000,
-  "kiroVersion": "1.4.178",
+  "kiroVersion": "1.7.25",
   "systemVersion": "win32#10.0.22631",
   "nodeVersion": "24.22.1"
 }
