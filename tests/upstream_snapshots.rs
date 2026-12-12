@@ -1,5 +1,5 @@
 //! 完整 HTTP/1.1 字节快照(不是 HeaderMap):覆盖两种身份的四条调用。
-//! 与 0.19.0 的 IDE 差异仅为:版本 1.4.178、Node 24.22.1、对话/MCP SDK
+//! IDE 身份对齐官方 1.7.25:kiroVersion 1.7.25、KAS 0.66.164;Node 保持 24.22.1(装饰性,未再核确切值)。对话/MCP SDK
 //! 从 1.0.34 到 1.0.44,以及缺失时补 social profileArn。控制面 SDK 仍为 1.0.0;
 //! 其它头的名称/值/顺序和正文结构不改。CLI 是新增身份,没有 0.19.0 基线。
 use kiro2api::kiro::{convert, credential, endpoint, mcp, provider};
@@ -78,7 +78,7 @@ async fn snapshot(identity: &str, operation: &str) {
     let mut c = credential();
     credential::fill_offline_profile(&mut c);
     let cfg = kiro2api::config::Config {
-        kiro_version: "1.4.178".into(),
+        kiro_version: "1.7.25".into(),
         node_version: "24.22.1".into(),
         system_version: "win32#10.0.22631".into(),
         upstream_endpoint: identity.into(),
@@ -171,7 +171,7 @@ async fn ide_complete_raw_requests_match_snapshots() {
     }
 }
 
-/// IDE 新服务身份(官方 IDE 1.4.178 默认形态):对话与 MCP 打 runtime 主机(REST 路径、无 target),
+/// IDE 新服务身份(官方 IDE 1.7.25 默认形态):对话与 MCP 打 runtime 主机(REST 路径、无 target),
 /// 模型列表 GET `/List-Available-Models`,余额沿用 IDE 的 `GET /getUsageLimits`(主机为 management)。
 #[tokio::test]
 async fn ide_runtime_complete_raw_requests_match_snapshots() {

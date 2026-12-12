@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.21.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.22.0-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -58,6 +58,7 @@
 
 | Date | Update |
 |------|--------|
+| 2026-12-12 | v0.22.0 - 🎯 **IDE client identity upgraded to official 1.7.25**. Default IDE version `1.4.178` → `1.7.25`, built-in agent runtime (KAS) `0.66.102-hotfix.1` → `0.66.164`, aligning with the current official Kiro IDE; endpoints, routes and request body unchanged, CLI identity and Node version unchanged. Verified against a real account: conversation / model list / balance / web search. |
 | 2026-11-15 | v0.21.0 - 🎯 **New "IDE new endpoint" identity, now the default**. The official IDE 1.4.x defaults to the new `runtime`/`management.kiro.dev` services; `upstreamEndpoint` is now `ide` (old host, fallback) / `ide-runtime` (default) / `cli` (official CLI). All four calls verified with a real account; deployments without an explicit setting switch off the disabled old host on upgrade. |
 | 2026-11-15 | v0.20.0 - 🛠️ **The old client version has been disabled upstream; upgrading to this release is required**. ① The default IDE version is now 1.4.178; change or remove an explicit `kiroVersion` of `0.11.107`. ② `profileArn` is filled and saved automatically; neither a disabled version nor a profile configuration error penalizes accounts, and an account with a profile problem is skipped in favor of the next one. ③ An optional CLI endpoint and client identity settings with official version checks are available; changes require a restart. |
 | 2026-11-06 | v0.19.0 - 🛠️ **Correct streaming account status and usage records; retry opening errors across protocols**. ① Count success only after normal stream completion; midstream errors count as failures and client disconnects do not affect account status. ② Pre-read waits for content, retrying errors after metering or partial-frame disconnects; if all accounts reject at the start, return non-200. ③ Failures without output or upstream metering are not recorded; consumed failures are `failed: true`, client disconnects with consumption are recorded as `false`, and summary counts are deduplicated by failure status. |
@@ -486,7 +487,7 @@ Priority: **command-line flags > environment variables > `config.json` > built-i
   "loadBalancingMode": "priority",
   "maxRpmPerCredential": 0,
   "logCapacity": 5000,
-  "kiroVersion": "1.4.178",
+  "kiroVersion": "1.7.25",
   "upstreamEndpoint": "ide",
   "kiroCliVersion": "3.3.0",
   "systemVersion": "win32#10.0.22631",

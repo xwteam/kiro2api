@@ -189,10 +189,10 @@ pub fn origin_of(url: &str) -> Option<String> {
     (!scheme.is_empty() && !host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
-/// 官方 IDE 1.4.178 内置的 agent 运行时(KAS)版本。它出现在 IDE 新服务调用的 UA 尾部。
-pub const KIRO_AGENT_VERSION: &str = "0.66.102-hotfix.1";
+/// 官方 IDE 1.7.25 内置的 agent 运行时(KAS,kiro-agent-monorepo)版本。出现在 IDE 新服务调用的 UA 尾部。
+pub const KIRO_AGENT_VERSION: &str = "0.66.164";
 
-/// IDE 新服务调用的自定义 UA 尾部(官方 1.4.178,实验开关未下发时的默认写法):
+/// IDE 新服务调用的自定义 UA 尾部(官方 1.7.25,实验开关未下发时的默认写法):
 /// 宿主串 `KiroIDE <版本> <机器码>` 加 `KAS/<版本>` 作为一个 UA 对,SDK 把其中空格转成 `-`;
 /// 客户端归属 `acp-client/kiro-ide` 单独成对。
 pub fn ide_runtime_ua_suffix(imp: &Impersonation) -> String {

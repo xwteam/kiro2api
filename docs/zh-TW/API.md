@@ -573,7 +573,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/config/client-identity/check
@@ -586,7 +586,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.4.178","latestCliVersion":"3.3.0","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.7.25","latestCliVersion":"3.3.0","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
 ```
 
 ### PUT /api/admin/config/client-identity
@@ -598,11 +598,11 @@ PUT /api/admin/config/client-identity
 Authorization: Bearer <adminApiKey>
 Content-Type: application/json
 
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"}
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/credentials
@@ -658,7 +658,7 @@ curl http://localhost:8080/api/admin/credentials \
 >
 > **v0.20.0: 用戶端身分**
 >
-> - 舊 IDE 用戶端版本已被上游停用，必須升級。預設 IDE 為 `1.4.178`、Node 為 `24.22.1`、對話 SDK 為 `1.0.44`；若 `config.json` 明確設定 `"kiroVersion": "0.11.107"`，請修改或刪除，否則仍被拒絕。
+> - 舊 IDE 用戶端版本已被上游停用，必須升級。預設 IDE 為 `1.7.25`、Node 為 `24.22.1`、對話 SDK 為 `1.0.44`；若 `config.json` 明確設定 `"kiroVersion": "0.11.107"`，請修改或刪除，否則仍被拒絕。
 > - Social / Builder ID 在啟動時離線補上預設 `profileArn`；企業 IAM Identity Center 缺失時呼叫 `ListAvailableProfiles`，一個直接使用、多個取第一個並告警、零個回報設定錯誤；結果寫回憑據，管理員也可手動設定。
 > - 上游版本不受支援：全域錯誤，不重試、不換帳號、不計帳號失敗，直接以協定原生格式回傳 400；記錄 error 日誌，面板顯示本次執行中最近一次的時間。`profileArn` 缺失、無效或查不到：只關乎目前帳號，不懲罰帳號、換下一個帳號再試，全池都不行才回傳 400；「查不到」的結論快取 10 分鐘、查詢網路失敗退避 30 秒，帳號被修改即失效；查詢遇到 401/403 先強制刷新令牌再查一次。
 > - 可選 CLI 身分端點，預設為 `ide`；`cli` 時對話、網路搜尋、模型清單和餘額都依官方 CLI 3.3.0 的方式走新服務（餘額為 `management.{region}.kiro.dev` 上的 `POST /?origin=KIRO_CLI&isEmailRequired=false`，請求本文帶 `profileArn`），請求標頭含 `x-amz-user-agent`、`x-amzn-kiro-attempt`；令牌刷新不變。已用真實帳號驗證對話、模型清單及餘額。

@@ -110,7 +110,7 @@ impl Default for Config {
             api_key: None,
             admin_api_key: None,
             credentials_path: "credentials.json".into(),
-            kiro_version: "1.4.178".into(),
+            kiro_version: "1.7.25".into(),
             upstream_endpoint: "ide-runtime".into(),
             kiro_cli_version: "3.3.0".into(),
             system_version: "win32#10.0.22631".into(),
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(c.credentials_path, "credentials.json");
         assert!(!c.credentials_path.starts_with('/'));
         // 伪装版本号默认(契约 §3)。
-        assert_eq!(c.kiro_version, "1.4.178");
+        assert_eq!(c.kiro_version, "1.7.25");
         assert_eq!(c.system_version, "win32#10.0.22631");
         assert_eq!(c.node_version, "24.22.1");
     }

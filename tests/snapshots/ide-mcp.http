@@ -1,8 +1,8 @@
 POST /mcp HTTP/1.1
 content-type: application/json
 connection: close
-x-amz-user-agent: aws-sdk-js/1.0.44 KiroIDE-1.4.178-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
-user-agent: aws-sdk-js/1.0.44 ua/2.1 os/win32#10.0.22631 lang/js md/nodejs#24.22.1 api/codewhispererstreaming#1.0.44 m/E KiroIDE-1.4.178-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+x-amz-user-agent: aws-sdk-js/1.0.44 KiroIDE-1.7.25-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+user-agent: aws-sdk-js/1.0.44 ua/2.1 os/win32#10.0.22631 lang/js md/nodejs#24.22.1 api/codewhispererstreaming#1.0.44 m/E KiroIDE-1.7.25-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 host: upstream.test
 amz-sdk-invocation-id: 00000000-0000-4000-8000-000000000000
 amz-sdk-request: attempt=1; max=3

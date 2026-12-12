@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.21.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.22.0-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -61,6 +61,7 @@
 
 | 日期 | 更新內容 |
 |------|----------|
+| 2026-12-12 | v0.22.0 - 🎯 **IDE 用戶端身分升級至官方 1.7.25**。預設 IDE 版本 `1.4.178` → `1.7.25`、內建 agent 執行時(KAS) `0.66.102-hotfix.1` → `0.66.164`,對齊官方 Kiro IDE 目前形態;端點、路由、請求體結構不變,CLI 身分與 Node 版本不變。對話/模型列表/餘額/聯網搜尋四條呼叫已真機驗證。 |
 | 2026-11-15 | v0.21.0 - 🎯 **新增「IDE 新地址」身分並設為預設**。官方 IDE 1.4.x 預設已改走新服務 `runtime`/`management.kiro.dev`;`upstreamEndpoint` 現為 `ide`(舊地址兜底)/`ide-runtime`(預設)/`cli`(官方 CLI)。四條呼叫均真機驗證;升級後未顯式設定的部署自動從已停用的舊地址切到新服務。 |
 | 2026-11-15 | v0.20.0 - 🛠️ **舊用戶端版本已被上游停用，必須升級至本版本**。① IDE 預設版本改為 1.4.178；若設定中明確指定 `kiroVersion` 為 `0.11.107`，請修改或刪除。② 自動補齊並儲存 `profileArn`；版本被停用、profile 設定錯誤都不懲罰帳號，profile 有問題的帳號會換帳號再試。③ 可選 CLI 端點，管理面板支援查詢官方版本與修改用戶端身分，重啟後生效。 |
 | 2026-11-06 | v0.19.0 - 🛠️ **修正串流帳號狀態與用量記錄，統一開局換號**。① 串流正常結束才記成功，中途出錯只記失敗，用戶端斷開不影響帳號狀態。② 四種協定預讀只認內容，計量後報錯或半幀斷開也換號；全帳號開局被拒時回傳非 200。③ 無輸出且無上游計量的失敗不寫用量；有消耗的失敗標記 `failed: true`，用戶端斷開已有消耗時記錄為 `false`；彙總按失敗狀態去重。 |
@@ -439,7 +440,7 @@ resp = client.chat.completions.create(
   "loadBalancingMode": "priority",
   "maxRpmPerCredential": 0,
   "logCapacity": 5000,
-  "kiroVersion": "1.4.178",
+  "kiroVersion": "1.7.25",
   "upstreamEndpoint": "ide",
   "kiroCliVersion": "3.3.0",
   "systemVersion": "win32#10.0.22631",

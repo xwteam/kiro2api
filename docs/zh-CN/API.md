@@ -114,7 +114,7 @@ cat data/config.json | grep apiKey
 >
 > **v0.20.0: 客户端身份**
 >
-> - 旧 IDE 客户端版本已被上游停用，必须升级；默认 IDE 为 `1.4.178`、Node 为 `24.22.1`、对话 SDK 为 `1.0.44`。若 `config.json` 显式设置 `"kiroVersion": "0.11.107"`，请修改或删除，否则仍被拒绝。
+> - 旧 IDE 客户端版本已被上游停用，必须升级；默认 IDE 为 `1.7.25`、Node 为 `24.22.1`、对话 SDK 为 `1.0.44`。若 `config.json` 显式设置 `"kiroVersion": "0.11.107"`，请修改或删除，否则仍被拒绝。
 > - Social / Builder ID 启动时离线补默认 `profileArn`；企业 IAM Identity Center 缺失时调用 `ListAvailableProfiles`，一个直接使用、多个取第一个并告警、零个报告配置错误；结果写回凭据。管理员可手动设置。
 > - 上游版本不受支持：全局错误，不重试、不换号、不计账号失败，直接以协议原生形状返回 400；记录 error 日志，面板显示本次运行最近一次时间。`profileArn` 缺失、无效或查不到：只关当前账号，不罚号、换下一个账号再试，全池都不行才返回 400；「查不到」的结论缓存 10 分钟、查询网络失败退避 30 秒，账号被修改即失效；查询遇到 401/403 先强制刷新令牌再查一次。
 > - 可选 CLI 身份端点，默认 `ide`；`cli` 时对话、联网搜索、模型列表和余额都按官方 CLI 3.3.0 的方式走新服务（余额为 `management.{region}.kiro.dev` 上的 `POST /?origin=KIRO_CLI&isEmailRequired=false`，请求体带 `profileArn`），请求头含 `x-amz-user-agent`、`x-amzn-kiro-attempt`；令牌刷新不变。真实账号已验证对话、模型列表和余额。
@@ -760,7 +760,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/config/client-identity/check
@@ -773,7 +773,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.4.178","latestCliVersion":"3.3.0","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.7.25","latestCliVersion":"3.3.0","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
 ```
 
 ### PUT /api/admin/config/client-identity
@@ -785,11 +785,11 @@ PUT /api/admin/config/client-identity
 Authorization: Bearer <adminApiKey>
 Content-Type: application/json
 
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"}
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/credentials
@@ -1314,7 +1314,7 @@ curl http://localhost:8080/api/admin/config \
   "region": "us-east-1",
   "load_balancing_mode": "priority",
   "max_rpm_per_credential": 0,
-  "kiro_version": "1.4.178",
+  "kiro_version": "1.7.25",
   "system_version": "win32#10.0.22631",
   "node_version": "24.22.1",
   "credentials_path": "/app/data/credentials.json",
@@ -1402,7 +1402,7 @@ curl http://localhost:8080/api/admin/server-info \
 {
   "masterApiKey": "sk-你的主密钥明文",
   "version": "0.21.0",
-  "kiroVersion": "1.4.178",
+  "kiroVersion": "1.7.25",
   "rustVersion": "1.90.0",
   "runMode": "Docker",
   "uptimeSecs": 3600

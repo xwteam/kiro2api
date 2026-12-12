@@ -5969,7 +5969,7 @@ mod tests {
         assert!(v["masterApiKey"].is_null());
         // version = 本服务 crate 版本;客户端版本独立展示。
         assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
-        assert_eq!(v["kiroVersion"], "1.4.178");
+        assert_eq!(v["kiroVersion"], "1.7.25");
         // 系统指标字段(camelCase)存在且形状正确。
         assert!(v["serverTime"].is_string());
         assert!(v["serverTimeUnix"].is_i64());

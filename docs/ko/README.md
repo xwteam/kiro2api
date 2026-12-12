@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.21.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.22.0-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -58,6 +58,7 @@
 
 | 날짜 | 업데이트 내용 |
 |------|----------|
+| 2026-12-12 | v0.22.0 - 🎯 **IDE 클라이언트 식별을 공식 1.7.25로 업그레이드**. 기본 IDE 버전 `1.4.178` → `1.7.25`, 내장 agent 런타임(KAS) `0.66.102-hotfix.1` → `0.66.164`. 공식 Kiro IDE 현재 형태에 맞춤; 엔드포인트·라우트·요청 본문 구조는 변경 없음, CLI 식별과 Node 버전도 변경 없음. 대화/모델 목록/잔액/웹 검색 4개 호출을 실제 계정으로 검증. |
 | 2026-11-15 | v0.21.0 - 🎯 **「IDE 새 주소」 식별 추가, 기본값으로 설정**. 공식 IDE 1.4.x는 기본적으로 새 서비스 `runtime`/`management.kiro.dev`를 사용합니다. `upstreamEndpoint`는 `ide`(이전 호스트, 폴백)/`ide-runtime`(기본)/`cli`(공식 CLI). 네 가지 호출을 실제 계정으로 검증했으며, 명시 설정이 없는 배포는 업그레이드 시 중단된 이전 호스트에서 자동 전환됩니다. |
 | 2026-11-15 | v0.20.0 - 🛠️ **기존 클라이언트 버전이 업스트림에서 중단되어 이번 버전으로 반드시 업그레이드해야 합니다**. ① IDE 기본 버전은 1.4.178입니다. `kiroVersion`을 `0.11.107`로 명시했다면 수정하거나 삭제하세요. ② `profileArn`을 자동 보완·저장합니다. 버전 중단이나 profile 설정 오류로 계정에 불이익을 주지 않으며, profile에 문제가 있는 계정은 다음 계정으로 재시도합니다. ③ 선택적인 CLI 엔드포인트와 공식 버전 확인 및 클라이언트 식별 설정을 추가했으며 재시작 후 적용됩니다. |
 | 2026-11-06 | v0.19.0 - 🛠️ **스트리밍 계정 상태와 사용량 기록을 수정하고 시작 시 계정 전환을 통일했습니다**. ① 정상 종료될 때만 성공으로 기록하고 중간 오류는 실패로, 클라이언트 연결 종료는 계정 상태에 반영하지 않습니다. ② 사전 읽기는 실제 내용을 기다리며 계량 후 오류나 프레임 중간 연결 종료에도 계정을 전환하고, 모든 계정이 시작 시 거부하면 비 200을 반환합니다. ③ 출력과 업스트림 계량이 없는 실패는 기록하지 않고 소비가 있는 실패는 `failed: true`, 소비가 있는 클라이언트 연결 종료 기록은 `false`로 표시하며 집계는 실패 상태에 따라 중복을 제거합니다. |
@@ -441,7 +442,7 @@ resp = client.chat.completions.create(
   "loadBalancingMode": "priority",
   "maxRpmPerCredential": 0,
   "logCapacity": 5000,
-  "kiroVersion": "1.4.178",
+  "kiroVersion": "1.7.25",
   "upstreamEndpoint": "ide",
   "kiroCliVersion": "3.3.0",
   "systemVersion": "win32#10.0.22631",

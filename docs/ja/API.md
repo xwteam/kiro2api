@@ -649,7 +649,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/config/client-identity/check
@@ -662,7 +662,7 @@ Authorization: Bearer <adminApiKey>
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.4.178","latestCliVersion":"3.3.0","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide"},"restartRequired":false,"lastUnsupportedVersionAt":null,"latestIdeVersion":"1.7.25","latestCliVersion":"3.3.0","checkedAt":"2026-11-15T12:00:00+08:00","checkedAtTimezone":"Asia/Shanghai"}
 ```
 
 ### PUT /api/admin/config/client-identity
@@ -674,11 +674,11 @@ PUT /api/admin/config/client-identity
 Authorization: Bearer <adminApiKey>
 Content-Type: application/json
 
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"}
 ```
 
 ```json
-{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.4.178","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
+{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"ide","saved":{"kiroVersion":"1.7.25","kiroCliVersion":"3.3.0","upstreamEndpoint":"cli"},"restartRequired":true,"lastUnsupportedVersionAt":null}
 ```
 
 ### GET /api/admin/credentials
@@ -736,7 +736,7 @@ curl http://localhost:8080/api/admin/credentials \
 >
 > **v0.20.0: クライアント識別情報**
 >
-> - 旧 IDE クライアントは上流で無効化され、更新が必須です。既定値は IDE `1.4.178`、Node `24.22.1`、対話 SDK `1.0.44`。`config.json` に `"kiroVersion": "0.11.107"` を明示している場合は変更または削除してください。
+> - 旧 IDE クライアントは上流で無効化され、更新が必須です。既定値は IDE `1.7.25`、Node `24.22.1`、対話 SDK `1.0.44`。`config.json` に `"kiroVersion": "0.11.107"` を明示している場合は変更または削除してください。
 > - Social / Builder ID は起動時に既定の `profileArn` をオフラインで補完します。企業 IAM Identity Center で欠けている場合は `ListAvailableProfiles` で検索し、1 件なら採用、複数なら警告して先頭を採用、0 件なら設定エラーとします。結果は認証情報に保存され、管理者が手動設定することもできます。
 > - クライアントのバージョン非対応は全体のエラーです。再試行・アカウント切替・失敗加算をせず、各プロトコルの形式で 400 を返し、error ログに記録して今回の実行中の直近時刻をパネルに表示します。`profileArn` の欠落・無効・見つからない場合は、そのアカウントだけの問題として失敗に数えず次のアカウントで再試行し、全アカウントで失敗したときだけ 400 を返します。「見つからない」結果は 10 分間、照会の通信失敗は 30 秒間再利用し（アカウントを変更すると無効化）、照会で 401/403 が返ったらまずトークンを強制更新して 1 回だけ再照会します。
 > - CLI 識別の端点は任意で既定は `ide`。`cli` では対話、Web 検索、モデル一覧、残高が公式 CLI 3.3.0 と同じく新サービスを使います（残高は `management.{region}.kiro.dev` への `POST /?origin=KIRO_CLI&isEmailRequired=false`、本文に `profileArn`）。リクエストヘッダーには `x-amz-user-agent` と `x-amzn-kiro-attempt` が付き、トークン更新は従来どおりです。実アカウントで対話・モデル一覧・残高を確認済みです。
@@ -1252,7 +1252,7 @@ curl http://localhost:8080/api/admin/config \
   "region": "us-east-1",
   "load_balancing_mode": "priority",
   "max_rpm_per_credential": 0,
-  "kiro_version": "1.4.178",
+  "kiro_version": "1.7.25",
   "system_version": "win32#10.0.22631",
   "node_version": "24.22.1",
   "credentials_path": "/app/data/credentials.json",
@@ -1367,7 +1367,7 @@ curl -X PUT http://localhost:8080/api/admin/config/auth-keys \
 {
   "masterApiKey": "sk-マスターキーの平文",
   "version": "0.21.0",
-  "kiroVersion": "1.4.178",
+  "kiroVersion": "1.7.25",
   "rustVersion": "1.90.0",
   "runMode": "Docker",
   "uptimeSecs": 3600

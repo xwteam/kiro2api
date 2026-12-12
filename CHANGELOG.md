@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.22.0] - 2026-12-12
+
+### Changed
+
+- **IDE 客户端身份升级至官方 1.7.25。** 默认 IDE 版本从 `1.4.178` 升到 `1.7.25`,内置 agent 运行时(KAS)版本从 `0.66.102-hotfix.1` 升到 `0.66.164`,对齐官方 Kiro IDE 当前形态。上游端点(`runtime`/`management.{region}.kiro.dev`)、路由、请求体结构、`origin`(`AI_EDITOR`)、UA 结构(`KiroIDE-<版本>-<机器码>` 加 `KAS/<agent 版本>`)、`x-amzn-kiro-attempt` 均保持不变;CLI 身份(`kiroCliVersion`)与 Node 版本保持不变。对话、模型列表、余额、联网搜索四条调用均已用真实账号验证可用。未显式设置 `kiroVersion` 的部署升级后自动使用 `1.7.25`;要锁定旧版本请在 `config.json` 显式写明 `kiroVersion`。
+
 ## [0.21.0] - 2026-11-15
 
 ### Changed
