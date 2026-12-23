@@ -1,7 +1,7 @@
-//! 完整 HTTP/1.1 字节快照(不是 HeaderMap):覆盖两种身份的四条调用。
-//! IDE 身份对齐官方 1.7.25:kiroVersion 1.7.25、KAS 0.66.164;Node 保持 24.22.1(装饰性,未再核确切值)。对话/MCP SDK
-//! 从 1.0.34 到 1.0.44,以及缺失时补 social profileArn。控制面 SDK 仍为 1.0.0;
-//! 其它头的名称/值/顺序和正文结构不改。CLI 是新增身份,没有 0.19.0 基线。
+//! 完整 HTTP/1.1 字节快照(不是 HeaderMap):`ide`、`ide-runtime`、`cli` 三种配置,各覆盖对话、
+//! MCP、模型清单、余额四类调用,锁定请求行、头的名称/值/顺序和正文。
+//! 令牌刷新与登录请求不在覆盖范围内。
+//! 有意改动请求形态时,设 `UPDATE_UPSTREAM_SNAPSHOTS` 环境变量重写快照,再核对差异。
 use kiro2api::kiro::{convert, credential, endpoint, mcp, provider};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -171,7 +171,7 @@ async fn ide_complete_raw_requests_match_snapshots() {
     }
 }
 
-/// IDE 新服务身份(官方 IDE 1.7.25 默认形态):对话与 MCP 打 runtime 主机(REST 路径、无 target),
+/// IDE 新服务身份:对话与 MCP 打 runtime 主机(REST 路径、无 target),
 /// 模型列表 GET `/List-Available-Models`,余额沿用 IDE 的 `GET /getUsageLimits`(主机为 management)。
 #[tokio::test]
 async fn ide_runtime_complete_raw_requests_match_snapshots() {

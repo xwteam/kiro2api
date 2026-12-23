@@ -1,7 +1,6 @@
 //! Gemini(Google Generative Language v1beta)请求/响应/models DTO。
 //!
-//! 净室实现:形状照 Google Generative Language v1beta 公开规范(线上 JSON 字段名/结构)
-//! 由本仓从公开文档重新推导实现,不含任何第三方专有代码。
+//! 形状照 Google Generative Language v1beta 公开规范(线上 JSON 字段名/结构)。
 //!
 //! 注意:Gemini 官方 SDK 对未识别/大小写不符的键会**静默丢弃**,故本模块所有结构体
 //! 一律 `#[serde(rename_all = "camelCase")]`,漏改一处即是真 bug。
@@ -94,7 +93,8 @@ pub struct FunctionCall {
 
 /// 客户端回填的函数执行结果。
 ///
-/// `id` 语义同 [`FunctionCall::id`]:带了就用它对回调用,缺失时按同名出现序号配对。
+/// `id` 语义同 [`FunctionCall::id`]:带了就用它对回调用,缺失时回填成同名调用的 id
+/// (规则见 `convert::ToolIdAlloc`)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FunctionResponse {

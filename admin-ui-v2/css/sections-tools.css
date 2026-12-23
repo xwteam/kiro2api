@@ -55,8 +55,8 @@
   align-items: start;
 }
 
-/* Playground panels lift subtly on hover (gemini2api .playground-panel:hover
-   → --shadow-md), matching the refined tactile feel of the rest of the UI. */
+/* Playground panels lift subtly on hover (→ --shadow-md),
+   matching the refined tactile feel of the rest of the UI. */
 .mt-layout > .card {
   transition: var(--transition);
 }
@@ -77,7 +77,7 @@
 .mt-config .form-group { margin-bottom: 1.15rem; }
 .mt-config .form-group:last-child { margin-bottom: 0; }
 
-/* master-key row: input + save button inline */
+/* key / model rows: select + refresh button inline */
 .mt-key-row,
 .mt-model-row {
   display: flex;

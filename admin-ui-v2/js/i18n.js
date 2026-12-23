@@ -88,7 +88,7 @@
   window.K = window.K || {};
   window.K.i18n = I18n;
 
-  // Section-agent contract aliases requested by the coordinating spec.
+  // Global aliases of K.i18n.
   window.i18n = I18n;
   window.applyI18n = function (root) { I18n.apply(root); };
 })();

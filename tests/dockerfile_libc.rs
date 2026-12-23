@@ -1,12 +1,10 @@
 //! 构建镜像与运行镜像的 glibc 世代必须一致。
 //!
 //! 二进制在 builder 里链接、按 builder 的 libc 头定符号版本,却在运行镜像的 glibc 上跑。
-//! builder 比运行镜像新,就会缺符号 —— 而且**编译、镜像构建、推送全都成功**,只在容器启动
-//! 那一刻炸,CI 一路绿灯。v0.9.1 就是这么把生产打挂的:裸 `rust:1-slim` 随上游滚到了
-//! trixie(glibc 2.41),运行镜像仍是 bookworm(2.36),vendored OpenSSL 又用到 glibc 2.38
-//! 才加入的 strlcpy/strlcat,于是启动即 `version GLIBC_2.38 not found`。
+//! builder 比运行镜像新,就可能缺符号,报 `version GLIBC_x.y not found` —— 编译和镜像构建
+//! 都发现不了,只在容器启动时才报错。
 //!
-//! 故这里把"两边同代"钉成断言:换任一边都必须同步换另一边,否则测试先红,而不是生产先红。
+//! 故这里把"两边同代"钉成断言:换任一边都必须同步换另一边。
 
 /// builder 与运行镜像必须锁在同一个 Debian 世代,且 builder 不得使用会随上游漂移的浮动标签。
 #[test]

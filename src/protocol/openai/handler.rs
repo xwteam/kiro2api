@@ -1,4 +1,4 @@
-//! `POST /v1/chat/completions` + `GET /v1/models` 处理器:复用中枢 [`relay_core`]。
+//! `POST /v1/chat/completions` + `GET /v1/models` 处理器:复用中枢的中转内核。
 //!
 //! 非流式流程:`ChatCompletionRequest` → [`openai_to_hub`] → [`relay_core_outcome`](与
 //! `/v1/messages` 同一条中转内核)→ [`hub_to_openai`] → `Json` 返回。错误以 OpenAI 错误体
@@ -41,19 +41,21 @@ fn now_unix() -> u64 {
 }
 
 /// 字符→token 粗估比(与 anthropic handler 私有的同名常量一致:约 4 字符/token)。
-/// anthropic 侧未导出,故此处本地复刻(见文件末尾 reconciliation 备注)。
+/// anthropic 侧未导出,故此处本地复刻。
 const CHARS_PER_TOKEN: usize = 4;
 
 /// 流式用量记账哨兵(#8/#9/#15,对齐 anthropic 的 `StreamUsageGuard` #18):无论流如何结束
 /// (正常收尾 / 客户端断连 / 上游中途出错),只要 `stream!` future 被 drop,本哨兵的 [`Drop`]
-/// 就会用**当时已累计**的字符估算落一条用量,避免"记账代码在读循环之后、中途丢弃即漏记"。
+/// 就会按**当时已累计**的量落一条用量(没有任何产出、也没收到计量的除外),避免"记账代码在
+/// 读循环之后、中途丢弃即漏记"。
 ///
 /// 记账本身异步(写库经 `.await` 的锁),`Drop` 不能 `.await`,故 Drop 里 `tokio::spawn` 一个短
 /// 任务完成落库(持 `Arc<UsageTracker>`,与流生命周期解耦)。`recorded` 防重复:正常收尾路径显式
 /// 调 [`StreamUsageGuard::flush`] 立即记一次并置位,Drop 时若已记则不再重复。
 ///
-/// 计费(#4):除字符估算 output 外,还捕获上游 `meteringEvent` 的真实积分消耗(credits)与缓存
-/// token(cache_read/cache_creation),经 [`record_usage_full`](crate::stats::usage::UsageTracker::record_usage_full)
+/// 计费(#4):除估算外,还捕获上游 `meteringEvent` 的真实积分消耗(credits)与缓存
+/// token(cache_read/cache_creation),经
+/// [`record_usage_with_failure_log`](crate::stats::usage::UsageTracker::record_usage_with_failure_log)
 /// 落库——与 anthropic `relay_stream` 一致,避免这三个前端在流式路径上漏记 credits/缓存计费。
 struct StreamUsageGuard {
     usage: std::sync::Arc<crate::stats::usage::UsageTracker>,
@@ -79,9 +81,9 @@ struct StreamUsageGuard {
 }
 
 impl StreamUsageGuard {
-    /// 本次流是否累计到**有意义的用量**:有输出字符(→ output_tokens>0)或收到过 meteringEvent
-    /// (上游真实计费,可能 output 为 0 但仍有 credits/缓存计费——纯工具轮即属此类,#9)。二者皆无
-    /// = 极早取消(计量前客户端断连、且尚未产出文本),补记只会写零行,应跳过(#16 类比)。
+    /// 本次流是否累计到**有意义的用量**:有产出(文本或工具调用)或收到过 meteringEvent
+    /// (上游真实计费,可能 output 为 0 但仍有 credits/缓存计费,#9)。二者皆无 = 极早取消,
+    /// 补记只会写零行,应跳过(#16 类比)。
     fn has_meaningful_usage(&self) -> bool {
         crate::stats::usage::should_record_stream_usage(
             false,
@@ -91,7 +93,7 @@ impl StreamUsageGuard {
     }
 
     /// 本次流的 `(input, output)` token 数:优先取 meteringEvent 的真实计量,缺哪项回退哪项
-    /// (input 无从估算 → 0;output → 累计字符数 ÷ [`CHARS_PER_TOKEN`])。
+    /// (input → 由请求估算的 `estimated_input_tokens`;output → 累计字符数 ÷ [`CHARS_PER_TOKEN`])。
     /// 记账与 `include_usage` 的流内 usage 共用同一口径。
     fn token_counts(&self) -> (u32, u32) {
         let input = self
@@ -174,7 +176,7 @@ impl StreamUsageGuard {
                 });
             }
             Err(_) => {
-                // 无运行时(极少见:进程关停/非 tokio 上下文 Drop)。异步写库无法进行,跳过并记 debug。
+                // 无运行时(进程关停/非 tokio 上下文 Drop)。异步写库无法进行,跳过并记 debug。
                 tracing::debug!("StreamUsageGuard::flush 在 tokio 运行时之外触发,用量记录已跳过");
             }
         }
@@ -184,8 +186,8 @@ impl StreamUsageGuard {
 impl Drop for StreamUsageGuard {
     fn drop(&mut self) {
         // 正常收尾已显式 flush → recorded=true,此处 no-op(不双写)。未收尾即被 drop
-        // (客户端断连 / 上游出错)才走补记,且只在**真的有用量**时补记(#9):有输出字符或收到过
-        // meteringEvent(纯工具轮消耗了 token/credits 也算);二者皆无才是零行、跳过(#16 类比)。
+        // (如客户端断连)才走补记,且只在**真的有用量**时补记(#9):有产出(文本或工具调用)
+        // 或收到过 meteringEvent;二者皆无才是零行、跳过(#16 类比)。
         if self.recorded {
             return;
         }
@@ -207,10 +209,11 @@ pub(crate) fn relay_error_to_openai(e: RelayError) -> Response {
             "no available upstream account".to_string(),
             "overloaded_error",
         ),
-        // 上游确定性拒绝(INVALID_MODEL_ID:该模型对当前档位不可用)→ 400 + 清晰的不可用说明。
+        // 上游确定性拒绝(工具规格畸形 / 缺工具定义 / 上下文超长)→ 400 + 清晰说明。
         RelayError::InvalidRequest(msg) => (msg.clone(), "invalid_request_error"),
-        // 其余(上游失败,以及中枢 `RelayError` 后续新增的变体)只报粗粒度文案,错误类型由
-        // 状态码派生 —— 状态码是客户端 SDK 唯一据以决定重试的信号,不能因新增变体退化成 502。
+        // 其余(上游失败、模型不可用、额度耗尽、配置不被接受,以及后续新增的变体)只报粗粒度
+        // 文案,错误类型由状态码派生 —— 状态码是客户端 SDK 判断要不要重试的依据,不能因新增
+        // 变体退化成 502。
         _ => (
             "upstream request failed".to_string(),
             openai_error_kind(status.as_u16()),
@@ -295,15 +298,17 @@ pub(crate) fn upstream_exception_to_openai(
 ///
 /// 帧状态机(与 Anthropic `relay_stream` 同构,仅编码不同):
 /// - 首个 chunk 先发 `delta:{role:"assistant"}`(不含 content/tool_calls)。
-/// - `frame_text_delta` → `delta:{content:<t>}`。
+/// - `frame_text_delta` → 正文 `delta:{content:<t>}`;`<thinking>` 内的部分走
+///   `delta:{reasoning_content:<t>}`。
 /// - `tool_use_frame` 按 `toolUseId` 首现顺序分配从 0 递增的 `tool_calls[].index`
 ///   (纯文本不占用此 index;与 Anthropic 内容块 index 是两套独立编号)。
 ///   open 帧(无 input/stop)→ `delta:{tool_calls:[{index,id,type:"function",function:{name}}]}`;
 ///   input 帧 → `delta:{tool_calls:[{index,function:{arguments:<片段>}}]}`
 ///   (OpenAI 工具参数流式即分片字符串,与 Kiro `input` 片段同形,原样转发);
 ///   stop 帧不产出 chunk(OpenAI 流式无逐工具收尾事件)。
-/// - 结束发一个空 `delta:{}` + `finish_reason`(有工具 → `"tool_calls"`;否则命中上游截断
-///   → `"length"`,再否则 `"stop"`;与非流式 [`hub_to_openai`] 同一口径)。
+/// - 结束发一个空 `delta:{}` + `finish_reason`(上游拒答 → `"content_filter"`;有工具 →
+///   `"tool_calls"`;命中上游截断 → `"length"`;否则 `"stop"`;与非流式 [`hub_to_openai`]
+///   同一口径)。
 /// - `include_usage` 为真时,`[DONE]` 之前再发一个 `choices:[]` 且带 `usage` 的收尾 chunk。
 /// - 最后发字面 `data: [DONE]`(无 event 名,`Event::default().data("[DONE]")`)。
 /// - 上游在 200 事件流里下发非截断 exception(限流/鉴权/参数):立即发一个 `{"error":{…}}`
@@ -423,8 +428,7 @@ pub async fn chat_completions_stream(
                             usage_guard.total_chars += t.chars().count();
                             usage_guard.has_output |= !t.is_empty();
                             // 先切出 thinking:上游把思考过程用 `<thinking>…</thinking>` 包在普通
-                            // 文本里下发。不切的话客户端把整段思考当正文显示 —— 而这三个协议刚
-                            // 支持了开启 extended thinking,不切等于把问题放大。切分器是增量的,
+                            // 文本里下发,不切的话客户端把整段思考当正文显示。切分器是增量的,
                             // 跨块的半截标签由它自己兜住。
                             for piece in splitter.feed(&t) {
                                 let (content, reasoning) = match piece {
@@ -496,9 +500,7 @@ pub async fn chat_completions_stream(
                             truncation = Some(tr);
                         } else if let Some(e) = crate::kiro::convert::frame_exception(&frame) {
                             // 非截断 exception:后续帧再无意义,停读并走错误收尾。
-                            // 反馈账号池:上游在 200 的流里报错 = 这次它其实没干成。不反馈的话,
-                            // 这个账号在池子眼里永远只有"刚刚成功过",坏号一次都不会被惩罚 ——
-                            // 此前只有原生 Anthropic 那条出口做了,另外三个协议全漏。
+                            // 反馈账号池:上游在 200 的流里报错,这次请求没有成功,要记到账号头上。
                             usage_guard.failed = true;
                             usage_guard.failure_status = Some(crate::kiro::convert::exception_status(&e.kind));
                             usage_guard.failure_logged = crate::protocol::anthropic::handler::report_stream_exception(
@@ -539,7 +541,7 @@ pub async fn chat_completions_stream(
 
         // 收尾:把切分器里还压着的内容吐干净(半截标签按普通内容处理),绝不吞。
         // `feed` 为了兜住跨块的半截 `<thinking` 会扣留结尾那几个字节 —— 不调 `finish`,
-        // 响应结尾只要出现一个 `<`(代码块里的 `<div` 之类极常见),那一截就永远丢了。
+        // 响应以 `<div` 这类内容结尾时,那一截就丢了。
         for piece in splitter.finish() {
             let (content, reasoning) = match piece {
                 crate::kiro::convert::Piece::Text(x) => (Some(x), None),
@@ -578,7 +580,7 @@ pub async fn chat_completions_stream(
             );
             yield Ok(Event::default().data(err_body.to_string()));
         } else {
-            // 截断优先级低于工具调用(与 kiro_events_to_anthropic 一致):有工具就报 tool_calls。
+            // 拒答优先,其次工具调用,再看截断(与 kiro_events_to_anthropic 一致)。
             let stop = if refused {
                 Some("refusal")
             } else if any_tool {
@@ -625,9 +627,9 @@ pub async fn chat_completions_stream(
 
     Ok(Sse::new(body)
         .keep_alive(
-            // SSE 保活。上游"想"得久时(长推理、长工具链)会有几十秒一个字节都不出,
-            // 中间的 CDN / 反代 / 客户端读超时会把这条静默的连接掐掉,表现成"会话莫名其妙断了"。
-            // 25 秒一个注释帧,既低于常见的 30/60 秒空闲阈值,又不干扰任何客户端解析
+            // SSE 保活。上游长时间不出字节时(长推理、长工具链),中间的 CDN / 反代 / 客户端
+            // 读超时可能把这条静默的连接掐掉。
+            // 25 秒一个注释帧,低于 30/60 秒这类空闲阈值,又不干扰客户端解析
             //(`:` 开头的注释行是 SSE 规范里明确要求忽略的)。
             axum::response::sse::KeepAlive::new()
                 .interval(std::time::Duration::from_secs(25))
@@ -639,7 +641,7 @@ pub async fn chat_completions_stream(
 /// axum handler:`POST /v1/chat/completions`(与 `/openai/v1/chat/completions` 共用)。
 ///
 /// `stream:true` → SSE(`chat.completion.chunk` + `[DONE]`,见 [`chat_completions_stream`]);
-/// 否则走非流式 JSON([`relay_core`] + [`hub_to_openai`])。
+/// 否则走非流式 JSON([`relay_core_outcome`] + [`hub_to_openai`])。
 ///
 /// 鉴权闸(见 `server::auth`)命中 store key 时会把 [`ApiKeyId`] 塞进请求扩展;全局 key/开放
 /// 模式下扩展缺失,归属 id 记 0。两条路径(流式/非流式)都必须带上它,否则该 key 的用量与
@@ -713,8 +715,7 @@ pub async fn chat_completions(
 /// axum handler:`GET /v1/models`(与 `/openai/v1/models` 共用)。固定列表,不读时钟。
 pub async fn models() -> Json<ModelList> {
     // 目录来自 `models_catalog::CATALOG`,与 Anthropic / Gemini 侧 `/models` 及管理端点的
-    // 静态回落同源。此前这里硬编码三条、且三个协议各列各的,客户端"先列模型再按 id 调用"
-    // 会拿到一个残缺且随协议而异的子集。
+    // 静态回落同源。
     const FIXED_CREATED: u64 = 1_700_000_000;
     Json(ModelList::new(
         crate::models_catalog::CATALOG
@@ -1541,7 +1542,7 @@ mod tests {
     }
 
     /// 流式:同样要归属到 `ApiKeyId`,且 `estimated_cost` 按定价表换算(不能恒 0,
-    /// 否则该 key 的消费上限永远撞不到)。
+    /// 否则该 key 的消费上限不起作用)。
     #[tokio::test]
     async fn chat_completions_stream_attributes_usage_to_api_key_id() {
         let server = MockServer::start().await;
@@ -1680,7 +1681,7 @@ mod tests {
     /// 取一个超长工具名经中枢缩短后的短名。
     ///
     /// 刻意走**上行时真正用的那一份**实现(`anthropic_to_kiro_full`),不在测试里另抄一遍缩短
-    /// 算法:抄的那份会随算法一起变,这个用例也就再也测不出东西。
+    /// 算法,免得两份各走各的。
     fn shortened_tool_name(long: &str) -> String {
         use crate::protocol::anthropic::types::{ContentIn, InMsg, MessagesRequest, ToolDef};
         let hub = MessagesRequest {
@@ -1729,14 +1730,10 @@ mod tests {
             .to_string()
     }
 
-    /// F1 回归:超长工具名上行前被缩短,上游回来的 `tool_use` 用的就是短名。流式出口不还原的话,
-    /// 客户端会收到一个**它自己没声明过**的工具名,那一轮工具调用直接作废(客户端按名字查不到
-    /// 对应的本地实现)。非流式出口走中枢 `relay_core_outcome`,那条早已还原;流式这条是自写的。
     /// 结尾被扣留的内容必须在流末吐出来。
     ///
-    /// 回归:切分器为了兜住跨块的半截 `<thinking` 会**扣留**结尾那几个字节,要靠 `finish()`
-    /// 在流末吐净。此前只有原生 Anthropic 出口调了 finish,这三个协议接了 feed 却没接
-    /// finish —— 响应结尾只要出现一个 `<`(代码块里的 `<div` 之类极常见),那一截就永远丢了。
+    /// 切分器为了兜住跨块的半截 `<thinking` 会**扣留**结尾那几个字节,要靠 `finish()` 在流末
+    /// 吐净;只接 `feed` 不接 `finish`,响应以 `<div` 这类内容结尾时那一截就丢了。
     #[tokio::test]
     async fn stream_flushes_text_held_back_at_the_end() {
         let server = MockServer::start().await;
@@ -1779,6 +1776,9 @@ mod tests {
             "结尾被扣留的 `<div` 必须吐出来,不能吞: {s}"
         );
     }
+    /// F1 回归:超长工具名上行前被缩短,上游回来的 `tool_use` 用的就是短名。流式出口不还原的话,
+    /// 客户端会收到一个**它自己没声明过**的工具名,那一轮工具调用直接作废(客户端按名字查不到
+    /// 对应的本地实现)。流式与非流式(走中枢 `relay_core_outcome`)是两条出口,都要还原。
     #[tokio::test]
     async fn stream_restores_shortened_tool_name() {
         let long =
@@ -1836,7 +1836,7 @@ mod tests {
             "缩短后的内部名不该外泄给客户端;实际:\n{s}"
         );
 
-        // 非流式那条走中枢内核,还原早就有了;一并钉住,免得哪天两条出口又各走各的。
+        // 非流式出口也要还原,一并钉住。
         let req_body = format!(
             r#"{{"model":"sonnet","messages":[{{"role":"user","content":"weather?"}}],"tools":[{{"type":"function","function":{{"name":"{long}","parameters":{{"type":"object"}}}}}}]}}"#
         );
@@ -1912,8 +1912,8 @@ mod tests {
 
     /// F3 回归:同一场多轮对话的每一轮,上行 `conversationId` 必须是同一个。
     ///
-    /// 恒传 metadata=None 时中枢会给每个请求新生成一个 —— 上游看到的是"同一个账号每分钟开
-    /// 几十段全新会话",既丢了会话连续性,这个形状本身也不正常。
+    /// 恒传 metadata=None 时中枢会给每个请求新生成一个 —— 同一场对话的每一轮都成了一段
+    /// 全新会话,丢了会话连续性。
     #[tokio::test]
     async fn multi_turn_conversation_keeps_one_conversation_id() {
         let server = MockServer::start().await;
@@ -1926,7 +1926,7 @@ mod tests {
         let app = openai_router(state(&server.uri(), vec![cred()]));
 
         for body in [
-            // 同一场对话的第一轮与第二轮(第二轮把历史整段重发,这是所有客户端的做法)。
+            // 同一场对话的第一轮与第二轮(第二轮把历史整段重发)。
             r#"{"model":"sonnet","messages":[{"role":"user","content":"讲讲 Rust"}]}"#,
             r#"{"model":"sonnet","messages":[{"role":"user","content":"讲讲 Rust"},{"role":"assistant","content":"好"},{"role":"user","content":"再多说点"}]}"#,
             // 另一场对话。

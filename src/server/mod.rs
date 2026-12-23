@@ -26,7 +26,7 @@ pub fn server_uptime_secs() -> u64 {
 }
 
 // server::auth 中的鉴权原语(verify/extract_key)与 require_api_key 中间件
-// 统一接入下方三条协议路由(messages/openai/gemini);/health、/v1/ping 与
+// 统一接入下方四条协议路由(messages/openai/responses/gemini);/health、/v1/ping 与
 // /admin、/user 挂载的公开 UI 静态资源保持开放,不受鉴权闸影响。
 pub fn build_router(cfg: Arc<Config>) -> Router {
     build_router_with_logs(cfg, None)
@@ -66,8 +66,8 @@ pub struct PersistHandles {
     /// 用量 / 计费统计(含失败 401/403 与限流 429 事件日志):丢一拍 = 少算这段时间的钱、
     /// 且刚出的报错现场在失败/限流弹窗里查无此事。
     pub stats: Arc<crate::stats::StatsManager>,
-    /// 余额缓存:丢一拍最要命的是 `invalidate` —— 删账号时清掉的条目会随旧文件复活,
-    /// 复用同一 id 的新账号在 TTL 内(最长 5 分钟)显示已删账号的余额与订阅档位。
+    /// 余额缓存:丢一拍最要命的是 `invalidate` —— 删账号时清掉的条目会随旧文件复活;编号
+    /// 高水位若也丢失、该 id 被新账号复用,新账号就会显示已删账号的余额与订阅档位。
     pub balance: Arc<crate::balance::BalanceCache>,
     /// API-KEY 存储:丢一拍的后果更重——**刚吊销的 key 会随旧文件复活**(重启后照样鉴权通过),
     /// 刚建出并交给用户的 key 则凭空消失(用户拿着新 key 直接 401)。
@@ -76,10 +76,9 @@ pub struct PersistHandles {
     pub api_keys_path: PathBuf,
     /// 账号池 + 凭据落盘所需的上下文。
     ///
-    /// 账号池不走去抖模型,但它同样有「只在内存里」的持久结论:配额耗尽的恢复时刻、
-    /// 封号判定、冻结的 machineId。管理面重启端点已经会先刷一次,而**正常停机**
-    /// (docker stop / SIGTERM / Ctrl-C)这条路此前完全不刷 —— 于是容器重启一次,
-    /// 这些结论就全丢,下次启动又拿用户的额度把它们重新学一遍。
+    /// 账号池不走去抖模型:永久失效与额度恢复时刻在判定时当场落盘,而封禁等失败结论只随下一次
+    /// 凭据落盘写出(见 `ensure_fresh::failure_kind_is_persistent`)。故停机时也要整池写一次,
+    /// 否则尚未写出的结论重启后就丢了。
     pub pool: Arc<tokio::sync::Mutex<crate::kiro::pool::Pool>>,
     pub persist_lock: Arc<tokio::sync::Mutex<()>>,
     pub credentials_path: String,
@@ -88,16 +87,15 @@ pub struct PersistHandles {
 impl PersistHandles {
     /// 退出前的最终刷盘:把去抖窗口(约 5s)内尚未落盘的写立刻同步落下去。
     ///
-    /// 各项之间无依赖;任一失败只记 error、绝不阻断停机(停机路径宁可少落一项,也不能卡住不退)。
+    /// 各项之间无依赖;任一失败只记 error、不阻断停机(停机路径宁可少落一项,也不能卡住不退)。
     pub async fn flush_before_exit(&self) {
         // 用量/计费 + 失败/限流事件日志:去抖窗口内的记录只在内存里,不刷就少算钱、
         // 且最近这几秒的 401/403、429 现场直接消失(见 StatsManager::flush_now)。
         self.stats.flush_now().await;
-        // 余额缓存:删账号时的 invalidate 同样只置脏,不刷则残留条目随旧文件复活,
-        // 复用同一 id 的新账号会显示上一位主人的余额/订阅档位(最长 5 分钟)。
+        // 余额缓存:删账号时的 invalidate 同样只置脏,不刷则残留条目随旧文件复活
+        // (后果见 [`PersistHandles::balance`])。
         self.balance.flush_now().await;
-        // 账号池:配额恢复时刻/封号判定/冻结的 machineId 都是持久结论,不刷则容器每重启一次
-        // 就全部遗忘,下次启动拿用户的额度重新学一遍(用户为此连吃过几次 502)。
+        // 账号池:封禁等结论可能还没随其它写入落盘,不刷则重启后丢失。
         if let Err(e) = crate::kiro::credential::persist_pool_credentials_serialized(
             &self.pool,
             &self.persist_lock,
@@ -116,7 +114,7 @@ impl PersistHandles {
             return;
         }
         let store = self.api_keys.clone();
-        // `save_now` 是同步写 + fsync(可长达数十毫秒),不能占着 async 工作线程做。
+        // `save_now` 是同步写 + fsync,不能占着 async 工作线程做。
         match tokio::task::spawn_blocking(move || store.save_now()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::error!(
@@ -133,8 +131,9 @@ impl PersistHandles {
     /// 停机落盘的自保阀:仅当「内存里一把 key 都没有」**且**「磁盘上的 api_keys.json 存在却
     /// 解析不动」时返回 false。
     ///
-    /// 这一组合说明启动时那份文件根本没被读进内存(`ApiKeyStore::load` 对解析失败是静默按空继续的),
-    /// 此刻用空存储原子覆写,等于把仅存的、也许还能人工挽救的密钥文件抹掉——正是本轮要堵的那类坑。
+    /// 典型情形:启动时这份文件解析失败,逐条抢救也没救出任何 key(`ApiKeyStore::load` 会报错、
+    /// 备份并抢救,救不出就以空存储启动)。此刻用空存储原子覆写,等于把这份也许还能人工挽救的
+    /// 密钥文件抹掉。
     /// 其余情形一律照写:内存里有 key 时,那份内存态才是最新真源。
     fn api_keys_overwrite_is_safe(&self) -> bool {
         if !self.api_keys.is_empty() {
@@ -145,7 +144,8 @@ impl PersistHandles {
             Err(_) => true,
             // 空文件(或只有空白):同样没有可挽救的内容。
             Ok(raw) if raw.iter().all(|b| b.is_ascii_whitespace()) => true,
-            // 能解析成 JSON = 启动时的空存储是文件真实内容(或无关形状),覆写无损失。
+            // 能解析成 JSON:视为文件里本就没有可用的 key,照写(条目全坏时,启动载入已另存过
+            // `.corrupt.*` 备份)。
             Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw).is_ok(),
         }
     }
@@ -205,8 +205,8 @@ impl CorsPolicy {
     /// (不放行就一个 CORS 头都不加,由浏览器自己拦下,而不是我们回一个 4xx —— 后者会让
     ///  非浏览器调用方也跟着受影响)。
     ///
-    /// 比对前把两边都归一(小写、去尾斜杠):浏览器发出的 `Origin` 永远不带尾斜杠,而配置里
-    /// 顺手写成 `https://a.com/` 是最常见的写法,不归一就永远匹配不上、且毫无提示。
+    /// 比对前把两边都归一(小写、去尾斜杠):浏览器发出的 `Origin` 不带尾斜杠,而配置里可能
+    /// 写成 `https://a.com/`,不归一就匹配不上、且毫无提示。
     fn allow_origin_value(&self, origin: &str) -> Option<axum::http::HeaderValue> {
         if self.allow_any {
             return Some(axum::http::HeaderValue::from_static(
@@ -309,15 +309,13 @@ async fn cors_middleware(
 }
 
 /// 把配置 / 环境变量(`KIRO_API_KEY`)里给的 Kiro API Key 注入账号池,返回**新增**条数。
-///
-/// 缺口在于容器化部署此前只有"挂载 credentials.json"一条路:临时起一个实例、CI 里跑一次
-/// 冒烟、用 compose 的 `env_file` 统一发配置时,都得先在宿主机上落一个文件才能有账号。
+/// 容器部署据此只给环境变量就能有账号,不必先挂载 credentials.json。
 ///
 /// 两个关键决定:
 ///
 /// 1. **按 key 去重**。判据只能是 key 本身 —— 文件里那条可能是上一次注入落盘的,也可能是
 ///    运营者在面板里手工加的,两者除了 key 没有别的共同标识。不去重的话每重启一次池里就多
-///    一个同 key 的账号,轮询会把同一把 key 当成 N 个账号来铺流量,额度一样烧得更快。
+///    一个同 key 的账号,同一把 key 会被当成多个账号参与选号。
 /// 2. **新增才落盘**(由调用方执行)。看起来"只放内存里更干净",但做不到:令牌刷新与管理面
 ///    的任何一次写盘都是**整池快照**覆写 credentials.json,内存里的账号早晚会在某个说不准的
 ///    时刻被顺带写进去。与其让落盘时机随机,不如在启动时确定地写一次 —— 账号从此有稳定编号,
@@ -409,9 +407,9 @@ pub fn build_router_with_persist_handles(
     // 捕获进程启动时刻(幂等):admin system-info 端点据此算 uptimeSecs。
     // 首次调用置入,后续调用(如测试重复建 router)不覆盖,保留最早时刻。
     let _ = SERVER_START.get_or_init(Instant::now);
-    // 伪装身份的静态配置灌进进程级默认值:令牌刷新那条链路拿不到 Config,靠它取版本号。
+    // 客户端身份的静态配置灌进进程级默认值:令牌刷新那条链路拿不到 Config,靠它取版本号。
     crate::kiro::provider::init_impersonation_defaults(&cfg);
-    // TLS 后端按配置选定(运行时可切):自签 CA 代理下往往只有一个后端握得上手。
+    // TLS 后端按配置选定(改配置重启即生效):自签 CA 代理下可能只有一个后端握得上手。
     crate::http::init_tls_backend(&cfg);
     // 浏览器跨源策略快照;来源清单为空 = 关掉 CORS,此时连中间件都不挂。
     let cors = CorsPolicy::from_config(&cfg);
@@ -450,12 +448,11 @@ pub fn build_router_with_persist_handles(
     }
     // 机器 ID 一次性冻结并落盘。
     //
-    // 此前 machineId 是**每次请求现算**的 `sha256("KotlinNativeAPI/" + 当前 refreshToken)`,
-    // 从不落盘。而刷新响应会回带新的 refreshToken(我们照收),于是同一个账号**每刷新一次
-    // 就换一台机器**——真实设备绝不会这样,这是最刺眼的一种身份漂移。
+    // 没有合法 machineId 的 OAuth 凭据只能按当前 refreshToken 现算,刷新响应带回新的
+    // refreshToken 时 machineId 就会跟着变,故要冻结落盘。
     //
-    // 冻结只补给"还没有 machineId"的凭据,且仅在配置未全局指定 machineId 时进行
-    //(配置级本就是让整池共用一个身份的开关,冻结会把它固化进每条凭据、日后改不动)。
+    // 只处理没有合法自带值的凭据,且仅在配置没有合法的全局 machineId 时进行:优先级是凭据自带 >
+    // 配置全局 > 派生,把派生值固化进凭据会让配置失效(见 `credential::freeze_machine_ids`)。
     let frozen = credential::freeze_machine_ids(&mut creds, cfg.machine_id.as_deref());
     if frozen > 0 {
         tracing::info!(
@@ -463,8 +460,7 @@ pub fn build_router_with_persist_handles(
             "已为无 machineId 的凭据一次性派生并冻结机器 ID(此后不再随 refreshToken 轮换而漂移)"
         );
     }
-    // 冻结出的 machineId 与新注入的账号都要写回,且**合并成一次写**:两件事各写一次的话,
-    // 后一次会拿着自己那份快照把前一次的结果覆盖掉。
+    // 冻结出的 machineId、新注入的账号与补上的默认 profileArn 合并成一次写回。
     let profiles_filled = creds
         .iter_mut()
         .map(|c| usize::from(credential::fill_social_profile(c)))
@@ -491,7 +487,7 @@ pub fn build_router_with_persist_handles(
     // relay 数据面记录用量/失败/限流,admin 只读查询,二者共用同一 Arc<StatsManager>。
     let stats = crate::stats::StatsManager::load_from_credentials_path(&cfg.credentials_path);
     // API-KEY 存储:数据目录同 stats,由 credentials_path 父目录推断 api_keys.json。
-    // auth 闸 / relay 归属 / admin / user 共用同一 Arc<ApiKeyStore>(后续阶段接入消费方)。
+    // auth 闸 / relay 归属 / admin / user 共用同一 Arc<ApiKeyStore>。
     // 路径单独留一份:停机落盘的自保阀要按它判磁盘文件是否还解析得动(store 自己不外露路径)。
     let api_keys_path = crate::apikey::api_keys_path_from(&cfg.credentials_path);
     let api_keys = crate::apikey::ApiKeyStore::load(api_keys_path.clone());
@@ -503,16 +499,13 @@ pub fn build_router_with_persist_handles(
     let runtime_cfg = crate::config::shared_runtime_config(&cfg);
     let messages_state = MessagesState {
         pool,
-        // 共享出站客户端:此 state.client 既服务中转数据面(relay/provider::call 的
-        // SSE 长流)又服务控制面(登录/余额/模型/刷新的一问一答)。因数据面需容忍长流,
-        // 不能加整请求超时(会误杀),故统一取流式客户端——connect_timeout 界定建连、
-        // read_timeout 界定读取停顿(每读一段即重置),两面消费者都得到有界超时护栏,
-        // 修复上游卡死时连接无限期挂起(HTTP TIMEOUT 发现 #5)。
+        // 流式客户端:connect_timeout 界定建连、read_timeout 界定读取停顿(每读一段即重置),
+        // 无整请求超时。管理面的交互式登录用它;中转数据面按账号的代理另取
+        // `crate::http::streaming_for`,超时口径相同。
         client: crate::http::streaming(),
         // 控制面(一问一答)客户端:令牌刷新 / 余额 / 模型清单等短小请求经此发出。
         // 由 http::unary() 构造——connect_timeout + 整请求 timeout 硬顶,使控制面上游
-        // 卡死时在上限内失败,不会无限期挂起(HTTP TIMEOUT 发现 #6)。与数据面
-        // client(流式、无整请求超时)分离,因数据面需容忍 SSE 长流、加硬顶会误杀。
+        // 卡死时在上限内失败,不会无限期挂起。流式客户端不能加这道硬顶:SSE 长流会被误杀。
         control_client: crate::http::unary(),
         cfg: cfg.clone(),
         runtime_cfg: runtime_cfg.clone(),
@@ -530,21 +523,20 @@ pub fn build_router_with_persist_handles(
         // admin 日志端点据此读历史 + 订阅广播;None 时端点 503。
         log_capture,
         // 令牌刷新上下文:per-credential 单飞锁 + credentials.json 路径 + 落盘锁。
-        // 三条协议路由 + admin balance/models 共用同一份,使并发刷新同一凭据单飞、
+        // 四条协议路由 + admin balance/models 共用同一份,使并发刷新同一凭据单飞、
         // 刷新后原子落盘,修复级联 401(Bug A)与重启后旧 token 401(Bug B)。
         refresh_ctx: refresh_ctx.clone(),
     };
 
-    // 活跃账号的令牌提前续期。只对近期真被选中过的账号生效 —— 全池定时续期会给每个账号
-    // 造出一条永不停歇的后台心跳,而本项目的账号已被上游以 security precaution 封过。
-    // 详见 `kiro::keepalive` 模块头。
+    // 活跃账号的令牌提前续期。只对近期真被选中过的账号生效,不做全池定时续期 ——
+    // 后者会给每个账号都添上与用户请求无关的周期性上游调用。详见 `kiro::keepalive` 模块头。
     crate::kiro::keepalive::spawn(
         messages_state.pool.clone(),
         messages_state.control_client.clone(),
         messages_state.refresh_ctx.clone(),
     );
 
-    // 三条协议路由(/v1/messages、OpenAI 兼容、Gemini 兼容)共用同一 MessagesState,
+    // 四条协议路由(/v1/messages、OpenAI Chat、OpenAI Responses、Gemini)共用同一 MessagesState,
     // 先 merge 成一组再统一 .layer() 鉴权闸——axum 的 .layer() 只作用于其之前
     // 已注册到该 Router 的路由,故必须在合并进顶层 Router 之前单独 layer,
     // 否则 health/ping/webui 也会被一并挡住。
@@ -593,7 +585,7 @@ pub fn build_router_with_persist_handles(
 
     // Admin REST API 单独一组:鉴权用 admin_api_key,未配置则回退主 api_key。
     // 与协议组各自独立 layer,互不影响——协议组用 api_key,admin 组用 admin_api_key 优先。
-    // Admin 复用 messages_state:其已携带同一个 `Arc<StatsManager>`(上方 line 28-34 构造),
+    // Admin 复用 messages_state:其已携带同一个 `Arc<StatsManager>`(上方构造),
     // 故 admin 只读查询与 relay 记录写入共享同一内存存储,无需再建第二份。
     let admin = crate::admin::admin_api_router(messages_state)
         .layer(axum::middleware::from_fn_with_state(
@@ -616,7 +608,7 @@ pub fn build_router_with_persist_handles(
     // 这两组的暴露面和协议端点完全不是一回事:未配置 admin_api_key/api_key 时管理面是
     // 完全开放的(首次部署体验,见 auth_startup_warnings),此时若再放开跨源读取,运营者
     // 浏览器里打开的任意一个网页都能把 /api/admin/credentials(账号、密钥、统计)读走 ——
-    // 服务只要对那台机器可达(localhost / 内网)就成立,而这恰恰是自部署最常见的形态。
+    // 服务只要对那台机器可达(localhost / 内网)就成立。
     // 只有把管理前端单独部署在别的域名下时才需要 cors_allow_admin,且届时必须先设好管理员密钥。
     let admin_cors = cors.as_ref().filter(|_| cfg.cors_allow_admin);
     let admin = with_cors(admin, admin_cors);
@@ -654,24 +646,22 @@ pub fn build_router_with_persist_handles(
 }
 
 /// 凭据文件逐条抢救时,最多逐条打印多少条坏账号的明细(其余只计入总数)。
-/// 上限的理由:生产 credentials.json 有约千条账号,整体格式走样时不能让启动日志被刷爆
+/// 上限的理由:账号多而整体格式走样时,不能让启动日志被刷爆
 /// (日志同时进实时日志面板的环形缓冲,刷爆等于把别的线索一起冲掉)。
 const MAX_BAD_CREDENTIAL_LOGS: usize = 20;
 
-/// 载入账号池凭据——**解析失败绝不静默当空池**。
+/// 载入账号池凭据——**解析失败不得静默当空池**。
 ///
-/// 为什么不能再写 `credential::load(..).unwrap_or_default()`:生产的 credentials.json 是运营者
-/// 手工放置 / drop-in 的大数组(约 1000 个账号、数 MB),而 `load` 是整份文件 all-or-nothing 的
-/// serde —— 任何**一条**账号写坏(`expiresAt` 不是 RFC3339、缺 `accessToken`/`refreshToken`、
-/// `authMethod` 不是 social/idc、数组里多一个逗号)都会让整份文件解析失败。旧写法把 `Err` 丢掉:
-/// 进程带着 0 账号池启动、日志里一个字都没有,运营者只看到 relay 全 503、面板 `total: 0`,于是
-/// 「那就重新加一个账号」——admin 侧的原子落盘会用内存里的空池整份覆写 credentials.json,
-/// 约千个账号的 refreshToken 当场蒸发且不可逆。
+/// 为什么不能写 `credential::load(..).unwrap_or_default()`:手工提供的 credentials.json 可能包含
+/// 多条记录,而 `load` 是整份文件 all-or-nothing 的 serde —— 任何**一条**账号写坏(`expiresAt`
+/// 不是 RFC3339、缺 `accessToken`/`refreshToken`、不受支持的 `authMethod`、数组里多一个逗号)都会
+/// 让整份文件解析失败。丢掉 `Err` 的话,进程会带着 0 账号池启动而没有任何提示;运营者此时在
+/// 管理面重新加账号,原子落盘就会用内存里的池整份覆写 credentials.json,原有账号的凭据全部丢失。
 ///
 /// 故这里做三件事(与 `stats::usage` 对损坏文件的处理同规格):
 /// 1. **原样备份**:把当前文件复制成 `{path}.corrupt.{unix秒}.{序号}`,此后任何原子写都覆不掉它;
 /// 2. **逐条抢救**:文件本体仍是 JSON 数组时按条反序列化,坏条目跳过、好账号照常入池
-///    (1 条坏账号不再拖垮另外 999 个,中转继续可用);
+///    (一条坏账号不再拖垮其余账号,中转继续可用);
 /// 3. **大声报错**:error 日志给出坏条目位置、备份路径与后果说明,让运营者知道该修文件而非重加账号。
 fn load_credentials_resilient(path: &str) -> Vec<credential::Credential> {
     let err = match credential::load(path) {
@@ -726,7 +716,7 @@ fn salvage_credentials(raw: &[u8]) -> (Vec<credential::Credential>, usize, usize
     let mut out = Vec::with_capacity(total);
     let mut skipped = 0usize;
     for (index, entry) in entries.into_iter().enumerate() {
-        // 定位信息只取 id(和数组下标),**绝不打印 token/邮箱**——这些日志会进实时日志面板与文件。
+        // 定位信息只取 id(和数组下标),**不得打印 token/邮箱**——这些日志会进实时日志面板与文件。
         let id_hint = entry
             .get("id")
             .map(|v| v.to_string())
@@ -756,7 +746,7 @@ fn salvage_credentials(raw: &[u8]) -> (Vec<credential::Credential>, usize, usize
 /// 新文件。复制则两头都保住:原文件留在原地供人工修复,备份档任凭后续原子写也覆不掉。
 ///
 /// 幂等:同一份坏内容已经备份过(存在字节完全相同的 `.corrupt.*`)就不再重复备份,
-/// 否则容器反复重启会在数据盘上堆出一摞数 MB 的副本。
+/// 否则容器反复重启会在数据盘上堆出一摞副本。
 fn backup_corrupt_credentials(path: &str, raw: &[u8]) -> Option<PathBuf> {
     if let Some(existing) = existing_identical_backup(path, raw) {
         return Some(existing);
@@ -823,7 +813,7 @@ fn corrupt_backup_path(path: &Path) -> PathBuf {
 }
 
 /// 找同目录下内容与 `raw` 逐字节相同的既有 `{basename}.corrupt.*` 备份(有则本次不必再备份)。
-/// 先比长度再比内容:长度不同直接跳过,避免为每个候选都读一遍数 MB 的文件。
+/// 先比长度再比内容:长度不同直接跳过,避免为每个候选都整份读一遍。
 fn existing_identical_backup(path: &str, raw: &[u8]) -> Option<PathBuf> {
     let p = Path::new(path);
     let (dir, file_name) = (p.parent()?, p.file_name()?.to_string_lossy().into_owned());
@@ -903,8 +893,7 @@ fn auth_startup_warnings(cfg: &Config) -> Vec<String> {
 /// 停机信号:SIGTERM(`docker stop`/编排器回收)或 SIGINT(Ctrl-C)任一到达即返回。
 /// 非 unix 平台只等 Ctrl-C。
 ///
-/// 容器里本进程常是 PID 1:不处理 SIGTERM 就会一直等到宽限期结束被 SIGKILL,
-/// 在途 SSE 长流被硬掐、未刷盘的统计丢失。
+/// 不处理 SIGTERM 的话,在途 SSE 长流会被硬掐、未刷盘的统计丢失。
 async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -939,12 +928,11 @@ async fn shutdown_signal() {
 /// 为什么必须有上界:admin 实时日志 SSE(`/api/admin/logs/stream`)是**无限流**——它只在
 /// 广播发送端释放时才结束,而发送端由路由 state 持有,服务器活着就不会释放。axum 的
 /// `with_graceful_shutdown` 要等所有在途响应结束才返回,故只要有一个管理页开着日志流,
-/// 停机就会永远卡住,最后被容器宽限期结束时的 SIGKILL 硬掐——在途中转流照样被切断,
-/// 统计最终刷盘反而彻底跳过,和不做优雅停机相比只坏不好。
+/// 停机就会一直等下去,直到容器宽限期结束时被 SIGKILL 硬掐——在途中转流照样被切断,
+/// 最终刷盘也随之跳过。
 ///
-/// 取 8s 的理由:必须**短于**容器宽限期(docker stop 默认 10s、本仓 compose 未改;
-/// 编排器一般 30s),给窗口到期后的刷盘 + 收尾留出余量;同时长于绝大多数在途一问一答
-/// 请求(控制面有整请求超时护栏),正常停机仍能干净排空。
+/// 取 8s 的理由:必须**短于**容器宽限期(docker stop 默认 10s,本仓 compose 未改),给窗口
+/// 到期后的刷盘 + 收尾留出余量。
 const SHUTDOWN_DRAIN_WINDOW: Duration = Duration::from_secs(8);
 
 /// 等服务器结束,但只给"停机信号已到"之后的排空阶段有界的等待时长。
@@ -997,7 +985,7 @@ pub async fn serve(
     // SSE 长流)跑完才返回,而不是被 SIGKILL 硬掐。
     //
     // 但这份等待必须封顶(见 SHUTDOWN_DRAIN_WINDOW):admin 日志 SSE 是无限流,单靠
-    // graceful shutdown 会永远等下去。故信号 future 在放行 axum 的同时经 oneshot 通知
+    // graceful shutdown 会一直等下去。故信号 future 在放行 axum 的同时经 oneshot 通知
     // 本函数开始计时,由 drain_with_deadline 给排空阶段设上界。
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
     let server = axum::serve(
@@ -1025,7 +1013,7 @@ pub async fn serve(
         );
     }
     // 无论是干净排空还是窗口到期,最终刷盘都必须跑且只跑一次:把去抖窗口内(约 5s)
-    // 未落盘的写全部落下去,否则每次停机都静默丢这一段。
+    // 未落盘的写全部落下去,否则停机会静默丢掉这一段。
     //
     // 范围不能只有统计:API-KEY 的增删同样是「置脏 + 等下一拍」,而它丢一拍是安全问题——
     // 管理员刚吊销的 key 会随旧 api_keys.json 复活、重启后继续鉴权通过(见 PersistHandles)。
@@ -1154,7 +1142,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
-    /// 关键回归:多模态请求(base64 内联图片)的 body 轻易超过 axum 默认的 2MB 上限。
+    /// 关键回归:多模态请求(base64 内联图片)的 body 可能超过 axum 默认的 2MB 上限。
     /// 协议组不显式抬高上限时,body 在 handler 之前就被 `Json` 提取器拒掉——`/v1/messages`
     /// 会把这次拒绝映射成 400,表现为"发个稍大的图就报参数错误",而账号池为空时本该是 503。
     /// 故断言 503:没有 DefaultBodyLimit 这一层,它会退化成 400。
@@ -1431,7 +1419,7 @@ mod tests {
     /// 仅用 store key 部署(config 里 api_key / admin_api_key 都没配)时,/admin API **仍开放**。
     ///
     /// 这是防"首次部署自锁"的回归测试,与直觉相反故写明:store key 是**用户级**凭据,在 admin
-    /// 闸永远不放行。若让它把 admin 闸判成"已配置鉴权",首次部署的运营者一在开放面板里建出第一把
+    /// 闸不放行。若让它把 admin 闸判成"已配置鉴权",首次部署的运营者一在开放面板里建出第一把
     /// API-KEY,下一次 /api/admin/* 就 401——而能开锁的管理员凭据一把都不存在,产品内再无自救途径。
     /// 故 admin 闸的"是否已配置"只认管理员级凭据(admin_api_key,缺省回退 api_key);运营者据此
     /// 仍能在开放面板里调 PUT /config/auth-keys 设好管理员密钥,当场收口(见 auth.rs 同名回归测试)。
@@ -1527,8 +1515,8 @@ mod tests {
         );
     }
 
-    /// admin_api_key 与 api_key 均未设置、且 store 里一条 key 都没有时,admin API 开放访问
-    /// (首次运行体验;只要出现任一鉴权材料就不再开放,见上一条测试)。
+    /// admin_api_key 与 api_key 均未设置时,admin API 开放访问(首次运行体验)。
+    /// 只有设了管理员级凭据才收口,建 store key 不算(见 `admin_stats_open_when_only_store_keys_exist`)。
     #[tokio::test]
     async fn admin_stats_open_when_no_keys_configured() {
         let app = build_router(Arc::new(Config::default()));
@@ -1640,7 +1628,7 @@ mod tests {
     }
 
     /// 关键回归:连接永不结束(admin 日志 SSE 就是这种无限流)时,等待必须在窗口到期后
-    /// 放弃并返回 None,由调用方继续刷盘退出——而不是永远挂着等 SIGKILL。
+    /// 放弃并返回 None,由调用方继续刷盘退出——而不是一直挂着等 SIGKILL。
     #[tokio::test]
     async fn drain_gives_up_when_connection_never_ends() {
         let started = Instant::now();
@@ -1668,7 +1656,7 @@ mod tests {
         v
     }
 
-    /// 两条好账号中间夹一条坏账号(`expiresAt` 不是 RFC3339)——生产最常见的坏法:
+    /// 两条好账号中间夹一条坏账号(`expiresAt` 不是 RFC3339):
     /// 整份 credentials.json 因**一条**账号写坏而 serde 全盘失败。
     const MIXED_CREDENTIALS_JSON: &str = r#"[
   {"id": 1, "accessToken": "at-1", "refreshToken": "rt-1", "expiresAt": "2099-01-01T00:00:00Z", "authMethod": "social"},
@@ -1677,8 +1665,7 @@ mod tests {
 ]"#;
 
     /// 关键回归:一条坏账号不得把整个池吃成 0,且坏文件必须先被原样备份。
-    /// 旧写法 `credential::load(..).unwrap_or_default()` 会静默返回空池 —— 运营者据此
-    /// "重新加账号",admin 的原子落盘随即用空池整份覆写掉约千个账号的凭据。
+    /// 静默返回空池的话,运营者据此"重新加账号",admin 的原子落盘会整份覆写掉原有账号的凭据。
     #[test]
     fn corrupt_credentials_file_is_backed_up_and_salvaged_entry_by_entry() {
         let dir = unique_temp_dir("credsalvage");
@@ -1711,7 +1698,7 @@ mod tests {
             assert_eq!(mode, 0o600, "凭据备份必须 0600,实际 {mode:o}");
         }
 
-        // 再来一次(模拟容器反复重启):同一份坏内容不重复堆备份,不把数据盘撑爆。
+        // 再来一次(模拟重启):同一份坏内容不重复堆备份。
         let again = load_credentials_resilient(p);
         assert_eq!(again.len(), 2);
         assert_eq!(corrupt_backups(&dir).len(), 1, "同一份坏内容不应重复备份");
@@ -1826,10 +1813,8 @@ mod tests {
     /// 关键回归:停机刷盘的句柄集合必须**覆盖余额缓存与失败/限流事件日志**。
     ///
     /// 这两样和 API-KEY 一样是「改内存 + 置脏 + 等约 5s 的下一拍」,而 SIGTERM 收尾里那一拍
-    /// 根本轮不到(进程退出,运行时随之销毁)。此前 `build_router_with_persist_handles` 连余额
-    /// 句柄都不交出来,`serve()` 结构上就没法刷它:删账号时清掉的条目随旧文件复活,复用同一
-    /// id 的新账号在 TTL 内(最长 5 分钟)显示上一位主人的余额;刚出的 401/403、429 现场则在
-    /// 重启后从失败/限流弹窗里消失。
+    /// 根本轮不到(进程退出,运行时随之销毁)。漏刷的后果:删账号时清掉的余额条目随旧文件复活;
+    /// 刚出的 401/403、429 现场则在重启后从失败/限流弹窗里消失。
     #[tokio::test]
     async fn shutdown_flush_persists_balance_cache_and_event_logs() {
         let dir = unique_temp_dir("balevflush");
@@ -1905,7 +1890,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 自保阀:磁盘上的 api_keys.json 解析不动(启动时被静默按空载入)且内存里一把 key 都没有时,
+    /// 自保阀:磁盘上的 api_keys.json 解析不动(启动时没抢救出任何 key)且内存里一把 key 都没有时,
     /// 停机刷盘必须**跳过**写入 —— 否则空存储会把这份仍可人工挽救的密钥文件当场抹掉。
     #[tokio::test]
     async fn shutdown_flush_does_not_clobber_unparseable_api_keys_file() {
@@ -2035,7 +2020,7 @@ mod tests {
     /// 为什么这条必须钉死:没配管理员密钥时管理面是完全开放的(首次部署体验),此时若跟着
     /// 协议端点一起无条件放开跨源,运营者浏览器里打开的任意一个网页都能把
     /// `/api/admin/credentials`(账号、密钥、统计)读走并回传 —— 服务只要对那台机器可达
-    /// (localhost / 内网)就成立,而这正是自部署最常见的形态。
+    /// (localhost / 内网)就成立。
     #[tokio::test]
     async fn admin_api_is_not_cors_opened_by_default_but_can_be_opted_in() {
         let app = build_router(Arc::new(Config::default()));
@@ -2129,8 +2114,8 @@ mod tests {
 
     /// 注入的编号必须接着**高水位**往下发,而不是从 1 重来。
     ///
-    /// 这是最容易埋雷的一处:用量统计、失败/限流日志、余额缓存全部按账号 id 归档,
-    /// 注入的账号一旦占到一个随后又被池分配出去的编号,两个账号的数据就永远分不开了。
+    /// 用量统计、失败/限流日志、余额缓存全部按账号 id 归档,注入的账号一旦占到一个随后又被
+    /// 池分配出去的编号,两个账号的数据就分不开了。
     /// 一并钉住去重:文件里已有同一把 key、以及同一批里写了两遍,都只能进一个。
     #[test]
     fn injected_api_keys_dedupe_and_continue_the_id_high_water_mark() {
@@ -2204,8 +2189,7 @@ mod tests {
         }
     }
 
-    /// 关键回归:容器化部署此前只能靠挂载 credentials.json 才有账号,
-    /// 没法用一个环境变量塞把 ksk 就把服务起起来。
+    /// 关键回归:没有 credentials.json、只用环境变量给了 ksk 时,池里也必须有可用账号。
     ///
     /// 同时钉住两件事:注入的账号要**落盘**(拿到稳定编号,统计/用量不会每次重启换号),
     /// 且重启后**不得重复导入**同一把 key(否则每重启一次池里就多一个同 key 的账号)。

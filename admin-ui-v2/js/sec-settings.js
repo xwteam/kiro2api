@@ -1,18 +1,20 @@
 /* kiro2api Admin UI v2 — sec-settings.js
    Settings section (#sec-settings): a 2-column responsive card grid
-   (Auth Keys first, Load Balancing second; side-by-side on md+, stacked
-   on narrow screens).
+   (side-by-side on md+, stacked on narrow screens), then a full-width
+   card of integration examples.
 
    1. Auth Keys        — GET (masked) /api/admin/config/auth-keys,
                          PUT {apiKey?, adminApiKey?}; on admin-key change the
                          local session key is updated so the session survives.
    2. Load Balancing  — GET/PUT /api/admin/config/load-balancing {mode}.
+   3. Client Identity — GET/PUT /api/admin/config/client-identity (saved values
+                         take effect after a restart), GET …/check for versions.
 
    (The supported-models list now lives on its own Models page — sec-models.js.
     The Server Info / system-info module now lives on the Dashboard.)
 
    Public entry: registers K.sections.settings = { init, onShow, onHide }.
-   Dynamic values via textContent; static labels via data-i18n. */
+   Labels are composed with t() at build time; the shell is rebuilt on langchange. */
 (function () {
   'use strict';
 
@@ -87,14 +89,14 @@
     container.appendChild(header);
 
     // 2-column responsive grid (collapses to 1 column on narrow screens).
-    // Order: Auth Keys first, then Load Balancing.
+    // Order: Auth Keys, Load Balancing, Client Identity.
     var grid = el('div', 'settings-grid'); grid.id = 'settingsGrid';
     grid.appendChild(buildAuthKeysCard());
     grid.appendChild(buildLoadBalancingCard());
     grid.appendChild(buildClientIdentityCard());
     container.appendChild(grid);
 
-    // 集成示例(全宽,置于两张设置卡之下):协议 × 语言的可复制代码片段。
+    // 集成示例(全宽,置于设置卡之下):协议 × 语言的可复制代码片段。
     container.appendChild(buildIntegrationCard());
 
     if (K.i18n) K.i18n.apply(container);
@@ -246,7 +248,7 @@
 
   // ---------- Integration Examples ----------
   // 协议 × 语言的可复制接入片段(base URL 由当前站点自动推导;密钥用占位符)。
-  // 与 codex-proxy 设置页的「集成示例」同思路:上排选协议、下排选语言、下方代码 + 复制。
+  // 上排选协议、下排选语言、下方代码 + 复制。
   var intProto = 'openai';   // openai | anthropic | gemini
   var intLang = 'python';    // python | node | curl
   var EXAMPLE_MODEL = 'claude-sonnet-4.5';   // 默认展示可用模型
@@ -257,7 +259,8 @@
   }
 
   // 返回 { '<proto>-<lang>': '代码串' }。base 由 origin 推导:OpenAI=/v1、Anthropic=根(SDK
-  // 自动补 /v1/messages)、Gemini=/v1beta。密钥/模型用占位与默认可用模型。
+  // 自动补 /v1/messages)、Gemini=根 + 接口版本 v1beta(SDK 自己拼路径,
+  // 地址里再带 /v1beta 会 404)。密钥/模型用占位与默认可用模型。
   function buildSnippets(origin, key, model) {
     var oai = origin + '/v1';
     return {
@@ -303,13 +306,13 @@
       'gemini-python':
         'from google import genai\n\n' +
         'client = genai.Client(\n    api_key="' + key + '",\n' +
-        '    http_options={"base_url": "' + origin + '/v1beta"},\n)\n\n' +
+        '    http_options={"base_url": "' + origin + '", "api_version": "v1beta"},\n)\n\n' +
         'resp = client.models.generate_content(\n    model="' + model + '",\n    contents="Hello",\n)\n' +
         'print(resp.text)',
       'gemini-node':
         'import { GoogleGenAI } from "@google/genai";\n\n' +
         'const ai = new GoogleGenAI({\n    apiKey: "' + key + '",\n' +
-        '    httpOptions: { baseUrl: "' + origin + '/v1beta" },\n});\n\n' +
+        '    httpOptions: { baseUrl: "' + origin + '", apiVersion: "v1beta" },\n});\n\n' +
         'const resp = await ai.models.generateContent({\n    model: "' + model + '",\n    contents: "Hello",\n});\n' +
         'console.log(resp.text);',
       'gemini-curl':

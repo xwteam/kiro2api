@@ -4,19 +4,19 @@
    Renders a PAGINATED LIST (one account per row, 10 per page) from
    GET /api/admin/credentials and wires all per-account actions
    (enable/disable, priority/weight, reset strikes, balance, usage,
-   failure/throttle logs, model refresh, delete) plus the multi-flow
-   "Add Account" dropdown (Builder-ID device login, IAM Identity Center SSO,
-   SSO token import, and bulk import). Model-refresh surfaces the backend's
-   per-account errors[] with reasons.
+   failure/throttle logs, delete) plus the multi-flow "Add Account" dropdown
+   (Builder-ID device login, IAM Identity Center SSO, SSO token / web cookie /
+   local cache import, pasted refresh token, and bulk import). Model refresh
+   lives on the Models page (sec-models.js).
 
-   Layout mirrors the old React credential-card: a full-width row per account
-   with #id, nickname/email, health + auth badges, a stats line (weight /
+   Layout: a full-width row per account
+   with #id, nickname/email, health + auth badges, a stats line (priority /
    success / failure / throttle / RPM / remaining) and an action cluster.
    Client-side pagination: 10 rows/page + 上一页/下一页 + 第 X / Y 页（共 N 个）.
 
    Public entry: registers K.sections.accounts = { init, onShow, onHide }.
    Dynamic values are set via textContent; static labels via data-i18n so
-   K.i18n.apply(sectionEl) fills them — NO hardcoded visible strings. */
+   K.i18n.apply(sectionEl) fills them. */
 (function () {
   'use strict';
 
@@ -75,8 +75,8 @@
   function fmtCost(n) { n = Number(n); return isFinite(n) ? n.toFixed(2) : '0.00'; }
   function fmtCredits(n) { n = Number(n); return isFinite(n) ? n.toFixed(1) : '0.0'; }
 
-  // ---------- lucide icons (inline SVG, matching the reference panel's icon set) ----------
-  // Paths lifted verbatim from lucide-react so the icon set matches 1:1.
+  // ---------- lucide icons (inline SVG) ----------
+  // Paths come from lucide-react.
   var LUCIDE = {
     wallet: '<path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/>',
     fileText: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/>',
@@ -179,22 +179,17 @@
   var balanceMap = Object.create(null);  // id -> balance response (for global-credits sum + per-row remaining)
   // id -> 实时 RPM。GET /credentials 的 CredentialStatusItem **没有** rpm 字段
   // (src/admin/handler.rs account_to_item),每账号 RPM 只在 GET /rpm 的
-  // byCredential 里。老写法直接读 acc.rpm,于是满载时每行也恒显示 0,
-  // 运维排查流量倾斜会误判成"所有账号都闲着"。
+  // byCredential 里,别去读 acc.rpm。
   var rpmByCred = Object.create(null);
   var dailyToday = null;                  // today's usage/daily row (credits + cost)
   var queryingInfo = false;               // guards the "query info" fan-out
-  var autoQueryToken = 0;                  // bumps to cancel an in-flight auto-query when the list reloads
+  var autoQueryToken = 0;                  // bump to cancel the in-flight balance fan-out (auto or manual)
   var statusFilter = 'all';                // 账号状态筛选(工具栏下拉)
 
-  // 账号列表的静默自动刷新。
+  // 账号列表的静默自动刷新:停用、冷却结束、令牌过期等变化,不重拉就不会反映到页面上。
   //
-  // 没有它,页面打开那一刻的快照会一直冻着:账号被上游封了、冷却结束恢复了、令牌过期了,
-  // 面板全都不会变。运维照着一屏过时的徽章做判断,比没有徽章更糟 —— 尤其是新加的状态
-  // 筛选,「封禁账号 (0)」这种数字看着像结论,其实可能是十分钟前的。
-  //
-  // 只重拉**列表接口**(读的是进程内存,便宜);**绝不**顺带重跑余额扇出 —— 那是逐个打
-  // 上游的,每 30 秒来一遍等于给 AWS 送风控。余额仍由「查询信息」按需触发。
+  // 只重拉**列表接口**(不触上游);**绝不**顺带重跑余额扇出 —— 那要逐个账号查询,
+  // 只由进入本页、重载列表或「查询信息」触发。
   var AUTO_REFRESH_MS = 30000;
   var autoRefreshTimer = null;
   var lastLoadedAt = 0;
@@ -203,8 +198,8 @@
   // 取最先命中的那一档,以运维要采取的动作为准 —— 封禁要换号,额度耗尽要等重置或换号,
   // 单纯冷却等一会儿即可,三者处置完全不同,不能混成一个"异常"。
   //
-  // `statusReason` 由后端按上游响应体判定(封禁/额度/令牌过期/限流),`healthStatus` 只答
-  // "能不能选中"。两者正交,所以这里要一起看。
+  // `statusReason` 是最近一次识别出的失败原因(后端按上游响应判定,重置或有效的成功后清空),
+  // `healthStatus` 是停用 / 封禁 / 冷却 / strike 的分级。只看其中一个会漏,所以这里一起看。
   //
   // `remaining` 为该账号最近一次余额查询的剩余积分(尚未查过则 undefined)。**必须显式传入**
   // 而不是在函数里读 balanceMap:分档要保持纯函数才好单测,也才好在"余额刚回来"时按单个
@@ -213,13 +208,12 @@
     if (acc.disabled) return 'disabled';
     var reason = acc.statusReason || 'none';
     if (reason === 'banned') return 'banned';
-    // 续期被拒:refreshToken 在、格式也对,是上游不给续。刷多少次都没用,和"过期了刷一下
-    // 就好"是两回事 —— 必须单列一档,否则运维会一直等它自愈。
+    // 续期被上游拒绝:和"过期了刷一下就好"是两回事,该去核查账号本身 —— 必须单列一档,
+    // 否则运维会一直等它自愈。
     if (reason === 'refresh_denied') return 'refreshDenied';
     // 额度耗尽有两条来源,缺一不可:
     //  ① 上游明确回过配额错误(statusReason==='quota')——但这要等到该账号真被选中并失败;
-    //  ② 余额查询回来的剩余已归零——账号可能还没轮到就已经没额度了,只等①会一直把它
-    //     显示成健康,而它下一次被选中必然失败。
+    //  ② 余额查询回来的剩余已归零——账号可能还没被选中过,只等①会把它显示成健康。
     if (reason === 'quota') return 'quota';
     if (typeof remaining === 'number' && remaining <= 0) return 'quota';
     // 过期:令牌到期时刻已过。注意这与 statusReason==='token_expired' 不同 —— 后者是
@@ -269,8 +263,7 @@
     paintFreshness();
   }
 
-  // 「更新于 N 秒前」。把新鲜度**显示出来**,是这条改动的另一半:即便刷新挂了,
-  // 运维也能一眼看出屏幕上的数字是几分钟前的,而不是把陈旧快照当成当前事实。
+  // 「更新于 N 秒前」:即便自动刷新失败,运维也能看出屏幕上的数字是多久以前的。
   function paintFreshness() {
     var elFresh = document.getElementById('accountsFreshness');
     if (!elFresh || !lastLoadedAt) return;
@@ -280,7 +273,7 @@
     else if (secs < 60) txt = t('acc.freshSec').replace('{n}', secs);
     else txt = t('acc.freshMin').replace('{n}', Math.floor(secs / 60));
     elFresh.textContent = txt;
-    // 超过两拍还没刷新成功 = 大概率刷新链路断了,变灰提示别再当成实时数据。
+    // 超过两拍还没刷新成功就转为警示色,提示别再当成实时数据。
     elFresh.className = 'text-muted' + (secs > AUTO_REFRESH_MS / 500 ? ' is-stale' : '');
   }
 
@@ -364,16 +357,15 @@
 
     var actions = el('div', 'section-actions');
 
-    // Add-account split dropdown — mirrors the reference "添加账号" DropdownMenu:
-    // a "登录 / 授权" group (Builder-ID / IAM Identity Center / SSO Token) then a
-    // "手动" group (粘贴 Refresh Token / 批量导入 JSON).
+    // Add-account split dropdown ("添加账号"):
+    // a "登录 / 授权" group, then a "手动" group.
     var addWrap = el('div', 'add-menu-wrap');
     var addBtn = el('button', 'btn btn-primary'); addBtn.type = 'button';
     addBtn.appendChild(document.createTextNode('＋ '));
     addBtn.appendChild(elI18n('span', null, 'acc.add'));
     addBtn.appendChild(document.createTextNode(' ▾'));
     var addMenu = el('div', 'add-menu');
-    // group: 登录 / 授权 — mirrors the reference "添加账号" dropdown login group:
+    // group: 登录 / 授权 — the login group of the "添加账号" dropdown:
     // Builder-ID / IAM Identity Center / SSO Token / Web Cookie / 本地缓存.
     addMenu.appendChild(elI18n('div', 'add-menu-label', 'acc.groupLogin'));
     [
@@ -407,16 +399,15 @@
     clearDisabledBtn.id = 'accountsClearDisabledBtn';
     clearDisabledBtn.addEventListener('click', function () { clearDisabled(clearDisabledBtn); });
 
-    // Kiro Account Manager 导入 — standalone toolbar button (reference: 940-943)
+    // Kiro Account Manager 导入 — standalone toolbar button
     var kamImportBtn = elI18n('button', 'btn btn-outline', 'acc.kamImport'); kamImportBtn.type = 'button';
     kamImportBtn.addEventListener('click', function () { openImportModal(); });
 
-    // 批量导入 — standalone toolbar button (reference: 944-947)
+    // 批量导入 — standalone toolbar button
     var batchImportBtn = elI18n('button', 'btn btn-outline', 'acc.batchImport'); batchImportBtn.type = 'button';
     batchImportBtn.addEventListener('click', function () { openImportModal(); });
 
-    // 刷新 — manual list refresh (reference keeps a refresh action; also re-runs
-    // the auto-query). Kept per the requirement to preserve a manual refresh.
+    // 刷新 — manual list refresh (also re-runs the auto-query).
     var reloadBtn = elI18n('button', 'btn btn-outline', 'common.refresh'); reloadBtn.type = 'button';
     reloadBtn.addEventListener('click', function () { loadAccounts(); });
 
@@ -429,11 +420,10 @@
       statusFilter = statusSel.value;
       page = 1;                       // 换筛选必须回到第一页,否则可能停在一个已不存在的页码
       renderList();
-      paintStatusFilter();            // 条数随筛选后的列表刷新
+      paintStatusFilter();            // 列表为空时 renderList 不会重画下拉,这里补一次
     });
 
-    // 全选当前页 —— 也放一份在工具栏。批量条只有选中后才出现,而"一个都还没选"恰恰是
-    // 最需要全选的时刻,只把它放在批量条里等于永远够不着。
+    // 全选当前页 —— 也放一份在工具栏:批量条只有选中后才出现,一个都没选时点不到那里的按钮。
     var selectPageTop = elI18n('button', 'btn btn-outline', 'acc.selectPage'); selectPageTop.type = 'button';
     selectPageTop.addEventListener('click', function () { selectCurrentPage(); });
 
@@ -442,7 +432,6 @@
     freshness.id = 'accountsFreshness';
     freshness.style.cssText = 'font-size:0.8125rem;align-self:center;margin-right:0.25rem;';
 
-    // reference toolbar order: 新鲜度 → 状态筛选 → 查询信息 → 清除已禁用 → KAM 导入 → 批量导入 → 添加账号
     actions.appendChild(freshness);
     actions.appendChild(statusSel);
     actions.appendChild(selectPageTop);
@@ -506,11 +495,11 @@
         var rows = (d && (d.daily || d.days || d.data)) || (Array.isArray(d) ? d : []);
         dailyToday = pickTodayRow(rows);
         renderStats();
-      }).catch(function () { /* silent: card falls back to — */ });
-      // AUTO-QUERY: mirror the reference dashboard, which auto-fetches every
-      // enabled account's balance (剩余 + 全局积分) right after the list loads —
+      }).catch(function () { /* silent: keep the last row (— if never loaded) */ });
+      // AUTO-QUERY: auto-fetch every enabled
+      // account's balance (剩余 + 全局积分) right after the list loads —
       // the user should not have to click 查询信息. Runs serially (one request
-      // at a time) so we don't burst the upstream and risk rate-limits/suspension.
+      // at a time) so we don't burst the upstream.
       autoQueryBalances();
       markLoaded();
       startAutoRefresh();
@@ -532,7 +521,7 @@
       Object.keys(by).forEach(function (k) { next[k] = by[k]; });
       rpmByCred = next;
       paintRpmCells();
-    }).catch(function () { /* silent: 各行回落 0 */ });
+    }).catch(function () { /* silent: 保留上一份快照 */ });
   }
 
   // 把最新 RPM 刷进已渲染的行(每行的 RPM 数字格带 data-rpm-cell)。
@@ -556,10 +545,8 @@
       default: return 'muted';
     }
   }
-  // 徽章**必须**由 accountBucket 驱动:此前徽章只看 healthStatus、筛选只看分档,于是
-  // 「过期账号」那一档里的行照样挂着绿色的「健康」,余额已归零的账号也一直显示健康 ——
-  // 同一行在两处给出互相矛盾的结论。现在两者同源,只在"异常"这一档内再按 healthStatus
-  // 细分成 警告(有失败但仍可选)/ 异常(冷却中),保留原有的信息量。
+  // 徽章**必须**由 accountBucket 驱动,与状态筛选同源,否则同一行会在两处给出矛盾的结论。
+  // 只在"异常"这一档内再按 healthStatus 细分成 警告(有失败但仍可选)/ 异常(冷却中)。
   function healthBadge(acc) {
     var b0 = bucketOf(acc);
     if (b0 === 'abnormal') b0 = acc.healthStatus === 'warning' ? 'warning' : 'unhealthy';
@@ -713,8 +700,8 @@
     metaLine.appendChild(exp);
     info.appendChild(metaLine);
 
-    // line 3: stats (priority[inline-edit] / failure / success / throttle / rpm / remaining)
-    // Matches the reference credential-card: 优先级 first, click-to-edit inline
+    // line 3: stats (priority[inline-edit] / success / failure / throttle / rpm / remaining)
+    // 优先级 first, click-to-edit inline
     // (POST /credentials/{id}/priority), then the counters.
     var statLine = el('div', 'account-row-stats');
     statLine.appendChild(priorityStat(acc));
@@ -742,12 +729,11 @@
     row.appendChild(info);
 
     // ----- right: actions (icon toggle switch + icon action buttons) -----
-    // 1:1 with the reference panel credential-card action cluster (order + set):
+    // Action cluster (order + set):
     // Switch(enable/disable) → Wallet(balance) → FileText(usage) →
-    // Pencil(edit) → RefreshCw(reset, disabled at 0 failures) → Trash2(delete,
+    // Pencil(edit) → RefreshCw(reset, see hasResettableState) → Trash2(delete,
     // disabled until the account is disabled). Balance and usage are SEPARATE
-    // dialogs. No per-row model-refresh — the reference card has none; bulk
-    // model-refresh wiring is preserved elsewhere.
+    // dialogs.
     var actions = el('div', 'account-row-actions');
 
     // enable/disable = CSS icon toggle switch (checked === enabled)
@@ -764,13 +750,12 @@
     actions.appendChild(iconBtn('fileText', 'acc.viewUsage', null, function () { showUsage(acc); }));
     actions.appendChild(iconBtn('pencil', 'common.edit', null, function () { openAddEditForm(acc); }));
     var resetBtn = iconBtn('refreshCw', 'acc.reset', null, function () { resetStrikes(acc); });
-    // 有 strike 要清、或挂着一个"重置"才能清掉的结论(封禁),按钮就得能点。
-    // 只看 failureCount 会把封禁账号的按钮永久变灰:封禁号被挡在池外、strike 恒为 0,
-    // 而重置是它唯一的出口——出口点不动,账号就再也回不来了。
+    // 有过失败、或挂着封禁结论,按钮就得能点。不能只看 failureCount:它是进程内的累计
+    // 失败数,重启后从 0 计,而封禁结论会落盘,要靠重置清掉。
     if (!hasResettableState(acc)) resetBtn.disabled = true;
     actions.appendChild(resetBtn);
     var delBtn = iconBtn('trash', acc.disabled ? 'common.delete' : 'acc.deleteNeedDisable', 'is-danger', function () { deleteAccount(acc); });
-    if (!acc.disabled) delBtn.disabled = true; // the reference panel requires disable-before-delete
+    if (!acc.disabled) delBtn.disabled = true; // disable-before-delete
     actions.appendChild(delBtn);
     row.appendChild(actions);
 
@@ -792,7 +777,7 @@
     return s;
   }
 
-  // Inline-editable 优先级 stat — mirrors the reference credential-card's
+  // Inline-editable 优先级 stat —
   // click-to-edit priority (数字越小越优先). Commits via POST
   // /credentials/{id}/priority; Enter saves, Escape cancels.
   function priorityStat(acc) {
@@ -872,14 +857,10 @@
     grid.innerHTML = '';
 
     var total = accounts.length;
-      // 「可用」= 健康档的账号数。老写法是 `!a.disabled`,把封禁、额度耗尽、过期的号全算了
-      // 进来 —— 封禁不等于禁用,这些账号 `disabled` 恒为 false。于是同一页上「封禁 6」与
-      // 「可用 253」并列出现,两个数字互相打架。
+      // 「可用」按前端健康分档计数,只数 healthy 档。
       //
-      // 这里刻意**不用**后端的 `available`:后端那个数答的是"中转此刻会去尝试哪些账号",
-      // 额度耗尽与令牌过期的号冷却一过仍在其中(它们确实该被再试,额度会恢复、令牌能刷新)。
-      // 而运维看这张卡是想知道"现在有多少号是好的",两者本就不是同一个问题。分档函数还多知道
-      // 一件后端不知道的事:余额查询回来的剩余已归零 —— 那个号还没轮到就已经没额度了。
+      // 仅凭 `disabled` 认不出所有不健康状态;也**不用**后端的 `available` —— 那是此刻可调度
+      // 的账号数,令牌已到期但还能刷新的号也算在内,与分档不是同一个口径。
       var available = accounts.filter(function (a) { return bucketOf(a) === 'healthy'; }).length;
 
     // 账号总数
@@ -964,7 +945,7 @@
 
   // 全选**当前页 + 当前筛选**下可见的那些账号。
   //
-  // 刻意不是"全选全部 1000 个":当前页看得见的才是运维正在审视的那一批,一键选中一千个
+  // 刻意不是"全选全部账号":当前页看得见的才是运维正在审视的那一批,一键选中一大批
   // 看不见的行,随后一个批量删除下去,后果不可挽回。要跨页操作就先用筛选缩小范围。
   function selectCurrentPage() {
     var shown = filteredAccounts();
@@ -974,8 +955,7 @@
     updateBatchBar();
   }
 
-  // 批量禁用:只对**当前还启用**的那些发请求 —— 已禁用的再发一遍纯属白打,
-  // 也会让结果里的"失败数"变得没法解读。
+  // 批量禁用:只对**当前还启用**的那些发请求,结果提示里的计数也只算这些。
   function batchDisable(btn) {
     var targets = selectedAccounts().filter(function (a) { return !a.disabled; });
     if (!targets.length) { api.toast(t('acc.noEnabledSelected'), 'info'); return; }
@@ -1001,7 +981,7 @@
   // at a time (never bursts the upstream), updating the per-row 剩余 cell and the
   // 全局积分 card as results arrive. `opts`:
   //   { btn, toast (bool), token (cancellation token — 手动/自动两条路都要带), onDone }
-  // 两条硬性约束(都出过线上事故,别删):
+  // 两条硬性约束(别删):
   //   ① 串行:一次只发一发,绝不对上游成批爆发;
   //   ② 撞 401/403 立刻整轮停,详见下面 catch 里的注释。
   function runBalanceFanout(opts) {
@@ -1009,7 +989,7 @@
     var enabled = accounts.filter(function (a) { return !a.disabled; });
     if (!enabled.length) {
       // 一个可查的账号都没有也要解禁按钮:调用方(queryAllInfo)点下去的那一刻就
-      // 先把按钮禁掉了,这里不放开就永远灰着。
+      // 先把按钮禁掉了,这里不放开它就一直灰着。
       if (opts.btn) opts.btn.disabled = false;
       if (opts.toast) api.toast(t('common.empty'), 'info');
       if (opts.onDone) opts.onDone();
@@ -1025,18 +1005,16 @@
     // 本轮是否已被作废:令牌被顶掉(列表重载 / 离开本页 / 又点了一次查询)。
     function cancelled() { return opts.token != null && opts.token !== autoQueryToken; }
 
-    // 收工/中止的统一出口。**一定**要同时放掉 queryingInfo 并解禁按钮:
-    // 老写法的两个取消分支只清了 queryingInfo,手动那一轮被顶掉时「查询信息」
-    // 按钮会永远灰着。
-    // queryingInfo 只在这里放掉 —— 它是"确实有一轮扇出在走"的唯一真相,别处提前
-    // 替它清零就会让 whenFanoutIdle 误判空闲、开出并发的第二轮(见 onHide 注释)。
+    // 收工/中止的统一出口:**一定**要同时放掉 queryingInfo 并解禁按钮。
+    // queryingInfo 只在这里放掉 —— 别处提前清零会让 whenFanoutIdle 误判空闲、
+    // 开出并发的第二轮(见 onHide 注释)。
     function stop() {
       queryingInfo = false;
       if (opts.btn) opts.btn.disabled = false;
     }
 
     function next() {
-      // cancelled (list reloaded / left the page) — bail without touching UI state again
+      // cancelled — release the guard and the button, skip the summary toast
       if (cancelled()) { stop(); return; }
       if (i >= enabled.length) {
         stop();
@@ -1052,16 +1030,13 @@
         else fail++;
       }).catch(function (e) {
         fail++;
-        // 401/403 = admin key 已经失效(改了 ADMIN key 重启容器、别处轮换了钥匙、
-        // 会话过期……)。api.js 收到它已经清掉本地钥匙并弹出登录浮层了。
+        // 401 = admin key 已失效,api.js 已清掉本地钥匙并弹出登录浮层;403 也按鉴权失败处理。
         //
-        // 这时**绝不能**照旧 next() 把剩下的账号发完:池里有上千个,它们会在几秒内
-        // 全部 401,而每一个 401 都会再触发一次 onUnauthorized —— 后者会清空登录
-        // 输入框并重新抢占焦点。结果就是运维眼睁睁看着输入框被反复清空、一个字都
-        // 打不进去,自己把自己锁在后台外面。所以撞到鉴权失败就整轮停。
+        // 这时**绝不能**照旧 next():剩下的请求同样会 401,而每个 401 都会再触发
+        // onUnauthorized,清空登录输入框并抢占焦点,运维没法输入钥匙。所以整轮停。
         if (e && (e.status === 401 || e.status === 403)) authFailed = true;
       }).then(function () {
-        // 顺带把令牌自增,让同时可能在飞的另一轮(手动/自动)也一起停下。
+        // 顺带把令牌自增,让正等着接手的下一轮(手动/自动)也一起作废。
         if (authFailed) { autoQueryToken++; stop(); return; }
         if (cancelled()) { stop(); return; }
         // update the matching row's remaining cell if it is on-screen
@@ -1082,11 +1057,8 @@
 
   // 查询信息 — manual refresh of all enabled-account balances (toasts a summary).
   //
-  // 老写法开头是 `if (queryingInfo) return;`:进页面就会自动跑一轮扇出,上千个账号
-  // 串行要好几分钟,这几分钟里点「查询信息」直接静默返回 —— 不弹提示、按钮也不禁用
-  // (自动那轮没带 btn),看上去就是按钮坏了,运维只会一直点。现在改成**真的顶掉**
-  // 在飞的那一轮:先自增令牌作废它,再等它自己收工(它要等手上那一发请求落地才会
-  // 看到令牌变了),然后开新一轮。按钮从点击那一刻就禁用,用户立刻看得到反馈。
+  // 已有一轮在跑时要**顶掉**它,不能静默返回:先自增令牌作废在飞那轮,等它手上那一发
+  // 请求落地、自己收工,再开新一轮。按钮从点击那一刻就禁用,让用户立刻看到反馈。
   function queryAllInfo(btn) {
     var token = ++autoQueryToken; // 作废在飞的自动/手动轮
     if (btn) btn.disabled = true;
@@ -1107,15 +1079,9 @@
   // AUTO-QUERY on section load: silently populate balances so the user never has
   // to click 查询信息. Serial + cancellable (a fresh loadAccounts bumps the token).
   //
-  // 老写法开头是 `if (queryingInfo) return;`,而且这一句在 ++autoQueryToken **之前**,
-  // 于是上面那句"a fresh loadAccounts bumps the token"其实是假的:列表重载时在飞
-  // 的那一轮既没被作废也没被重启,它会继续照着**重载前**的账号快照一路走完。这个
-  // 窗口不小 —— GET /credentials 不分页,扇出又是严格串行,上千个账号一轮要好几
-  // 分钟,运维几乎每次批量导入/删号都会撞上。后果全是他看得见的:
-  //   · 新导入的账号一个都不会被查,「剩余」永远停在未设置,「全局积分」永远差一截;
-  //   · 刚删掉的账号还在被一个个请求余额,纯属白烧上游配额。
-  // 现在和「查询信息」按钮走同一条路:先自增令牌顶掉在飞那轮,等它收工(它要等手上
-  // 那一发请求落地才看得到令牌变了),再拿**重载后**的账号列表开新一轮。
+  // 列表重载(导入 / 删号 / 刷新)时可能还有一轮在飞,而它照着**重载前**的账号快照走:
+  // 新账号查不到,已删的账号还在被请求。所以和「查询信息」走同一条路:先自增令牌顶掉
+  // 在飞那轮,等它收工,再按**重载后**的列表开新一轮。
   function autoQueryBalances() {
     var token = ++autoQueryToken; // 作废在飞的自动/手动轮
     whenFanoutIdle(function () {
@@ -1143,8 +1109,8 @@
     });
   }
 
-  // 批量验活 — sequentially poke each selected account's balance (2s spacing to
-  // avoid tripping anti-abuse), report success/fail counts.
+  // 批量验活 — query each selected account's balance one at a time (2s apart),
+  // then report success/fail counts.
   function batchVerify(btn) {
     var sel = selectedAccounts();
     if (!sel.length) return;
@@ -1170,13 +1136,13 @@
     step();
   }
 
-  // 账号身上是否有"重置"能清掉的东西:strike 计数,或一个不会自愈的结论。
-  // 封禁账号 strike 恒为 0(它根本不被选中,累积不了 strike),但结论必须靠重置来清。
+  // 「重置」是否可用:累计失败数大于 0,或被判为封禁(封禁不随时间解除,要靠重置清掉)。
+  // failureCount 是累计失败数,不是连续失败数。
   function hasResettableState(a) {
     return Number(a.failureCount) > 0 || a.statusReason === 'banned';
   }
 
-  // 恢复异常 — reset strikes on every selected account that has failures
+  // 恢复异常 — reset every selected account that passes hasResettableState
   function batchReset(btn) {
     var targets = selectedAccounts().filter(hasResettableState);
     if (!targets.length) { api.toast(t('acc.noFailures'), 'info'); return; }
@@ -1191,7 +1157,7 @@
     });
   }
 
-  // 批量删除 — delete selected accounts (disabled-only, matching the reference:
+  // 批量删除 — delete selected accounts (disabled-only:
   // non-disabled selections are skipped, never deleted).
   function batchDelete(btn) {
     var sel = selectedAccounts();
@@ -1223,7 +1189,7 @@
       .catch(function (e) { api.toast(e.message || t('common.error'), 'error'); });
   }
   function deleteAccount(acc) {
-    if (!acc.disabled) { api.toast(t('acc.deleteNeedDisable'), 'error'); return; } // the reference panel: disable first
+    if (!acc.disabled) { api.toast(t('acc.deleteNeedDisable'), 'error'); return; } // disable first
     confirmModal('acc.confirmDelete').then(function (ok) {
       if (!ok) return;
       api.del('/credentials/' + acc.id)
@@ -1294,7 +1260,7 @@
   //       totalRequests, ... }
   var USAGE_PAGE_SIZE = 50; // records-per-page for the usage detail dialog
 
-  // model → color class (mirrors MODEL_COLORS / getModelColor in the tsx)
+  // model → color class
   function usageModelColor(model) {
     var lower = String(model || '').toLowerCase();
     if (lower.indexOf('opus') >= 0) return 'model-opus';
@@ -1302,11 +1268,8 @@
     if (lower.indexOf('haiku') >= 0) return 'model-haiku';
     return 'model-muted';
   }
-  // formatTokens — tsx: n.toLocaleString('zh-CN')
   function formatTokens(n) { n = Number(n); return isFinite(n) ? n.toLocaleString('zh-CN') : '0'; }
-  // formatCost — tsx: `$${cost.toFixed(4)}`
   function formatCost(n) { n = Number(n); return '$' + (isFinite(n) ? n : 0).toFixed(4); }
-  // formatDate — tsx: toLocaleString('zh-CN', {y m d h m s})
   function formatUsageDate(s) {
     if (!s) return '—';
     var d = new Date(s);
@@ -1325,7 +1288,7 @@
     var page = 1;
     var todaySummary = {};
 
-    // fetch today's summary once (mirrors useCredentialTodaySummary)
+    // fetch today's summary once
     api.get('/credentials/' + acc.id + '/usage/today')
       .then(function (d) { todaySummary = d || {}; })
       .catch(function () { todaySummary = {}; })
@@ -1420,7 +1383,7 @@
 
       body.appendChild(buildRecordsTable(records));
 
-      // pagination — only when totalPages > 1 (mirrors the tsx)
+      // pagination — only when totalPages > 1
       if (totalPages > 1) {
         var pager = el('div', 'usage-pager');
         var prev = elI18n('button', 'btn btn-sm btn-outline', 'common.prev'); prev.type = 'button';
@@ -1542,9 +1505,7 @@
         tr.appendChild(el('td', null, String(lg.statusCode || lg.status || lg.reason || '—')));
         // 详情 = 上游响应体。端点回的是 EventLogRecordView
         // {credentialId, requestType, statusCode, responseBody, createdAt}
-        // (src/admin/handler.rs),压根没有 message/detail/error 这几个键 ——
-        // 老写法逐个取空,于是每一行都显示「—」,这个弹窗唯一的用处(看清账号
-        // 为什么在失败/被限流)彻底失效。responseBody 才是真因,放在最前面。
+        // (src/admin/handler.rs),没有 message/detail/error,后面几个键只是兜底。
         var detail = lg.responseBody || lg.message || lg.detail || lg.error || '';
         var msg = el('td'); msg.appendChild(el('span', 'kv-mono', detail || '—'));
         tr.appendChild(msg);
@@ -1581,13 +1542,13 @@
   function fval(id) { var e = document.getElementById(id); return e ? e.value.trim() : ''; }
 
   // ---------- add / edit form ----------
-  // Two distinct dialogs mirroring the reference:
-  //   editing → edit-credential-dialog.tsx: only-changed-fields, NO refreshToken,
+  // Two distinct dialogs:
+  //   editing → only-changed-fields, NO refreshToken,
   //             NO authMethod select; idc client fields shown only for idc accounts;
   //             wired to PUT /credentials/{id}.
-  //   adding  → add-credential-dialog.tsx: refreshToken* + authMethod select +
-  //             regions + (idc) clientId*/clientSecret* + profileArn + priority +
-  //             machineId + proxy; wired to POST /credentials.
+  //   adding  → authMethod select + (social / idc) refreshToken* or (api_key)
+  //             Kiro API Key* + regions + (idc) clientId*/clientSecret* +
+  //             profileArn + priority + machineId + proxy; wired to POST /credentials.
   function openAddEditForm(acc) {
     if (acc) return openEditForm(acc);
     return openAddForm();
@@ -1648,10 +1609,8 @@
       // build a payload containing ONLY changed / newly-entered fields
       var payload = {};
       // 后端把空串当"不修改"(update_credential:`req.nickname.filter(|s| !s.is_empty())`,
-      // 邮箱同理),清空昵称/邮箱在服务端根本不会发生。老写法照旧把 {"nickname":""}
-      // 发出去,后端回 200,前端弹「账号已保存」,而身后那一行的旧昵称纹丝不动 ——
-      // 成功提示当场被打脸。现在与本对话框自己的说明(「留空的字段不会被更改」)对齐:
-      // 空值不进 payload,并明确告诉用户"清空"这件事做不到,别让他以为已经生效。
+      // 邮箱同理),清空昵称/邮箱在服务端不会发生,却照样回 200。所以空值不进 payload,
+      // 并明确告诉用户"清空"做不到,别让他以为已经生效。
       var wantsClear = false;
       var nick = fval('accNick');
       if (nick !== (acc.nickname || '')) {
@@ -1725,19 +1684,19 @@
     regionG.appendChild(elI18n('div', 'form-hint', 'add.regionHint'));
     form.appendChild(regionG);
 
-    // idc-only client fields
       // API Key 专用输入框:ksk 本身就是凭据,选中它时 refreshToken 不再必填也不再显示。
       var kskBox = el('div'); kskBox.id = 'kskBox';
       kskBox.appendChild(formField('accForm.kiroApiKey', 'accKiroApiKey', 'password', '',
         { reqStar: true, phKey: 'add.kiroApiKeyPh', hintKey: 'add.kiroApiKeyHint' }));
       form.appendChild(kskBox);
 
+    // idc-only client fields
     var idcBox = el('div'); idcBox.id = 'idcBox';
     idcBox.appendChild(formField('accForm.clientId', 'accClientId', 'text', '', { reqStar: true, phKey: 'add.clientIdPh' }));
     idcBox.appendChild(formField('accForm.clientSecret', 'accClientSecret', 'password', '', { reqStar: true, phKey: 'add.clientSecretPh' }));
     form.appendChild(idcBox);
 
-    // Profile ARN (always visible in reference add dialog)
+    // Profile ARN (always visible in the add dialog)
     form.appendChild(formField('accForm.profileArn', 'accProfileArn', 'text', '', { phKey: 'add.profileArnPh', hintKey: 'add.profileArnHint' }));
 
     // 优先级
@@ -1785,7 +1744,7 @@
         var ksk = fval('accKiroApiKey');
         if (isApiKey && !ksk) { api.toast(t('add.needApiKey'), 'error'); return; }
       var token = fval('accToken');
-      // API Key 凭据没有 refreshToken —— 这道必填校验在它之前,不放行就永远填不进来。
+      // API Key 凭据没有 refreshToken,这道必填校验只管其余鉴权方式。
       if (authSel.value !== 'api_key' && !token) { api.toast(t('add.needToken'), 'error'); return; }
       if (isIdc && (!fval('accClientId') || !fval('accClientSecret'))) { api.toast(t('add.needClientCreds'), 'error'); return; }
       var payload = {
@@ -1815,7 +1774,7 @@
   }
 
   // ---------- Web Cookie import (frontend-only → POST /credentials, social) ----------
-  // Mirrors web-cookie-import-dialog.tsx: Google / GitHub provider select +
+  // Google / GitHub provider select +
   // RefreshToken textarea + email + nickname; posts as a social credential.
   function openWebCookieModal() {
     var form = el('div');
@@ -1856,7 +1815,7 @@
   }
 
   // ---------- Local Cache import (frontend-only → POST /credentials) ----------
-  // Mirrors local-cache-import-dialog.tsx: provider select (Builder ID / Enterprise
+  // Provider select (Builder ID / Enterprise
   // / Google / GitHub); kiro-auth-token.json textarea (+ file upload); IdC client
   // registration JSON (only for builderid/enterprise); email + nickname. Parses
   // refreshToken/region (+ clientId/clientSecret) client-side and posts a credential.
@@ -1961,8 +1920,8 @@
   // ---------- bulk import ----------
   // 批量导入 JSON(自动验活):
   // 逐条实时「检查重复 → 添加 → 验活 → 失败回滚」,每个账号一行、实时显示状态图标 +
-  // 进度条 + 成功/重复/失败统计。账号是**逐个**加进池并即时验活的:中途关掉也不白等,
-  // 已验活通过的都已落库保留(未通过的已回滚删除)。
+  // 进度条 + 成功/重复/失败统计。账号是**逐个**加进池并即时验活的:通过的留在池里,
+  // 没通过的回滚删除(删除失败的单独计数并提示)。
   function openImportModal() {
     var list = null, results = [], rowEls = [];
     var importing = false, anyAdded = false;
@@ -2377,27 +2336,21 @@
       loadAccounts();
     },
     // 离开账号页时作废在飞的余额扇出。两个场景都需要它:
-    //  ① 切到别的分区 —— 池里上千个账号,一轮串行要跑很久,人都走了还继续打上游
-    //     纯属白烧配额;
-    //  ② 401 掉线 —— app.js 的 onUnauthorized 会主动调当前分区的 onHide,这里
-    //     必须真的把扇出停掉,否则剩余请求会一路 401、把登录浮层反复重弹并抢走
-    //     输入框焦点,运维根本打不进钥匙。
-    // 只自增令牌、**不要**顺手把 queryingInfo 清掉:自动查询已经不再被
-    // `if (queryingInfo) return` 挡了(改成了等在飞那轮收工再开新一轮),而这里
-    // 提前清零反而会骗过 whenFanoutIdle —— 手上那一发请求还没落地就放人进来开
-    // 第二轮,两轮并发打上游,正是 runBalanceFanout 注释里那条"绝不成批爆发"的
-    // 硬约束不许发生的事。在飞的那一发落地时会看到令牌已变,自己静默 stop(),
-    // queryingInfo 随之释放,最多晚一发请求的时间。
+    //  ① 切到别的分区 —— 人已离开,不必继续逐个查询;
+    //  ② 401 掉线 —— app.js 的 onUnauthorized 会主动调当前分区的 onHide,不停掉的话
+    //     剩余请求会一路 401,把登录浮层反复重弹并抢走输入框焦点。
+    // 只自增令牌、**不要**顺手把 queryingInfo 清掉:手上那一发请求还没落地,提前清零会
+    // 骗过 whenFanoutIdle 放进并发的第二轮,违反 runBalanceFanout 的串行约束。在飞的
+    // 那一发落地时会看到令牌已变,自己静默 stop()。
     onHide: function () {
       autoQueryToken++;
-      // 离开账号页就停掉自动刷新:人都不在这一页了,继续每 30 秒拉一次列表没有意义,
-      // 401 掉线时更要停 —— 否则每一拍都再撞一次 401,把登录浮层反复重弹。
+      // 自动刷新一并停掉;401 掉线时更要停,否则会再撞 401,把登录浮层反复重弹。
       stopAutoRefresh();
     }
   };
 
-  // 标签页切回前台时立刻补一次:后台期间定时器可能被浏览器节流甚至冻结,回来时屏幕上
-  // 大概率是一屏过时数据,而运维恰恰是在这一刻开始看它。
+  // 标签页切回前台时立刻补一次:后台期间不刷新(见 refreshAccountsQuietly),回来时
+  // 屏幕上可能已是过时数据。
   if (typeof document !== 'undefined' && document.addEventListener) {
     document.addEventListener('visibilitychange', function () {
       if (!document.hidden && autoRefreshTimer) refreshAccountsQuietly();

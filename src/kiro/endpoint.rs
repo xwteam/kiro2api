@@ -1,6 +1,4 @@
 //! Kiro 数据面端点表与选择/回退。
-//! 端点 URL/origin/X-Amz-Target 为照观测的 wire 事实(真机接线时据实核对);
-//! 端点表组织与选择顺序为本项目自写。
 
 /// 一个数据面端点。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,17 +8,10 @@ pub struct Endpoint {
     pub target: Option<&'static str>,
 }
 
-/// 数据面端点。**只有一个** —— 真实客户端只打这一个。
+/// CLI 运行时地址和目标。
 ///
-/// 曾经这里有三个:另外两个是 `codewhisperer.{region}` 这台主机,以及把
-/// `AmazonQDeveloperStreamingService.SendMessage` 这个 `x-amz-target` 打在
-/// `/generateAssistantResponse` 这条 REST 路径上。两者真实客户端都不产生,而且后者本身
-/// 不自洽:`x-amz-target` 是 awsJson 协议的头,真实客户端配它时路径是 `/`。
-///
-/// 更糟的是它们何时被用:上游一限流(429),我们就**立刻拿同一个账号的令牌**去打这两个
-/// 端点。于是"被限流的账号紧接着去探另外两个服务入口"——这是探测行为的形状,不是客户端
-/// 行为的形状。收敛成一个之后,限流就只是限流,退避重试即可。
-/// CLI 运行时地址和目标(依据①)。
+/// `x-amz-target` 是 awsJson 协议的头,配它时路径是 `/`,不要打在
+/// `/generateAssistantResponse` 这条 REST 路径上。
 pub fn cli(region: &str) -> Endpoint {
     Endpoint {
         url: format!("https://runtime.{region}.kiro.dev/"),
@@ -29,8 +20,8 @@ pub fn cli(region: &str) -> Endpoint {
     }
 }
 
-/// 官方 Kiro IDE 1.4.x 的**默认**对话端点:新服务 runtime 主机上的 REST 路径(与旧 q 主机同
-/// 路径同 JSON 契约,不带 `x-amz-target`)。旧 q 主机在官方 IDE 里只剩「端点覆盖」预设。
+/// IDE 新服务的对话端点(默认身份使用):runtime 主机上的 REST 路径,与旧 q 主机同路径同
+/// JSON 契约,不带 `x-amz-target`。
 pub fn ide_runtime(region: &str) -> Endpoint {
     Endpoint {
         url: format!("https://runtime.{region}.kiro.dev/generateAssistantResponse"),
@@ -39,6 +30,8 @@ pub fn ide_runtime(region: &str) -> Endpoint {
     }
 }
 
+/// IDE 旧 q 主机的数据面端点。每种身份**只有一个**端点:上游限流(429)时退避重试即可,
+/// 不换入口重放。
 pub fn all(region: &str) -> Vec<Endpoint> {
     vec![Endpoint {
         url: format!("https://q.{region}.amazonaws.com/generateAssistantResponse"),
@@ -80,10 +73,8 @@ pub fn sorted(region: &str, preferred: &str, fallback: bool) -> Vec<Endpoint> {
 /// 该账号实际使用的 region:**优先取 profileArn 里编码的真实 region**,回落 `cred.region`,
 /// 再回落 `us-east-1`。
 ///
-/// 全项目**唯一入口**。此前数据面用这套、余额与模型清单直接用裸 `cred.region` —— 于是一个
-/// ARN 写 eu-central-1、导入时没给 region 的账号,数据面打 `q.eu-central-1`、余额却打
-/// `q.us-east-1`:功能上余额恒查不出(面板一直显示未知额度),wire 上则是同一枚 Bearer 在
-/// 同一分钟命中两个 region 的端点 —— 真实客户端不会这么做。
+/// 全项目**唯一入口**:数据面、余额、模型清单、令牌刷新都用它。不要直接用裸 `cred.region`:
+/// ARN 写着 eu-central-1、导入时没给 region 的账号,两种取法会打到不同 region 的主机。
 pub fn effective_region(cred: &crate::kiro::credential::Credential) -> String {
     cred.profile_arn
         .as_deref()
@@ -95,9 +86,9 @@ pub fn effective_region(cred: &crate::kiro::credential::Credential) -> String {
         .unwrap_or_else(|| "us-east-1".to_string())
 }
 
-/// 校验字符串是否长得像 AWS region:`^[a-z]{2}-[a-z]+-\d+$`
-/// (两位小写字母国别 - 一段小写字母方位 - 一位以上数字,如 us-east-1 / ap-northeast-1)。
-/// 无正则依赖,手写扫描等价校验。
+/// 校验字符串是否长得像 AWS region:`^[a-z]{2}(-[a-z]+)+-\d+$`
+/// (两位小写字母国别 - 一段或多段小写字母方位 - 一位以上数字,如 us-east-1 / us-gov-west-1)。
+/// 无正则依赖,手写扫描。
 fn looks_like_region(s: &str) -> bool {
     let mut segs = s.split('-');
     // 第 1 段:恰好两位小写字母。
@@ -127,7 +118,7 @@ fn looks_like_region(s: &str) -> bool {
 }
 
 /// 从 profileArn 取 region(arn:aws:codewhisperer:{region}:{acct}:profile/{id})。
-/// #13:仅当第 4 段形如合法 region(`^[a-z]{2}-[a-z]+-\d+$`)时才采纳,否则返回 None
+/// #13:仅当第 4 段形如合法 region(见 `looks_like_region`)时才采纳,否则返回 None
 /// (交给调用方回落 cred.region / us-east-1),避免把畸形 ARN 的垃圾段当 region 拼进端点。
 pub fn region_from_profile_arn(arn: &str) -> Option<String> {
     let parts: Vec<&str> = arn.splitn(6, ':').collect();
@@ -145,16 +136,15 @@ mod tests {
     #[test]
     fn only_the_real_endpoint_exists_and_is_regionalized() {
         let eps = all("eu-west-1");
-        // **只有一个**。曾经这里有三个,另外两个(codewhisperer 主机、带 x-amz-target 的
-        // AmazonQ 变体)真实客户端从不产生,却会在被限流后拿同一个账号去打 —— 那是探测
-        // 行为的形状。收敛回一个,并把"只有一个"钉死。
-        assert_eq!(eps.len(), 1, "数据面端点只能有一个(真实客户端只打这一个)");
+        // **只有一个**:codewhisperer 主机、带 x-amz-target 的 AmazonQ 变体都不在表里,
+        // 这里把"只有一个"钉死。
+        assert_eq!(eps.len(), 1, "数据面端点只能有一个");
         assert!(eps[0].url.contains("q.eu-west-1.amazonaws.com"));
         assert!(eps[0].url.ends_with("/generateAssistantResponse"));
-        assert_eq!(eps[0].target, None, "真实客户端不发 x-amz-target");
+        assert_eq!(eps[0].target, None, "该端点不带 x-amz-target");
         assert!(
             !eps.iter().any(|e| e.url.contains("codewhisperer")),
-            "codewhisperer 主机真实客户端从不访问"
+            "端点表里不得出现 codewhisperer 主机"
         );
     }
 
@@ -168,7 +158,7 @@ mod tests {
     #[test]
     fn legacy_endpoint_names_still_parse_but_map_to_the_real_one() {
         // 旧配置里可能写着 codewhisperer/amazonq。它们仍被接受(不报错、不回落成"未知"),
-        // 但一律解析到唯一的真实端点,不再另发请求到那两台主机。
+        // 但一律解析到唯一的真实端点。
         for name in ["kiro", "codewhisperer", "amazonq"] {
             let s = sorted("us-east-1", name, false);
             assert_eq!(s.len(), 1, "{name}:只应得到一个端点");
@@ -193,8 +183,7 @@ mod tests {
 
     #[test]
     fn fallback_flag_no_longer_adds_extra_endpoints() {
-        // 开着 fallback 也只有一个端点可打。此前 fallback=true 会把另外两个端点补在后面,
-        // 于是一次 429 会被放大成三次上游请求(还都打在真实客户端不用的入口上)。
+        // 开着 fallback 也只有一个端点可打,一次 429 不会被放大成多次上游请求。
         let s = sorted("us-east-1", "amazonq", true);
         assert_eq!(s.len(), 1);
         assert!(s[0].url.contains("q.us-east-1.amazonaws.com"));
@@ -202,9 +191,7 @@ mod tests {
 
     /// region 解析必须**全项目一个口径**。
     ///
-    /// 回归:此前只有数据面按 profileArn 解析,余额与模型清单直接用裸 `cred.region` —— 一个
-    /// ARN 写 eu-central-1、导入时没给 region 的账号,数据面打 q.eu-central-1、余额却打
-    /// q.us-east-1:余额恒查不出,而且同一枚 Bearer 在同一分钟命中两个 region 的端点。
+    /// ARN 写着 eu-central-1、导入时没给 region 的账号,各条链路都必须打 eu-central-1。
     #[test]
     fn effective_region_prefers_the_arn_then_falls_back() {
         let mut c = crate::kiro::credential::tests_support_cred();
@@ -267,7 +254,7 @@ mod tests {
         ); // 国别非两位
     }
 
-    /// #13:各类合法 region 形状都被接受(含多方位段如 ap-southeast-1)。
+    /// #13:各类合法 region 形状都被接受。
     #[test]
     fn region_from_arn_accepts_valid_region_shapes() {
         for r in [

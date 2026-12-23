@@ -69,7 +69,7 @@ impl ProfileCoordinator {
         let ttl = match error.kind {
             FailureKind::AccountConfig => NO_PROFILE_BACKOFF_SECS,
             FailureKind::Transient => TRANSIENT_BACKOFF_SECS,
-            // 鉴权、配额类失败已反馈账号池(冷却/停用会把它排除出选号),不另做缓存。
+            // 其余失败不缓存:鉴权、配额类已反馈账号池,由池决定是否停用。
             _ => return,
         };
         self.1.lock().await.insert(
@@ -291,7 +291,8 @@ async fn ensure_at(
                     imp = Impersonation::for_credential(&cred, cfg);
                     queried = query(client, &base(&cred), &cred, &imp).await;
                 }
-                // 刷新失败已由 force_refresh 按刷新结果反馈账号池,这里不再重复处罚。
+                // 刷新失败:确证的永久失效已由 force_refresh 上报账号池,其余失败这里不记,
+                // 直接返回原查询错误。
                 Err(_) => {
                     let error = e.clone();
                     *result = Some(Err(error.clone()));
@@ -641,7 +642,7 @@ mod tests {
                 .unwrap()
                 .starts_with("aws-sdk-rust/")
         );
-        // 官方 CLI 抓包:x-amz-user-agent 与 user-agent 同值。
+        // CLI 身份下 x-amz-user-agent 与 user-agent 同值。
         assert_eq!(
             requests[0].headers["x-amz-user-agent"],
             requests[0].headers["user-agent"]

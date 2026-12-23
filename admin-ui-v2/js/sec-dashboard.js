@@ -1,14 +1,15 @@
-/* kiro2api Admin UI v2 — section-dashboard.js
+/* kiro2api Admin UI v2 — sec-dashboard.js
    Renders the Dashboard section (<section id="sec-dashboard">).
 
    Registers K.sections.dashboard = { init, onShow } and also exposes
    window.renderDashboard() for the app router / manual refresh.
 
    Data sources (all admin, x-api-key via K.api):
-     GET /api/admin/credentials  -> available / total accounts (merged card)
+     GET /api/admin/credentials  -> account list + total; the healthy count in the
+                                    merged card is derived here
      GET /api/admin/usage/daily  -> today's credits + cost
      GET /api/admin/models       -> available model count (+ cached in K.models)
-     GET /api/admin/server-info  -> version, kiroVersion, serverTime, os,
+     GET /api/admin/server-info  -> version, rustVersion, serverTime, os,
                                     memoryUsedBytes, memoryTotalBytes, cpuPercent,
                                     runMode, pid, uptimeSecs, masterApiKey
      GET /api/admin/config       -> host/port, region, LB mode, kiro/node/system versions
@@ -21,7 +22,7 @@
                                         BalanceCache; never on plain render
 
    The dashboard is intentionally an OVERVIEW: merged accounts card
-   (available/total), today usage (credits + cost), global credits, model count,
+   (healthy/total), today usage (credits + cost), global credits, model count,
    plus a system-info panel. Per-account status lives on the Accounts page and is
    NOT duplicated here.
 
@@ -78,7 +79,7 @@
     return y + '-' + m + '-' + d;
   }
 
-  // Human-friendly uptime from seconds, gemini2api-style: always render all four
+  // Human-friendly uptime from seconds: always render all four
   // components "{d}天{h}小时{m}分{s}秒" (localized units). zh units are single
   // chars glued to the number ("1天2小时"); latin suffix tokens read better
   // spaced ("1d 2h 3m 4s") — detect by unit-string length.
@@ -125,10 +126,9 @@
       '</div>' +
 
       // ---- system info panel ("系统信息 vX" card) ----
-      // Faithful port of gemini2api's .system-info-panel: header = server icon +
-      // "系统信息" title + version badge + 检查更新 button; then an info grid whose
-      // rows/icons/order match gemini2api EXACTLY. gemini2api's 2nd row is
-      // "Python版本" — here the equivalent build-toolchain row is "Rust版本":
+      // Header = server icon + "系统信息" title with the version text +
+      // rotation-strategy badge + 检查更新 button; then an info grid,
+      // items/icons in this order:
       //   版本号(git-branch) → Rust版本(cog) → 服务器时间(clock) → 操作系统(desktop) →
       //   内存使用(memory) → CPU使用(cpu) → 运行模式(server) → 进程PID(hash)
       // = 8 fields laid out 4-per-row × 2 rows (see .dash-info-grid in CSS).
@@ -136,12 +136,11 @@
       // Each .info-item lays out icon+label on top and the value below.
       '<div class="card dash-sysinfo">' +
         '<div class="card-header">' +
-          // Version lives ONLY here, appended to the panel title ("系统信息 v{version}").
+          // Version text appended to the panel title ("系统信息 v{version}").
           '<h3>' + SVG_SERVER + ' <span data-i18n="dash.systemInfo">System Info</span>' +
             '<span class="dash-sysinfo-ver" id="dashSysinfoVer"></span></h3>' +
-          // Replaces the old duplicate version badge: live rotation strategy
-          // ("轮换策略: 均衡/优先级") fetched from /config/load-balancing, re-fetched
-          // on every dashboard show/refresh so Settings changes reflect immediately.
+          // Rotation strategy ("轮换策略: 均衡/优先级") from /config/load-balancing,
+          // re-fetched on every dashboard show/refresh.
           '<span class="dash-rotation-badge" id="dashRotationBadge">' +
             '<span data-i18n="dash.rotationStrategy"></span> ' +
             '<span class="dash-rotation-value" id="dashRotationValue">—</span>' +
@@ -161,20 +160,19 @@
       '</div>' +
 
       // ---- uptime widget (left) + community/sponsor QR cards (right) ----
-      // gemini2api-style: a dedicated uptime card that live-ticks every second,
+      // A dedicated uptime card that live-ticks every second,
       // sitting to the LEFT of the QR row in a single flex row.
       '<div class="dash-uptime-row">' +
         uptimeCard() +
         '<div class="dash-qr-cards" id="dashQrCards">' +
-          // 初始为内置回退卡片;loadQrConfig() 会实时拉取远程配置后替换,
-          // 使作者在仓库改 qr-config.json(增卡/改图文)所有部署即时反映。
+          // 初始为内置回退卡片;渲染仪表盘时 loadQrConfig() 拉取远程配置,拉到才替换。
           qrCard('dash.community', 'dash.communityDesc', '👥', QR_WECHAT) +
           qrCard('dash.sponsor', 'dash.sponsorDesc', '❤️', QR_SPONSOR) +
         '</div>' +
       '</div>';
   }
 
-  // Dedicated uptime card (gemini2api .uptime-card port): clock icon + big
+  // Dedicated uptime card: clock icon + big
   // live-ticking value + label. The value is composed in JS (localized units),
   // so it starts blank ("—") and is filled once server-info seeds uptimeSecs.
   function uptimeCard() {
@@ -196,9 +194,9 @@
     '</svg>';
 
   // ---- system-info row icons (16px, inline SVG) ----
-  // kiro2api is self-contained (no FontAwesome CDN), so these hand-drawn SVGs
-  // stand in for gemini2api's fa icons, one per system-info row, matching them
-  // visually: fa-code-branch, fa-clock, fa-desktop, fa-memory, fa-microchip,
+  // kiro2api is self-contained (no FontAwesome CDN), so these are hand-drawn SVGs,
+  // one per system-info row, modelled on
+  // fa-code-branch, fa-clock, fa-desktop, fa-memory, fa-microchip,
   // fa-server, and hashtag (fa-hashtag).
   function svgIcon(inner) {
     return '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" ' +
@@ -212,8 +210,7 @@
     '<circle cx="18" cy="7" r="2.2"></circle>' +
     '<path d="M6 6.2v11.6"></path>' +
     '<path d="M18 9.2c0 4-4 4.8-6 6.4"></path>');
-  // Rust version — a cog/gear glyph (stands in for gemini2api's "Python版本" row,
-  // here the toolchain that built the binary). Outer teeth ring + inner hub.
+  // Rust version — a cog/gear glyph (the toolchain that built the binary). Outer teeth ring + inner hub.
   var SVG_RUST = svgIcon(
     '<circle cx="12" cy="12" r="3.2"></circle>' +
     '<path d="M12 2.2v2.4M12 19.4v2.4M2.2 12h2.4M19.4 12h2.4' +
@@ -245,14 +242,14 @@
   var SVG_HASH = svgIcon(
     '<path d="M9 3L7 21M17 3l-2 18M4 9h17M3 15h17"></path>');
 
-  // 二维码资源远程根(项目仓库,固定)。qr-config.json + 图片都从这里实时拉取,
-  // 作者改仓库配置后所有部署即时反映(与 gemini2api 一致);拉取失败则用下方内置回退卡片。
+  // 二维码资源的远程根地址:qr-config.json 与相对路径的图片从这里取,完整的 http(s) 图片地址原样使用。
   var QR_BASE    = 'https://raw.githubusercontent.com/xwteam/gemini2api/main/api/';
   var QR_WECHAT  = QR_BASE + 'wechat-qr.png';
   var QR_SPONSOR = QR_BASE + 'sponsor-qr.png';
 
-  // 实时拉取远程 qr-config.json,按其 cards[] 重建二维码卡片(标题/图片/说明由远程驱动)。
-  // 每张卡:远程图 + 标题 + 说明;图片加载失败回退 emoji。所有文本用 textContent(防 XSS)。
+  // 拉取远程 qr-config.json(每次渲染仪表盘时一次),按其 cards[] 重建二维码卡片。
+  // 配置拉取失败或为空 → 不替换当前卡片(首次就是内置回退卡片);单张远程图片加载失败 → 只隐藏该图片。
+  // 所有文本用 textContent(防 XSS)。
   function loadQrConfig() {
     var host = document.getElementById('dashQrCards');
     if (!host || typeof fetch === 'undefined') return;
@@ -260,7 +257,7 @@
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (cfg) {
         var cards = cfg && Array.isArray(cfg.cards) ? cfg.cards : null;
-        if (!cards || !cards.length) return;   // 拉取失败/为空 → 保留内置回退
+        if (!cards || !cards.length) return;   // 拉取失败/为空 → 保留当前卡片
         host.innerHTML = '';
         cards.forEach(function (c) {
           var img = c.image ? (/^https?:/i.test(c.image) ? c.image : QR_BASE + c.image) : '';
@@ -281,10 +278,10 @@
           host.appendChild(card);
         });
       })
-      .catch(function () { /* 网络失败 → 保留内置回退卡片 */ });
+      .catch(function () { /* 网络失败 → 保留当前卡片 */ });
   }
 
-  // 一张二维码卡片:远程图片 + 标题 + 说明。图片加载失败时回退为 emoji 占位框。
+  // 一张内置回退卡片:远程图片 + 标题 + 说明。图片加载失败时回退为 emoji 占位框。
   function qrCard(titleKey, descKey, emoji, imgUrl) {
     return '' +
       '<div class="dash-qr-card">' +
@@ -310,8 +307,8 @@
   }
 
   // Global credits card. Reads the SHARED balance cache via the read-only
-  // aggregate endpoint (no upstream fan-out on render); the inline button forces
-  // an active refresh that repopulates the shared cache. A subtle meta line under
+  // aggregate endpoint (cache-first, see loadGlobalCredits); the inline button
+  // runs an active refresh that repopulates it. A subtle meta line under
   // the value shows the cache basis ("基于 X/N 个已缓存账号 · 更新于 X 前").
   function globalCreditsCard() {
     return '' +
@@ -328,8 +325,8 @@
       '</div>';
   }
 
-  // One system-info row: icon+label on top (gemini2api .info-label), value below.
-  // `icon` is an inline SVG string that visually matches the gemini2api fa icon.
+  // One system-info row: icon+label on top, value below.
+  // `icon` is an inline SVG string.
   function infoItem(valueId, labelKey, icon) {
     return '' +
       '<div class="dash-info-item">' +
@@ -370,9 +367,8 @@
     var refreshBtn = host.querySelector('#dashRefreshBtn');
     if (refreshBtn) refreshBtn.addEventListener('click', function () { render(); });
 
-    // Manual refresh: force an ACTIVE fan-out (repopulates the shared cache),
-    // then re-read the aggregate. This is the only render-path that intentionally
-    // hits upstream on click.
+    // Manual refresh: per-account balance fan-out (the backend still answers from
+    // its cache within the TTL), then re-read the aggregate.
     var gcBtn = host.querySelector('#dashGlobalCreditsBtn');
     if (gcBtn) gcBtn.addEventListener('click', function () { refreshGlobalCredits(gcBtn); });
 
@@ -380,7 +376,7 @@
     // Up to date → success toast; new release → modal with the update command + notes.
     var cuBtn = host.querySelector('#dashCheckUpdateBtn');
     if (cuBtn) cuBtn.addEventListener('click', function () { runCheckUpdate(cuBtn); });
-    autoCheckUpdate();   // gemini2api 同款:加载即静默自检,有更新按钮变绿「更新到 vX」
+    autoCheckUpdate();   // 加载即静默自检,有更新按钮变绿「更新到 vX」
 
     // re-apply i18n to the freshly injected static markup
     if (K.i18n) K.i18n.apply(host);
@@ -391,7 +387,7 @@
     inited = true;
   }
 
-  // ---- check for updates (GitHub Releases, via backend) — gemini2api 同款流程 ----
+  // ---- check for updates (GitHub Releases, via backend) ----
   // 仪表盘加载即静默自检:有更新则「检查更新」按钮变实心翡翠绿、文案「更新到 vX」;
   // 点击 → 有更新弹出「更新服务」卡片(含当前语言的更新内容),否则重查 / 提示已是最新。
   function autoCheckUpdate() {
@@ -407,7 +403,7 @@
     if (d && d.hasUpdate) {
       var latest = String(d.latest || '').replace(/^v/, '');
       btn.classList.remove('btn-outline');
-      btn.classList.add('btn-primary');        // 实心翡翠绿=有更新(对齐 gemini2api 的 btn-success)
+      btn.classList.add('btn-primary');        // 实心翡翠绿=有更新
       btn.removeAttribute('data-i18n');         // 文案改为动态「更新到 vX」,别被 i18n.apply 覆盖
       btn.textContent = t('dash.updateTo', { latest: latest });
     } else {
@@ -419,7 +415,7 @@
   }
 
   function runCheckUpdate(btn) {
-    // 已知有更新(自检过)→ 直接弹窗,不再请求(对齐 gemini2api)。
+    // 已知有更新(自检过)→ 直接弹窗,不再请求。
     if (lastUpdate && lastUpdate.hasUpdate) { openUpdateModal(lastUpdate); return; }
     if (btn) btn.disabled = true;
     K.api.get('/check-update').then(function (d) {
@@ -442,8 +438,9 @@
     showUpdateModal(cur, latest, 'docker compose pull && docker compose up -d', d.releaseNotes || '');
   }
 
-  // 从发布说明正文抽出「当前 UI 语言」那一段(对齐 gemini2api 的 extractLocalizedNotes)。
-  // kiro2api 发布说明按 "### <国旗> <语言名>" 分节;取当前语言那段的正文,到下一小节止,
+  // 从发布说明正文抽出「当前 UI 语言」那一段。
+  // 发布说明按 "## <国旗> <语言名>" 分节,语言名必须与下面 names 里的写法一致
+  // (简体是「简体中文」,只写「中文」会匹配不上、回落成英文);取当前语言那段的正文,到下一小节止,
   // 并去掉 markdown 强调符(**、`)让展示更干净。
   function extractLocalizedNotes(body) {
     if (!body) return '';
@@ -469,7 +466,7 @@
     return sec.replace(/\*\*/g, '').replace(/`/g, '');   // 去掉 **粗体** 与 `代码` 标记
   }
 
-  // gemini2api 同款「更新服务」弹窗(app.js handleCheckUpdate 1:1):
+  // 「更新服务」弹窗:
   // 图标圆圈 → 标题「更新服务 v最新」→ 可滚动的本地化更新内容框 → 命令说明 →
   // 命令行(内嵌复制按钮,复制后变对勾)→ 底部单个「取消」按钮。
   function showUpdateModal(current, latest, command, notes) {
@@ -494,7 +491,7 @@
     h3.style.cssText = 'margin:0 0 0.5rem;font-size:1.125rem;font-weight:700;color:var(--text-primary);';
     body.appendChild(h3);
 
-    // 本地化更新内容(可滚动框)= 核心:展示更新内容,对齐 gemini2api
+    // 本地化更新内容(可滚动框)= 核心:展示更新内容
     if (localized) {
       var nb = document.createElement('div');
       nb.style.cssText = 'max-height:140px;overflow-y:auto;text-align:left;padding:0.75rem;margin:0.75rem 0;background:var(--bg-tertiary);border:1px solid var(--border-color);border-radius:var(--radius-lg,10px);font-size:0.8rem;color:var(--text-secondary);line-height:1.55;white-space:pre-wrap;';
@@ -527,7 +524,7 @@
         setTimeout(function () { copyBtn.innerHTML = SVG_COPY; copyBtn.style.color = 'var(--text-secondary)'; }, 1500);
       };
       // navigator.clipboard 仅安全上下文(HTTPS/localhost)可用;纯 HTTP 下为 undefined,
-      // 必须用 execCommand('copy') 兜底(与 sec-settings/sec-apikeys 一致,亦同 gemini2api)。
+      // 必须用 execCommand('copy') 兜底(与 sec-settings/sec-apikeys 一致)。
       function fallbackCopy() {
         var ta = document.createElement('textarea'); ta.value = cmd;
         ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;';
@@ -544,7 +541,7 @@
     cmdRow.appendChild(code); cmdRow.appendChild(copyBtn); body.appendChild(cmdRow);
     modal.appendChild(body);
 
-    // 底部单个「取消」按钮(对齐 gemini2api)
+    // 底部单个「取消」按钮
     var foot = document.createElement('div');
     foot.style.cssText = 'display:flex;gap:0.75rem;padding:0 2rem 1.5rem;justify-content:center;';
     var cancel = document.createElement('button');
@@ -561,7 +558,7 @@
   }
 
   // ---------------- uptime live ticker ----------------
-  // gemini2api-style live counter: seed from backend uptimeSecs, then increment
+  // Live counter: seed from backend uptimeSecs, then increment
   // client-side every 1s. We store the seed value plus the wall-clock instant it
   // was seeded, so each tick recomputes uptime = seed + elapsed — this stays
   // accurate even if the tab is throttled/backgrounded (no cumulative drift).
@@ -605,12 +602,12 @@
   // ---------------- data render ----------------
   var lastCreds = null;
   var lastVersion = null;
-  var lastUpdate = null;   // 缓存 /check-update 结果(自检+点击共用,对齐 gemini2api)
+  var lastUpdate = null;   // 缓存 /check-update 结果(自检+点击共用)
 
   async function render() {
     if (!inited) init();
 
-    loadQrConfig();   // 实时拉取远程二维码配置(异步,失败保留内置回退)
+    loadQrConfig();   // 拉取远程二维码配置(异步,失败保留当前卡片)
 
     var results = await Promise.allSettled([
       K.api.get('/credentials'),
@@ -635,13 +632,11 @@
     if (creds && Array.isArray(creds.credentials)) {
       lastCreds = creds;
       var total = creds.total != null ? creds.total : creds.credentials.length;
-        // 与账号页同口径:「可用」= 健康的账号数。
+        // 「可用」只数健康的账号,不用后端的 `creds.available`:那是此刻可调度的账号数,
+        // 令牌已到期但还能刷新的号也算在内。
         //
-        // 不用后端的 `creds.available`:那个数答的是"中转此刻会去尝试哪些账号",额度耗尽与
-        // 令牌过期的号冷却一过仍在其中(它们确实该被再试)。两张卡若各答各的问题,同一台
-        // 中转会在两个页面显示两个不同的「可用」,运维无从判断哪个可信 —— 账号页就出过这事。
-        // (本页不拉余额,判不出"余额已归零"那一类;账号页多这一项,数值可能略低,方向一致:
-        //  两边都不会把不健康的号算作可用。)
+        // 与账号页的分档接近但不完全相同:本页不拉余额,认不出"余额已归零"的号;本页要求
+        // statusReason 为 none,账号页对 throttled / token_expired 仍看 healthStatus。
         var avail = creds.credentials.filter(function (c) {
           if (c.disabled) return false;
           if ((c.statusReason || 'none') !== 'none') return false;
@@ -658,11 +653,9 @@
     }
 
     // ---- today's usage (match CST daykey row) ----
-    // "/usage/daily 这一发失败了" 和 "今天确实还没有用量" 是两回事。老写法两种情况
-    // 都印 0.0000 / $0.0000,而 render() 用的是 allSettled、失败连个提示都没有 ——
-    // 统计后端挂掉时,运维看到的是一个和真实零流量一模一样的面板,会当成"今天没花钱"。
-    // 拿不到数据一律回落 '—'(与本页账号数/模型数等其它指标的失败表现一致),
-    // 只有确实收到了(数组形态的)日汇总才允许把没有今日行解释成 0。
+    // "/usage/daily 这一发失败了" 和 "今天确实还没有用量" 是两回事:拿不到数据一律回落
+    // '—'(与本页其它指标的失败表现一致),只有确实收到了(数组形态的)日汇总才允许把
+    // 没有今日行解释成 0。
     var dailyOk = Array.isArray(daily);
     var today = todayRow(daily);
     els.todayCredits.textContent = dailyOk ? fmtCreditsFull(today ? today.totalCredits : 0) : '—';
@@ -699,10 +692,8 @@
   }
 
   function renderSystemInfo(sys, info, cfg) {
-    // ---- version: shown ONLY in the panel title ("系统信息 v{version}") and the
-    // first 版本号 grid row (gemini2api parity). No separate version badge — that
-    // slot now holds the live rotation strategy. lastVersion also feeds the
-    // "check update" toast. ----
+    // ---- version: shown in the panel title ("系统信息 v{version}") and in the
+    // first grid item (版本号). lastVersion also feeds the "check update" toast. ----
     var ver = (sys && sys.version) ? sys.version
             : (info && info.version) ? info.version : null;
     lastVersion = ver;
@@ -750,13 +741,13 @@
     // ---- process PID ----
     els.pid.textContent = (sys && sys.pid != null) ? String(sys.pid) : '—';
 
-    // ---- uptime: seed the dedicated live-ticking card (no longer a grid row).
+    // ---- uptime: seed the dedicated live-ticking card (not a grid item).
     // /server-info.uptimeSecs preferred; probe legacy field names too. ----
     seedUptime(pickUptimeSeconds(sys, info, cfg));
   }
 
-  // Uptime may arrive under a few possible field names depending on backend
-  // build; probe the common ones (system-info first) and return seconds, else null.
+  // Uptime is /server-info.uptimeSecs; the other field names are compatibility
+  // fallbacks. Returns seconds, else null.
   function pickUptimeSeconds(sys, info, cfg) {
     var candidates = [
       sys && sys.uptimeSecs, sys && sys.uptimeSeconds, sys && sys.uptime_seconds,
@@ -772,8 +763,7 @@
 
   // Rotation strategy (live): single GET /config/load-balancing → {mode}.
   // mode ∈ {priority, balanced}; render the localized label next to the panel
-  // title. Re-fetched on every render (dashboard show + manual refresh) so a
-  // change made in Settings reflects here in real time.
+  // title. Re-fetched on every render (dashboard show + manual refresh).
   async function loadRotationStrategy() {
     if (!els.rotationValue) return;
     var lb = null;
@@ -785,44 +775,30 @@
   }
 
   // Global credits — SHARED, CACHE-FIRST.
+  // 约束:本页缓存优先,只在冷启动或手动刷新时才主动逐个查询。
   //
   // The dashboard and the Accounts page share ONE balance cache on the backend
-  // (BalanceCache). Whoever runs an active balance query (Accounts auto-queries
-  // on open; the dashboard on cold-start or manual refresh) populates it; the
-  // other side just reads it. So the default render path here is a single
-  // READ-ONLY aggregate GET /api/admin/credits/global that NEVER hits upstream:
+  // (BalanceCache); an active balance query from either side populates it. The
+  // default render path here is a single READ-ONLY aggregate
+  // GET /api/admin/credits/global that NEVER hits upstream:
   //   { globalCredits, cachedCount, totalCount, oldestCacheUnix }
   //
-  // Cold start ONLY: if the cache is empty (cachedCount == 0 — e.g. the user
-  // landed on the dashboard before ever opening Accounts), we trigger ONE active
-  // fan-out to seed the shared cache, then re-read the aggregate. This avoids a
-  // blank global-credits on a fresh start while still populating the cache for
-  // the Accounts page.
+  // Cold start ONLY: if the cache is empty (cachedCount == 0), we trigger ONE
+  // active fan-out to seed the shared cache, then re-read the aggregate.
   //
   // gcInFlight coalesces overlapping calls so a cold-start/manual fan-out can't
   // be doubled by a concurrent render.
   var gcInFlight = false;
-  var gcColdStartDone = false;   // guard: only auto-fan-out once per empty cache
+  var gcColdStartDone = false;   // guard: auto-fan-out once; reopened if that round is cut short
 
-  // 余额扇出的并发上限。
-  //
-  // 为什么必须有上限:冷启动(容器刚重启,共享 BalanceCache 是空的)会**无人点击**
-  // 就自动扇出一次,给池内每个启用账号打一发 GET /credentials/{id}/balance;缓存
-  // miss 的那一发在后端直通上游(credential_balance → fetch_usage_limits_fresh →
-  // ensure_fresh + getUsageLimits),还可能顺带刷新令牌。生产池有上千个账号,老写法
-  // 的 Promise.allSettled(全量 map) 等于**一瞬间对 AWS 打出上千并发**,极易撞限流/
-  // 风控——这正是账号页那套"一次只发一个"的扇出刻意要避开的事。
-  //
-  // 为什么取一个小常数而不是照账号页完全串行:仪表盘这一轮是渲染时自动触发的,
-  // 串行跑上千个账号要十几分钟,「全局积分」会长时间停在 …;并发 4 对上游依旧是
-  // 可忽略的压力(与人手点几下同量级),却快 4 倍。改这个常数即可整体调松/调紧。
+  // 余额扇出的并发上限:后端缓存未命中的每一发都会请求上游(还可能顺带刷新令牌),
+  // 不能一次性全发出去;完全串行在账号多时又太慢,故取一个小常数兼顾查询耗时与请求压力。
   var GC_FANOUT_CONCURRENCY = 4;
 
-  // 扇出令牌:自增即作废在飞的那一轮(切走仪表盘 / 401 掉线 / 又点了一次刷新)。
+  // 扇出令牌:自增即作废在飞的那一轮(切走仪表盘 / 401 掉线)。
   var gcFanoutToken = 0;
 
-  // 401/403 = admin key 已失效:api.js 收到这两个状态码时已经清掉本地钥匙并弹出
-  // 登录浮层了,这里只需要认出它。
+  // 401 = admin key 已失效,api.js 已清掉本地钥匙并弹出登录浮层;403 也按鉴权失败处理。
   function isAuthError(e) { return !!e && (e.status === 401 || e.status === 403); }
 
   // Cache-first read used on every render. Reads the aggregate; on a cold start
@@ -832,7 +808,7 @@
     var agg = await readGlobalAggregate();
 
     // Cold start: no cached account yet → seed the shared cache once, then
-    // re-read. Any subsequent render just reads (no fan-out).
+    // re-read. Later renders just read, unless that round was cut short.
     if (agg && Number(agg.cachedCount) === 0 && !gcColdStartDone) {
       gcColdStartDone = true;
       await refreshGlobalCredits(null);   // active fan-out + re-read
@@ -843,9 +819,8 @@
   }
 
   // Manual refresh (button) + cold-start seed: ACTIVE per-account balance
-  // fan-out. This is the only path that hits upstream. It populates the shared
-  // BalanceCache; we then re-read the aggregate so the displayed number + meta
-  // come from the same shared source the Accounts page sees.
+  // fan-out, the only path here that can hit upstream. It populates the shared
+  // BalanceCache; we then re-read the aggregate for the displayed number + meta.
   //
   // 并发受 GC_FANOUT_CONCURRENCY 限制、可被令牌取消、撞 401/403 立刻整轮停,
   // 细节见 fanoutBalances。
@@ -867,17 +842,14 @@
         ? await fanoutBalances(enabled, token)
         : { aborted: false, cancelled: false };
 
-      // 本轮已被作废(切走了仪表盘 / 又点了一次刷新):什么都别画,画了也是覆盖新一轮。
-      // 同时把冷启动闸放回去 —— 这一轮没跑完,不该算"种子已播过";否则用户刚进仪表盘
-      // 就切走、回来后「全局积分」会一直空着,除非手点刷新。(真跑完但全军覆没的情况
-      // 走的是下面的正常分支,闸保持关闭,不会每次渲染都重扇一遍。)
+      // 本轮已被作废(切走了仪表盘 / 401 掉线):什么都别画。同时把冷启动闸放回去 ——
+      // 这一轮没跑完,不算"种子已播过",下次渲染要还能再补。(跑完但全部失败走下面的
+      // 正常分支,闸保持关闭,不会每次渲染都重扇一遍。)
       if (res.cancelled || token !== gcFanoutToken) { gcColdStartDone = false; return; }
 
       if (res.aborted) {
-        // 撞 401/403 中止:钥匙已被 api.js 清掉,这时**绝不能**再去读聚合端点——
-        // 那一发同样会 401,又触发一次登录浮层重弹(清空并抢占输入框焦点)。
-        // 同时放开冷启动闸:本轮没能把共享缓存喂上,重新登录后的第一次渲染
-        // 还得允许再补一次种子,否则「全局积分」会一直空到有人手点刷新。
+        // 鉴权失败中止:**绝不能**再去读聚合端点 —— 钥匙失效时那一发同样会 401,
+        // 又触发一次登录浮层重弹。同时放开冷启动闸,重新登录后的渲染还能再补一次种子。
         gcColdStartDone = false;
         if (els.globalCredits) els.globalCredits.textContent = '—';
         return;
@@ -892,20 +864,18 @@
   }
 
   // 有界 + 可取消的余额扇出:最多 GC_FANOUT_CONCURRENCY 发同时在飞,完成一发才补
-  // 下一发(工作者池,不是一次性 map 出上千个 Promise)。返回 { aborted, cancelled }:
+  // 下一发(工作者池,不是一次性 map 出全部 Promise)。返回 { aborted, cancelled }:
   //   aborted   — 撞到 401/403,剩下的账号一发都不再打;
-  //   cancelled — 令牌被顶掉(离开仪表盘 / 新一轮刷新),静默停工。
+  //   cancelled — 令牌被顶掉(离开仪表盘),静默停工。
   //
   // 为什么"撞 401 就必须整轮停":api.js 每收到一个 401 都会清本地 key 并调
-  // onUnauthorized 重弹登录浮层,而浮层每次弹出都会清空并抢占登录输入框的焦点。
-  // 若照旧把剩余上千个请求发完,它们会在几秒内**全部**401,登录框被反复清空/抢焦点,
-  // 运维根本打不进钥匙、进不来后台。
+  // onUnauthorized,后者会清空登录输入框并抢占焦点;继续发下去,运维没法输入钥匙。
   async function fanoutBalances(list, token) {
     var i = 0;   // 共享游标:每个工作者取一个账号,取完即止
     var state = { aborted: false, cancelled: false };
 
-    // 用 while + await 领取下一个账号(而不是 .then(worker) 递归):上千个账号
-    // 递归链会一路挂着上千层 promise,循环则是常数内存。
+    // 用 while + await 领取下一个账号(而不是 .then(worker) 递归):账号多时
+    // 递归链会一路挂着很多层 promise,循环则是常数内存。
     async function worker() {
       while (true) {
         if (state.aborted) return;
@@ -915,8 +885,8 @@
         try {
           await K.api.get('/credentials/' + encodeURIComponent(c.id) + '/balance');
         } catch (e) {
-          // 单个账号 502 / 网络错只是跳过:聚合端点本来就会略过没有新鲜缓存的账号。
-          // 只有鉴权失败才意味着"这一轮再打下去毫无意义且有害"。
+          // 单个账号 502 / 网络错只是跳过:聚合端点累加全部已有缓存(不论是否过期),
+          // 没有缓存的账号不计入。只有鉴权失败才整轮停。
           if (isAuthError(e)) { state.aborted = true; return; }
         }
       }
@@ -971,8 +941,8 @@
     init: init,
     onShow: function () { render(); },
     // 离开仪表盘时作废在飞的余额扇出。两个场景都需要它:
-    //  ① 切到账号页 —— 账号页自己也会串行扇出一遍同一批账号(共享同一份
-    //     BalanceCache),放任仪表盘那轮继续跑就是双份上游压力 + 重复劳动;
+    //  ① 切到账号页 —— 账号页自己也会逐个查同一批账号(共享同一份 BalanceCache),
+    //     不停掉就会重复查询;
     //  ② 401 掉线 —— app.js 的 onUnauthorized 会主动调当前分区的 onHide,
     //     这里停掉后台请求,登录浮层才不会被后续 401 反复重弹、抢走输入焦点。
     onHide: function () { gcFanoutToken++; }

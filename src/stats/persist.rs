@@ -50,7 +50,7 @@ fn tmp_path(path: &Path) -> PathBuf {
 }
 
 /// 陈旧 tmp 判定阈值:比这更久没被动过的 `{path}.tmp.*` 视为进程崩溃遗留的孤儿,可清。
-/// 取 5 分钟,远大于一次正常刷盘(写+fsync+rename,亚秒级),故绝不会误删并发写者正在写的 tmp。
+/// 取 5 分钟,远大于一次正常刷盘(写+fsync+rename)的预期耗时,避免误删并发写者正在写的 tmp。
 const STALE_TMP_AGE_SECS: u64 = 300;
 
 /// #10:清理同目录下遗留的孤儿 `{path}.tmp.*` 文件(进程在 tmp 写完与 rename 之间崩溃留下的)。
@@ -221,15 +221,6 @@ fn fsync_parent_dir(path: &Path) {
 #[cfg(not(unix))]
 fn fsync_parent_dir(_path: &Path) {}
 
-/// 原子写已序列化好的字节:写唯一临时文件 → fsync → rename 覆盖 → fsync 父目录。
-///
-/// 持久性:rename 前对 tmp 文件 `sync_all`(fsync)保证内容已落盘;rename 后再 fsync
-/// 父目录(unix)保证新目录项本身也落盘。二者齐备,进程/系统崩溃后要么完整旧文件、
-/// 要么完整新文件,不会半写、也不会整体回退到上一版。tmp 路径按 pid+计数器
-/// 唯一化,并发写彼此隔离。写失败/中途出错清理残留 tmp。
-///
-/// #10:每次写盘顺手清理同目录下遗留的**孤儿** `{path}.tmp.*`(此前进程在 tmp 写完与
-/// rename 之间崩溃留下的),仅清足够旧的,不碰并发写者正在写的新 tmp。
 /// 建仅属主可读写(0600)的新文件。unix 用 `OpenOptions::mode`(创建即定权限,无竞态窗口);
 /// 其它平台回落 `File::create`(Windows 无 unix 权限位,由 ACL 管辖)。
 fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
@@ -249,6 +240,14 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     }
 }
 
+/// 原子写已序列化好的字节:写唯一临时文件 → fsync → rename 覆盖 → fsync 父目录。
+///
+/// 持久性:rename 前对 tmp 文件 `sync_all`,使目标文件要么是完整旧内容、要么是完整新内容,
+/// 不会半写;rename 后再 fsync 父目录(unix,尽力而为,见 `fsync_parent_dir`),让新目录项
+/// 也落盘。tmp 路径按 pid+计数器唯一化,并发写彼此隔离。写失败/中途出错清理残留 tmp。
+///
+/// #10:每次写盘顺手清理同目录下遗留的**孤儿** `{path}.tmp.*`(此前进程在 tmp 写完与
+/// rename 之间崩溃留下的),仅清足够旧的,不碰并发写者正在写的新 tmp。
 pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = tmp_path(path);
     if let Some(parent) = path.parent()
@@ -269,7 +268,7 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         f.sync_all()?; // fsync:数据落盘后再 rename
         std::fs::rename(&tmp, path)?;
-        fsync_parent_dir(path); // 目录项落盘,rename 不会在崩溃后回退
+        fsync_parent_dir(path); // 目录项落盘,避免崩溃后 rename 回退
         Ok(())
     })();
     if res.is_err() {
@@ -285,8 +284,8 @@ mod tests {
     /// 回归:原子写产出的文件必须是 0600,且**覆盖写后也不得被放宽**。
     ///
     /// 本助手写 api_keys.json(全部用户 API-KEY 明文)与 config.json(主/管理员密钥明文)。
-    /// 曾用 `File::create`,权限取 0666&~umask(通常 0644)——运营者手动 chmod 600 过,
-    /// 下一次刷盘又给改回全局可读。
+    /// 用 `File::create` 建 tmp 的话权限取 0666&~umask(通常 0644),每次刷盘都会把文件
+    /// 放宽成全局可读。
     #[cfg(unix)]
     #[test]
     fn atomic_write_creates_owner_only_file() {
@@ -420,10 +419,8 @@ mod tests {
 
     /// 轮询等待磁盘内容变成 `want`,最长等 `deadline_ms`。
     ///
-    /// 刷盘发生在后台任务里,"等固定一段时间再断言"实际是在赌调度 —— 本地机器闲着,
-    /// 200ms 绰绰有余;CI runner 上一核跑满,同样的 200ms 就不够,于是测试间歇性红,
-    /// 而被测代码完全正常。轮询把这层运气拿掉:常见情况下第一拍就返回(比原来的固定
-    /// sleep 还快),真出问题时才等满截止时间再报错。
+    /// 刷盘发生在后台任务里,"等固定一段时间再断言"实际是在赌调度:机器负载高时测试会间歇性
+    /// 失败,而被测代码完全正常。轮询则内容一到就返回,真出问题时才等满截止时间再报错。
     ///
     /// 注意这只适用于断言"最终会变成什么";断言"不该变"必须老老实实等满时间。
     async fn wait_for_json(path: &std::path::Path, want: &Vec<u32>, deadline_ms: u64) {

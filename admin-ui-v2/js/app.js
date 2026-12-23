@@ -248,15 +248,10 @@
 
   // ---------- live language switch ----------
   // When the language changes we must (a) re-fill every static [data-i18n]
-  // element in the whole document, and (b) RE-RENDER the currently visible
-  // section so any strings it composed at render time via t('key') (select
-  // options, dynamic labels, freshly-built rows, etc.) are rebuilt in the new
-  // language. Individual sections may ALSO listen for 'langchange' to retranslate
-  // pieces themselves, but that is not enough for sections (e.g. settings) that
-  // only build their content inside onShow/init — those never re-run on a plain
-  // language switch, so their content stays baked in the old language until a
-  // manual refresh. Driving onShow() from here guarantees EVERY section updates
-  // live, uniformly, regardless of whether it wired its own listener.
+  // element in the whole document, and (b) re-run the visible section's onShow()
+  // so the rows and labels it composes via t('key') are redrawn in the new
+  // language. Sections whose onShow() does not rebuild their shell (e.g. settings)
+  // also listen for 'langchange' and rebuild it themselves.
   function wireLiveLangSwitch() {
     window.addEventListener('langchange', function () {
       // (a) re-apply static translations across the document (idempotent).
@@ -352,7 +347,7 @@
     }
   }
 
-  // If any admin call anywhere returns 401/403, drop back to the login gate.
+  // If any admin call anywhere returns 401, drop back to the login gate.
   K.api.onUnauthorized = function () {
     // stop any live section work (e.g. logs SSE / timers)
     if (currentSection) {

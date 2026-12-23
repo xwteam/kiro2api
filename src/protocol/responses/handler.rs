@@ -1,9 +1,10 @@
-//! `POST /v1/responses` 处理器(非流式 + 流式):复用中枢 [`relay_core`] / [`select_stream_with_retry`]。
+//! `POST /v1/responses` 处理器(非流式 + 流式):复用中枢 [`relay_core_outcome`] /
+//! [`select_stream_with_retry`]。
 //!
 //! 非流式:`ResponsesRequest` → [`responses_to_hub`] → [`relay_core_outcome`](与 `/v1/messages`、
 //! `/v1/chat/completions` 同一条中转内核)→ [`hub_to_responses`] → `Json` 返回。
 //! `previous_response_id` 非空 → [`ResponsesConvertError::PreviousResponseUnsupported`] → 400
-//! (OpenAI 错误体)。未映射模型由 `relay_core` 内部转换阶段判定,统一走
+//! (OpenAI 错误体)。未映射模型由中转内核的转换阶段判定,统一走
 //! `RelayError::Convert` → 400,这里不重复处理;上游放在 HTTP 200 事件流里的 exception 由内核
 //! 单独回报,按 429/403/400/502 精确出错。
 //!
@@ -46,19 +47,21 @@ fn now_unix() -> u64 {
 }
 
 /// 字符→token 粗估比(与 anthropic handler 私有的同名常量一致:约 4 字符/token)。
-/// anthropic 侧未导出,故此处本地复刻(见文件末尾 reconciliation 备注)。
+/// anthropic 侧未导出,故此处本地复刻。
 const CHARS_PER_TOKEN: usize = 4;
 
 /// 流式用量记账哨兵(#8/#9/#15,对齐 anthropic 的 `StreamUsageGuard` #18):无论流如何结束
 /// (正常收尾 / 客户端断连 / 上游中途出错),只要 `stream!` future 被 drop,本哨兵的 [`Drop`]
-/// 就会用**当时已累计**的字符估算落一条用量,避免"记账代码在读循环之后、中途丢弃即漏记"。
+/// 就会按**当时已累计**的量落一条用量(没有任何产出、也没收到计量的除外),避免"记账代码在
+/// 读循环之后、中途丢弃即漏记"。
 ///
 /// 记账本身异步(写库经 `.await` 的锁),`Drop` 不能 `.await`,故 Drop 里 `tokio::spawn` 一个短
 /// 任务完成落库(持 `Arc<UsageTracker>`,与流生命周期解耦)。`recorded` 防重复:正常收尾路径显式
 /// 调 [`StreamUsageGuard::flush`] 立即记一次并置位,Drop 时若已记则不再重复。
 ///
-/// 计费(#4):除字符估算 output 外,还捕获上游 `meteringEvent` 的真实积分消耗(credits)与缓存
-/// token(cache_read/cache_creation),经 [`record_usage_full`](crate::stats::usage::UsageTracker::record_usage_full)
+/// 计费(#4):除估算外,还捕获上游 `meteringEvent` 的真实积分消耗(credits)与缓存
+/// token(cache_read/cache_creation),经
+/// [`record_usage_with_failure_log`](crate::stats::usage::UsageTracker::record_usage_with_failure_log)
 /// 落库——与 anthropic `relay_stream` 一致,避免这三个前端在流式路径上漏记 credits/缓存计费。
 struct StreamUsageGuard {
     usage: std::sync::Arc<crate::stats::usage::UsageTracker>,
@@ -68,8 +71,8 @@ struct StreamUsageGuard {
     api_key_id: u32,
     model: String,
     now_unix: i64,
-    /// 累计输出字符数(收尾按 ÷CHARS_PER_TOKEN 估算 output_tokens);随文本帧增量更新
-    /// (与状态机的 `full_text` 同步累加,故断连时 Drop 也拿得到当时累计量)。
+    /// 累计输出字符数(收尾按 ÷CHARS_PER_TOKEN 估算 output_tokens);随流增量更新,
+    /// 断连时 Drop 也拿得到当时累计量。
     total_chars: usize,
     estimated_input_tokens: u32,
     /// 末次 meteringEvent 的真实计费(#4;有则 credits/缓存 token 随之落库,多个则末次覆盖)。
@@ -85,9 +88,9 @@ struct StreamUsageGuard {
 }
 
 impl StreamUsageGuard {
-    /// 本次流是否累计到**有意义的用量**:有输出字符(→ output_tokens>0)或收到过 meteringEvent
-    /// (上游真实计费,可能 output 为 0 但仍有 credits/缓存计费——纯工具轮即属此类,#9)。二者皆无
-    /// = 极早取消(计量前客户端断连、且尚未产出文本),补记只会写零行,应跳过(#16 类比)。
+    /// 本次流是否累计到**有意义的用量**:有产出(文本或工具调用)或收到过 meteringEvent
+    /// (上游真实计费,可能 output 为 0 但仍有 credits/缓存计费,#9)。二者皆无 = 极早取消,
+    /// 补记只会写零行,应跳过(#16 类比)。
     fn has_meaningful_usage(&self) -> bool {
         crate::stats::usage::should_record_stream_usage(
             false,
@@ -97,7 +100,7 @@ impl StreamUsageGuard {
     }
 
     /// 本次流的 `(input, output)` token 数:优先取 meteringEvent 的真实计量,缺哪项回退哪项
-    /// (input 无从估算 → 0;output → 累计字符数 ÷ [`CHARS_PER_TOKEN`])。
+    /// (input → 由请求估算的 `estimated_input_tokens`;output → 累计字符数 ÷ [`CHARS_PER_TOKEN`])。
     /// 记账与 `response.completed` 事件里的 usage 共用同一口径。
     fn token_counts(&self) -> (u32, u32) {
         let input = self
@@ -180,7 +183,7 @@ impl StreamUsageGuard {
                 });
             }
             Err(_) => {
-                // 无运行时(极少见:进程关停/非 tokio 上下文 Drop)。异步写库无法进行,跳过并记 debug。
+                // 无运行时(进程关停/非 tokio 上下文 Drop)。异步写库无法进行,跳过并记 debug。
                 tracing::debug!("StreamUsageGuard::flush 在 tokio 运行时之外触发,用量记录已跳过");
             }
         }
@@ -190,8 +193,8 @@ impl StreamUsageGuard {
 impl Drop for StreamUsageGuard {
     fn drop(&mut self) {
         // 正常收尾已显式 flush → recorded=true,此处 no-op(不双写)。未收尾即被 drop
-        // (客户端断连 / 上游出错)才走补记,且只在**真的有用量**时补记(#9):有输出字符或收到过
-        // meteringEvent(纯工具轮消耗了 token/credits 也算);二者皆无才是零行、跳过(#16 类比)。
+        // (如客户端断连)才走补记,且只在**真的有用量**时补记(#9):有产出(文本或工具调用)
+        // 或收到过 meteringEvent;二者皆无才是零行、跳过(#16 类比)。
         if self.recorded {
             return;
         }
@@ -224,6 +227,8 @@ fn previous_response_unsupported_error() -> Response {
 ///   分配 `msg_<hex>` 条目 id,发 `response.output_item.added`(item `message`,`content:[]`)
 ///   再发 `response.content_part.added`(`part` 空 `output_text`);随后每帧发
 ///   `response.output_text.delta`(`delta` 为该帧文本),并把全文累积起来。
+/// - `<thinking>` 内的部分不进正文:首现时懒开 `reasoning` 条目(占一个 `output_index`),
+///   逐段发 `response.reasoning_summary_text.delta`;收尾不发该条目的 done,也不列入最终 `output`。
 /// - 工具帧(`tool_use_frame`):按 `toolUseId` 首现顺序各占一个 `output_index`、分配
 ///   `fc_<hex>` 条目 id。open 帧发 `response.output_item.added`(item `function_call`,
 ///   含 `call_id`/`name`/`arguments:""`);`input` 片段发
@@ -232,12 +237,13 @@ fn previous_response_unsupported_error() -> Response {
 ///   (`arguments:<全参>`)+ `response.output_item.done`(item `function_call` `completed`)。
 /// - 收尾:若开过文本条目,依次发 `response.output_text.done`、`response.content_part.done`、
 ///   `response.output_item.done`(item `message`);最后发 `response.completed`,其 `response`
-///   对象 `status:"completed"`、`output` 按 output_index 序含全部收尾条目、`usage` 取上游真实计量。
-/// - 上游截断(命中 max_tokens / 上下文窗口耗尽)→ 末事件改发 `response.incomplete`
+///   对象 `status:"completed"`、`output` 按 output_index 序含文本与函数调用条目、`usage` 优先取
+///   上游真实计量。
+/// - 上游截断(命中 max_tokens / 上下文窗口耗尽)或拒答 → 末事件改发 `response.incomplete`
 ///   (`status:"incomplete"` + `incomplete_details`),与非流式 [`hub_to_responses`] 同一口径。
-/// - 上游下发非截断 exception(限流/鉴权/参数)→ 末事件改发 `response.failed`
+/// - 上游下发非截断 exception(限流/鉴权/参数),或传输中断 → 末事件改发 `response.failed`
 ///   (`status:"failed"` + `error`),绝不报 `response.completed`。
-/// - **无 `[DONE]`**——流自然结束。上游 chunk 出错则跳出循环、仍尽力发末事件。
+/// - **无 `[DONE]`**——流自然结束。
 pub async fn responses_stream(
     state: MessagesState,
     hub_req: MessagesRequest,
@@ -282,8 +288,8 @@ pub async fn responses_stream(
     let record_model = model.clone();
 
     let body = async_stream::stream! {
-        // 用量记账哨兵:累计字符存于此(与 full_text 同步累加);正常收尾显式 flush,断连/出错时其
-        // Drop 补记(#8/#9/#15)。必须在读循环之前建立、活到 stream! future 被 drop 为止。
+        // 用量记账哨兵:累计字符存于此;正常收尾与上游报错都显式 flush,断连时其 Drop 补记
+        // (#8/#9/#15)。必须在读循环之前建立、活到 stream! future 被 drop 为止。
         let mut usage_guard = StreamUsageGuard {
             usage: usage_handle,
             credential_id,
@@ -408,8 +414,7 @@ pub async fn responses_stream(
                             usage_guard.total_chars += t.chars().count();
                             usage_guard.has_output |= !t.is_empty();
                             // 先切出 thinking:上游把思考过程用 `<thinking>…</thinking>` 包在普通
-                            // 文本里下发。不切的话它会混进 output_text —— 而本协议刚支持了开启
-                            // extended thinking,不切等于把问题放大。思考走 reasoning 通道,
+                            // 文本里下发。不切的话它会混进 output_text。思考走 reasoning 通道,
                             // 且**不进** full_text(它是最终答复正文)。
                             for piece in splitter.feed(&t) {
                                 match piece {
@@ -525,9 +530,7 @@ pub async fn responses_stream(
                             truncation = Some(tr);
                         } else if let Some(e) = crate::kiro::convert::frame_exception(&frame) {
                             // 非截断 exception:后续帧再无意义,停读并走 response.failed 收尾。
-                            // 反馈账号池:上游在 200 的流里报错 = 这次它其实没干成。不反馈的话,
-                            // 这个账号在池子眼里永远只有"刚刚成功过",坏号一次都不会被惩罚 ——
-                            // 此前只有原生 Anthropic 那条出口做了,另外三个协议全漏。
+                            // 反馈账号池:上游在 200 的流里报错,这次请求没有成功,要记到账号头上。
                             usage_guard.failed = true;
                             usage_guard.failure_status = Some(crate::kiro::convert::exception_status(&e.kind));
                             usage_guard.failure_logged = crate::protocol::anthropic::handler::report_stream_exception(
@@ -566,9 +569,9 @@ pub async fn responses_stream(
             feedback_state.pool.lock().await.report_success_started(&cred_id, started);
         }
 
-        // 收尾:把切分器里还压着的内容吐干净(半截标签按普通内容处理),绝不吞。
+        // 收尾:把切分器里还压着的内容吐干净(半截标签按普通内容处理)。
         // `feed` 为了兜住跨块的半截 `<thinking` 会扣留结尾那几个字节 —— 不调 `finish`,
-        // 响应结尾只要出现一个 `<`(代码块里的 `<div` 之类极常见),那一截就永远丢了。
+        // 响应以 `<div` 这类内容结尾时,那一截就丢了。
         for piece in splitter.finish() {
             match piece {
                 crate::kiro::convert::Piece::Text(x) => {
@@ -636,7 +639,7 @@ pub async fn responses_stream(
             return;
         }
 
-        // 截断时文本条目并未写完,条目状态随之报 incomplete(与顶层 status 一致)。
+        // 截断或拒答时文本条目并未写完,条目状态随之报 incomplete(与顶层 status 一致)。
         let item_status = if truncation.is_some() || refused { "incomplete" } else { "completed" };
 
         // 文本条目收尾。
@@ -665,7 +668,7 @@ pub async fn responses_stream(
             })));
         }
 
-        // 按 output_index 序组装最终 output(文本 message 在前,各 function_call 按出现序)。
+        // 按 output_index 序组装最终 output。
         let mut finished: Vec<(u64, serde_json::Value)> = Vec::new();
         if msg_open {
             finished.push((msg_index, serde_json::json!({
@@ -691,8 +694,7 @@ pub async fn responses_stream(
         finished.sort_by_key(|(idx, _)| *idx);
         let output: Vec<serde_json::Value> = finished.into_iter().map(|(_, v)| v).collect();
 
-        // usage:meteringEvent 的真实计量优先,缺项才回退字符估算(与记账同源,不再拿字符数
-        // 直接冒充 output_tokens——那会比其它路径虚高约 CHARS_PER_TOKEN 倍)。
+        // usage:meteringEvent 的真实计量优先,缺项才回退估算(与记账同源)。
         let (input_tokens, output_tokens) = usage_guard.token_counts();
         let usage = serde_json::json!({
             "input_tokens": input_tokens,
@@ -717,16 +719,16 @@ pub async fn responses_stream(
         }
 
         // 流成功收尾 → 立即用当前累计量记一条用量(token 取真实计量,缺则字符估算)。
-        // flush 幂等并置 recorded,故随后哨兵 Drop 不会重复落库。若客户端在收尾前断连/上游中途出错,
-        // 则本行不执行,由 usage_guard 的 Drop 补记同样的累计量(#8/#9/#15)。
+        // flush 幂等并置 recorded,故随后哨兵 Drop 不会重复落库。上游中途出错的两条分支已各自
+        // flush;客户端在收尾前断连时本行不执行,由 usage_guard 的 Drop 补记(#8/#9/#15)。
         usage_guard.flush();
     };
 
     Ok(Sse::new(body)
         .keep_alive(
-            // SSE 保活。上游"想"得久时(长推理、长工具链)会有几十秒一个字节都不出,
-            // 中间的 CDN / 反代 / 客户端读超时会把这条静默的连接掐掉,表现成"会话莫名其妙断了"。
-            // 25 秒一个注释帧,既低于常见的 30/60 秒空闲阈值,又不干扰任何客户端解析
+            // SSE 保活。上游长时间不出字节时(长推理、长工具链),中间的 CDN / 反代 / 客户端
+            // 读超时可能把这条静默的连接掐掉。
+            // 25 秒一个注释帧,低于 30/60 秒这类空闲阈值,又不干扰客户端解析
             //(`:` 开头的注释行是 SSE 规范里明确要求忽略的)。
             axum::response::sse::KeepAlive::new()
                 .interval(std::time::Duration::from_secs(25))
@@ -738,7 +740,7 @@ pub async fn responses_stream(
 /// axum handler:`POST /v1/responses`(与 `/openai/v1/responses` 共用)。
 ///
 /// `stream:true` → 具名事件 SSE(见 [`responses_stream`]);否则走非流式 JSON
-/// ([`relay_core`] + [`hub_to_responses`])。`previous_response_id` 非空一律先 400。
+/// ([`relay_core_outcome`] + [`hub_to_responses`])。`previous_response_id` 非空一律先 400。
 ///
 /// 鉴权闸(见 `server::auth`)命中 store key 时会把 [`ApiKeyId`] 塞进请求扩展;全局 key/开放
 /// 模式下扩展缺失,归属 id 记 0。两条路径(流式/非流式)都必须带上它,否则该 key 的用量与
@@ -1768,7 +1770,7 @@ mod tests {
     /// 取一个超长工具名经中枢缩短后的短名。
     ///
     /// 刻意走**上行时真正用的那一份**实现(`anthropic_to_kiro_full`),不在测试里另抄一遍缩短
-    /// 算法:抄的那份会随算法一起变,这个用例也就再也测不出东西。
+    /// 算法,免得两份各走各的。
     fn shortened_tool_name(long: &str) -> String {
         use crate::protocol::anthropic::types::{ContentIn, InMsg, MessagesRequest, ToolDef};
         let hub = MessagesRequest {
@@ -1819,7 +1821,7 @@ mod tests {
 
     /// F1 回归:超长工具名上行前被缩短,上游回来的 `tool_use` 用的就是短名。流式出口不还原的话,
     /// 客户端会在 `function_call` 条目里收到一个**它自己没声明过**的工具名,那一轮工具调用直接
-    /// 作废。非流式出口走中枢 `relay_core_outcome`,那条早已还原;流式这条是自写的。
+    /// 作废。流式与非流式(走中枢 `relay_core_outcome`)是两条出口,都要还原。
     #[tokio::test]
     async fn stream_restores_shortened_tool_name() {
         let long =
@@ -1877,7 +1879,7 @@ mod tests {
             "缩短后的内部名不该外泄给客户端;实际:\n{s}"
         );
 
-        // 非流式那条走中枢内核,还原早就有了;一并钉住,免得哪天两条出口又各走各的。
+        // 非流式出口也要还原,一并钉住。
         let req_body = format!(
             r#"{{"model":"sonnet","input":"weather?","tools":[{{"type":"function","name":"{long}","parameters":{{"type":"object"}}}}]}}"#
         );
@@ -1957,8 +1959,8 @@ mod tests {
 
     /// F3 回归:同一场多轮对话的每一轮,上行 `conversationId` 必须是同一个。
     ///
-    /// 恒传 metadata=None 时中枢会给每个请求新生成一个 —— 上游看到的是"同一个账号每分钟开
-    /// 几十段全新会话",既丢了会话连续性,这个形状本身也不正常。
+    /// 恒传 metadata=None 时中枢会给每个请求新生成一个 —— 同一场对话的每一轮都成了一段
+    /// 全新会话,丢了会话连续性。
     #[tokio::test]
     async fn multi_turn_conversation_keeps_one_conversation_id() {
         let server = MockServer::start().await;

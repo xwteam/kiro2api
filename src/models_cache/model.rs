@@ -1,8 +1,8 @@
 //! 上游 `ListAvailableModels` 响应的 serde 形状 + 归约成扁平的 [`ModelInfo`]。
 //!
-//! 字段名为照观测的 wire 事实(camelCase),`#[serde(default)]` 使缺字段也能解析。
-//! 归约口径(取 `modelId`/`modelName`/`rateMultiplier`/`tokenLimits.maxOutputTokens`、
-//! provider 由 modelId 前缀推断)为本项目自写。
+//! 字段名为 camelCase,`#[serde(default)]` 使缺字段也能解析。
+//! 归约口径见 [`AvailableModelsResponse::to_model_infos`]:输入上限(上下文窗口)与输出上限
+//! 分开保留,归属方由 modelId 推断。
 
 use serde::Deserialize;
 
@@ -51,16 +51,13 @@ pub struct ModelInfo {
     pub id: String,
     /// 展示名;上游无则回落成 id。
     pub display_name: String,
-    /// 归属方(由 id 前缀推断)。
+    /// 归属方(由 id 关键字推断,见 [`guess_owned_by`])。
     pub owned_by: String,
-    /// 最大输出 token;上游无则 0(调用方按需回落)。
-    /// **输出**上限(上游 `tokenLimits.maxOutputTokens`)。缺省 0。
+    /// **输出**上限(上游 `tokenLimits.maxOutputTokens`);上游无则 0(调用方按需回落)。
     pub max_tokens: u32,
-    /// **上下文窗口**(上游 `tokenLimits.maxInputTokens`)。
+    /// **上下文窗口**(上游 `tokenLimits.maxInputTokens`);上游无或为 0 则 `None`。
     ///
-    /// 此前它被解析出来就扔了,对外一律按静态表的 200K 报 —— 于是 1M 上下文的模型被低报
-    /// 五倍,而使用者据此裁剪上下文,白白浪费了能用的额度。它和 `max_tokens` 是两回事:
-    /// 一个是"能读多少",一个是"能写多少",此前被混成一个字段。
+    /// 和 `max_tokens` 是两回事:一个是"能读多少",一个是"能写多少",不能混成一个字段。
     pub context_window: Option<u32>,
     /// 费率倍率;上游无则 None。
     pub rate_multiplier: Option<f64>,
@@ -111,7 +108,7 @@ pub fn normalize_id(id: &str) -> String {
     id.trim().to_ascii_lowercase()
 }
 
-/// 由模型 id 前缀/关键字推断归属方(与展示表格 owned_by 列一致)。
+/// 由模型 id 里的关键字推断归属方(与展示表格 owned_by 列一致)。
 pub fn guess_owned_by(id: &str) -> String {
     let l = id.to_ascii_lowercase();
     if l == "auto" {
@@ -138,9 +135,6 @@ pub fn guess_owned_by(id: &str) -> String {
 mod tests {
 
     /// 上下文窗口(能读多少)必须取上游真值,不能和输出上限混成一个数。
-    ///
-    /// 回归:`maxInputTokens` 此前解析出来就扔了,对外一律按 200K 报 —— 1M 上下文的模型
-    /// 被低报五倍,使用者据此裁剪上下文,白白浪费能用的额度。
     #[test]
     fn context_window_comes_from_max_input_tokens() {
         let raw = serde_json::json!({"models": [

@@ -1,7 +1,7 @@
 //! 用户面处理器:登录校验 + 该 key 的用量汇总/记录。
 //!
 //! 鉴权:每个 handler 自行从请求提取调用方 key（登录优先 body 的 `apiKey`，
-//! 回退 header；其余端点用 header/`?token=`），经 `Arc<ApiKeyStore>` 校验；
+//! 回退 header；其余端点只用 header），经 `Arc<ApiKeyStore>` 校验；
 //! 未命中/停用/过期 → 401（`{ "error": "<msg>" }`，前端读 `data.error`）。
 //! 校验成功后按解析出的 api_key id 过滤 `StatsManager` 用量。
 //!
@@ -20,9 +20,8 @@ use crate::server::auth::extract_key;
 use crate::stats::model::UsageRecord as StoredUsageRecord;
 use crate::stats::usage::{ApiKeyUsageSummary, ModelUsageAgg, Page};
 
-/// 把累计花费按 key 的计量单位归一（与 auth 闸的 `current_spent` 同一套换算）。
-/// 已花额归一到上限单位。credits 用**上游回报的真实值**,不由 cost 反算 ——
-/// 必须与 `server::auth::current_spent` 逐字同口径,否则面板与闸门会各说各话。
+/// 已花额归一到上限单位。credits 用**上游回报的真实值**，不由 cost 反算 ——
+/// 必须与 `server::auth::current_spent` 同口径，否则面板与闸门会各说各话。
 fn spent_in_unit(total_cost: f64, total_credits: f64, limit_unit: &str) -> f64 {
     if limit_unit.eq_ignore_ascii_case("credits") {
         total_credits
@@ -33,13 +32,11 @@ fn spent_in_unit(total_cost: f64, total_credits: f64, limit_unit: &str) -> f64 {
 
 /// 这把 key 的**下一发请求**会不会被鉴权闸以 402 拒掉。
 ///
-/// 判据必须与 `server::auth` 的准入闸逐字相同：闸上放行的条件是
-/// `已花 + 在途预留 + 单次预留估算 <= 上限`（见 `apikey::ApiKeyStore::try_reserve_spend`），
-/// 而面板过去只比 `已花 >= 上限`。两者整整差一个单次预留额：在 `上限 - 预留 < 已花 < 上限`
-/// 这一段里，中继对每一发请求都回 402，面板却还画着绿色的「正常」和一条没走完的额度条——
-/// 用户看着有额度、却一个字都发不出去，且面板上找不到任何线索。极端情形是上限本身小于一次
-/// 预留（如 1.38 credits）：这把 key 从签发起就发不出任何请求，面板却始终显示 0 / 1.38 正常。
-/// 故这里直接引用闸上的 `est_cost_in_unit`，单位归一也照同一套，让展示与执行必然同口径。
+/// 判据须与 `server::auth` 的准入闸一致：闸上放行的条件是
+/// `已花 + 在途预留 + 单次预留估算 <= 上限`（见 `apikey::ApiKeyStore::try_reserve_spend`）。
+/// 只比 `已花 >= 上限` 会差一个单次预留额：在 `上限 - 单次预留 < 已花 < 上限` 这一段里，闸对
+/// 每一发请求都回 402，面板却显示「正常」；上限本身小于一次预留的 key 更是从签发起就发不出
+/// 任何请求。故这里直接引用闸上的 `est_cost_in_unit`，单位归一也照同一套。
 ///
 /// 在途预留（并发请求临时占额）不计入：它随请求结束即释放，不是用户能看懂的稳定状态；
 /// 少算它只会让面板比闸更宽松一格，不会出现「面板说用完、实际还能发」这种反向错报。
@@ -70,8 +67,8 @@ fn dt_to_rfc3339(dt: chrono::DateTime<chrono::Utc>) -> String {
     dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// 从请求里取调用方 key：`Authorization: Bearer` > `x-api-key` > `?token=`。
-/// 登录额外接受 body 的 `apiKey`（见 `login`），此处不含 query（登录无 query 语义）。
+/// 从请求头取调用方 key（优先级见 [`extract_key`]），不读 query。
+/// 登录额外接受 body 的 `apiKey`（见 [`login`]）。
 fn key_from_headers(headers: &HeaderMap) -> Option<String> {
     extract_key(headers, None)
 }
@@ -92,7 +89,7 @@ fn resolve_key(state: &MessagesState, key: Option<&str>) -> Result<ApiKey, Respo
         ApiKeyAuthResult::Valid { id, .. } => state
             .api_keys
             .get_by_id(id)
-            // validate 命中后 get_by_id 理论必有；竞态删除极罕见 → 401 兜底。
+            // validate 命中后、取档案前 key 可能刚好被删 → 401 兜底。
             .ok_or_else(|| unauthorized("无效的 API Key")),
         ApiKeyAuthResult::Disabled => Err(unauthorized("API Key 已停用")),
         ApiKeyAuthResult::Expired => Err(unauthorized("API Key 已过期")),
@@ -307,7 +304,7 @@ impl From<StoredUsageRecord> for UsageRecordView {
             output_tokens: r.output_tokens,
             estimated_cost: r.estimated_cost,
             credits_used: r.credits_used,
-            // 无 creditsSaved 数据源（前端会以 estimatedCost/0.72 兜底）。
+            // 无 creditsSaved 数据源，不下发该字段（前端缺省时不显示「省」）。
             credits_saved: None,
             cache_read_input_tokens: r.cache_read_input_tokens,
             cache_creation_input_tokens: r.cache_creation_input_tokens,
@@ -436,7 +433,7 @@ mod tests {
             None,
             now,
         );
-        // 播一条该 key 的用量：cost=0.72 → credits=1.0
+        // 播一条该 key 的用量：cost=0.72，不带 credits_used。
         stats
             .usage
             .record_usage_with_api_key(
@@ -473,7 +470,6 @@ mod tests {
         assert_eq!(v["limitUnit"], "credits");
         assert!((v["totalCost"].as_f64().unwrap() - 0.72).abs() < 1e-9);
         // credits 取上游回报的真实值(本夹具未填 credits_used → 0),**不由 cost 反算**。
-        // 旧断言 1.0 正是 0.72/0.72 的反算结果,与账单无关。
         assert!((v["totalCredits"].as_f64().unwrap() - 0.0).abs() < 1e-9);
         // nullable 字段显式出现为 null
         assert!(v["expiresAt"].is_null());
@@ -823,10 +819,8 @@ mod tests {
 
     /// 关键回归：面板的「额度状态」必须与鉴权闸同口径。
     ///
-    /// 闸上放行的条件是 `已花 + 单次预留 <= 上限`，面板过去只比 `已花 >= 上限`，两者差着
-    /// 一整个单次预留额。取一把 1.0 credits 的 key（单次预留 = 1/0.72 ≈ 1.39 credits，比上限
-    /// 还大）：中继对它每一发请求都 402，而按旧判据 `0 >= 1.0` 为假，面板会显示绿色「正常」
-    /// 和一条空着的额度条——用户看着有额度，却一个字也发不出去，面板上还找不到任何线索。
+    /// 取一把上限 0.2 credits 的 key，小于单次预留 0.25 credits：闸对它每一发请求都回 402，
+    /// 而只比 `已花 >= 上限` 的话 `0 >= 0.2` 为假，面板会误报「正常」。
     /// 这里同时问闸和面板：闸拒 402，面板就必须回 exhausted=true。
     #[tokio::test]
     async fn usage_reports_exhausted_exactly_when_the_gate_rejects() {
@@ -865,7 +859,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), HttpStatusCode::OK);
         let v = body_json(resp).await;
-        // 旧判据(已花 >= 上限)在这里为假 —— 正是它让面板显示「正常」。
+        // 只比「已花 >= 上限」在这里为假,会误报「正常」。
         assert!(
             v["totalCredits"].as_f64().unwrap() < v["spendingLimit"].as_f64().unwrap(),
             "本用例必须落在「已花 < 上限」区间，否则钉不住这个缺陷"

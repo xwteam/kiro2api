@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.23.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.1-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -58,6 +58,7 @@
 
 | Date | Update |
 |------|--------|
+| 2026-12-24 | v0.23.1 - 🛠️ **Fixed the Gemini example in the admin panel**. The old snippet returned 404 when copied as is; the base URL now stops at the port and the API version is set separately to `v1beta`. Source comments were also trimmed; all other behavior is unchanged. |
 | 2026-12-12 | v0.23.0 - 🎯 **Default Kiro CLI version updated to 3.10.2**. Default `kiroCliVersion` `3.3.0` → `3.10.2`; all other behavior is unchanged. Conversation / model list / balance / web search all verified working. The CLI endpoint remains optional; the default is still ide-runtime. |
 | 2026-12-12 | v0.22.0 - 🎯 **Default Kiro IDE version updated to 1.7.25**. Default `kiroVersion` `1.4.178` → `1.7.25`, built-in agent runtime (KAS) `0.66.102-hotfix.1` → `0.66.164`; all other behavior is unchanged. Conversation / model list / balance / web search all verified working. |
 | 2026-11-15 | v0.21.0 - 🎯 **New "IDE new endpoint" option, now the default**. The old upstream host has been disabled, so requests now go to the new `runtime`/`management.kiro.dev` services; `upstreamEndpoint` is now `ide` (old host, fallback) / `ide-runtime` (default) / `cli`. Conversation / model list / balance / web search all verified working; deployments without an explicit setting switch off the disabled old host on upgrade. |
@@ -264,7 +265,7 @@ docker compose logs -f
 ```bash
 # Health check
 curl http://localhost:8080/health
-# {"service":"kiro2api","status":"ok","version":"0.21.0"}
+# {"service":"kiro2api","status":"ok","version":"0.23.1"}
 
 # View available models
 curl http://localhost:8080/v1/models \

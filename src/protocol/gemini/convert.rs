@@ -1,4 +1,4 @@
-//! Gemini ↔ 中枢转换自写;形状照 Google 公开规范/中枢既有(`anthropic::types`)。
+//! Gemini ↔ 中枢转换;形状照 Google 公开规范/中枢既有(`anthropic::types`)。
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
@@ -13,7 +13,7 @@ use crate::protocol::anthropic::types::{
 };
 use serde_json::{Value, json};
 
-/// Gemini → 中枢转换的致命错误:必须让调用方回 400,而不是硬着头皮往上游发一个注定被拒的请求。
+/// Gemini → 中枢转换的致命错误:必须让调用方回 400,而不是把无法承载的请求发给上游。
 ///
 /// 与中枢侧 [`ConvertError`](crate::kiro::convert::ConvertError) 同一套立场:附件送不到模型手上时
 /// **明确报错、不静默丢弃**,否则调用方既看不到失败也不知道模型压根没收到东西。
@@ -54,7 +54,7 @@ fn response_value_to_text(v: &Value) -> Value {
 ///
 /// Gemini 线格式里这两个 part 的 `id` 是可选的:带了就直接用(唯一性由客户端负责);
 /// 缺失时按「函数名 + 该名在本请求内的出现序号」生成——**不能**拿函数名当 id,
-/// 否则同一轮里并行调用同一个函数会产生重复 id,中枢按 id 归并时会把它们并成一条。
+/// 否则同一轮里并行调用同一个函数会产生重复 id,结果对不回具体是哪次调用。
 ///
 /// 结果侧缺 id 时**按同名调用的出现顺序回填**成那次调用的实际 id,而不是另起一套计数器。
 ///
@@ -64,7 +64,7 @@ fn response_value_to_text(v: &Value) -> Value {
 /// `{name}_{n}`,两边对不上 —— 中枢按 id 配对,工具结果就成了没人认领的孤儿,模型会反复重发
 /// 同一个调用。改为回填后:客户端回带 id → 精确配对(并行同名调用也不串);不回带 id → 在
 /// **最近一轮仍有未认领同名调用**的那轮里按顺序配(带 id 的结果也会占位,故两种结果混用不错位;
-/// 按轮收窄则使"并行调用只被答了一部分"时不会被那个永不被答的旧调用一直拽住);
+/// 按轮收窄则使"并行调用只被答了一部分"时不会被那个没人答的旧调用拽住);
 /// 历史里压根没有对应调用 → 才回落 `{name}_{n}`。
 /// 生成式 `{name}_{n}`(`n` 为纯数字)在名字集合上是单射,不会与另一函数名撞车。
 #[derive(Default)]
@@ -103,9 +103,9 @@ impl ToolIdAlloc {
         // 缺 id:在**最近一轮仍有未认领同名调用**的那轮里,取其中第一个未认领的。
         //
         // 为何要按轮次收窄而不是全局取第一个未认领:并行调用可能只被答了一部分(用户拒绝其中
-        // 一个、或历史被压缩),那个永不被答的调用会一直排在最前,把后续每一条无 id 的结果都
-        // 拽回旧轮次——模型于是收不到新调用的结果、反复重发,正是本修复要消灭的症状。按轮次
-        // 收窄后:同轮并行调用仍按出现顺序依次配对(常规场景不变),跨轮则优先配最近那轮。
+        // 一个、或历史被压缩),那个没人答的调用会一直排在最前,把后续每一条无 id 的结果都
+        // 拽回旧轮次——模型于是收不到新调用的结果、反复重发。按轮次收窄后:同轮并行调用仍按
+        // 出现顺序依次配对,跨轮则优先配最近那轮。
         let pick = self.calls_by_name.get(&resp.name).and_then(|calls| {
             let latest_open = calls
                 .iter()
@@ -196,8 +196,6 @@ fn convert_content(content: &Content, ids: &mut ToolIdAlloc) -> Result<InMsg, Ge
 /// - `thinkingBudget` 为负(官方用 `-1` 表示 dynamic)→ `adaptive`,让模型自行决定深浅;
 /// - `thinkingBudget` 为正 → `enabled`,该值即思考预算上限;
 /// - 没给预算但 `includeThoughts: true` → 客户端要的是"看得到思考",同样按 `adaptive` 开。
-///
-/// 此前这个入口恒传 thinking=None,于是 Gemini 协议**完全开不出** extended thinking。
 fn thinking_from_gemini(cfg: Option<&GenerationConfig>) -> Option<HubThinkingConfig> {
     let tc = cfg?.thinking_config.as_ref()?;
     let adaptive = || {
@@ -302,9 +300,11 @@ pub fn gemini_to_hub(
     })
 }
 
-/// 把中枢 `stop_reason` 映射成 Gemini `finishReason`,流式复用。
+/// 把中枢 `stop_reason` 映射成 Gemini `finishReason`(非流式用;流式见
+/// [`finish_reason_for_truncation`])。
 ///
-/// 上游截断(`max_tokens` / `model_context_window_exceeded`)→ Gemini `"MAX_TOKENS"`;
+/// 上游拒答(`refusal`)→ `"SAFETY"`;上游截断(`max_tokens` /
+/// `model_context_window_exceeded`)→ `"MAX_TOKENS"`;
 /// 其余(含 `tool_use` / `end_turn`)→ `"STOP"`(Gemini 的工具调用同样以 `STOP` 收尾,
 /// 工具意图由 `functionCall` part 表达,不占 finishReason)。
 pub fn finish_reason_gemini(stop: Option<&str>) -> Option<String> {
@@ -321,7 +321,8 @@ pub fn finish_reason_gemini(stop: Option<&str>) -> Option<String> {
 /// 把流式读帧时探到的上游截断信号映射成 Gemini `finishReason`。
 ///
 /// 流式没有中枢 `stop_reason` 可用(帧是逐个到的),故按 [`Truncation`] 直接判:
-/// 命中任一截断 → `"MAX_TOKENS"`,否则 `"STOP"`。与 [`finish_reason_gemini`] 同一口径。
+/// 命中任一截断 → `"MAX_TOKENS"`,否则 `"STOP"`。拒答由调用方先行判成 `"SAFETY"`,
+/// 合起来与 [`finish_reason_gemini`] 同一口径。
 pub fn finish_reason_for_truncation(truncation: Option<Truncation>) -> String {
     match truncation {
         Some(_) => "MAX_TOKENS",
@@ -336,8 +337,7 @@ pub fn hub_to_gemini(resp: MessagesResponse) -> GenerateContentResponse {
         .content
         .iter()
         .map(|block| match block {
-            // Gemini 侧没有独立的思考块,故思考内容按普通文本呈现——**不丢弃**。
-            // 丢掉的话,一个开了 thinking 的请求在 Gemini 客户端看来会莫名其妙少一大段内容。
+            // 非流式把思考内容按普通文本下发——**不丢弃**(流式另标 `thought:true`)。
             OutBlock::Text { text } | OutBlock::Thinking { thinking: text } => Part {
                 text: Some(text.clone()),
                 inline_data: None,
@@ -481,16 +481,11 @@ mod tests {
         );
     }
 
-    /// 回归:同一轮里**混用**"带 id / 不带 id"两种 functionResponse 时不得错位。
-    ///
-    /// 带 id 的结果必须同样"占位"(标记该调用已被认领),否则后面不带 id 的结果会被
-    /// 错配到已被认领的那次调用上,两条结果指向同一个 tool_use_id。
     /// 回归:并行同名调用**只被答了一部分**时,后续无 id 的结果必须配到"最近一轮"的新调用,
-    /// 而不是被那个永不被答的旧调用一直拽住。
+    /// 而不是被那个没人答的旧调用拽住。
     ///
-    /// 场景(审查员实测过的 S2):模型并行发 A、B 两次 read_file;用户拒了 B,只答了 A;下一轮
-    /// 模型又发 C,客户端答 C 但不带 id。若全局取"第一个未认领"会配到 B —— C 永远收不到结果,
-    /// 模型于是反复重发 C,正是本修复要消灭的症状。
+    /// 场景:模型并行发 A、B 两次 read_file;用户拒了 B,只答了 A;下一轮模型又发 C,客户端
+    /// 答 C 但不带 id。若全局取"第一个未认领"会配到 B,C 就收不到结果。
     #[test]
     fn idless_response_prefers_latest_open_turn() {
         fn call(id: &str) -> Part {
@@ -567,6 +562,10 @@ mod tests {
         );
     }
 
+    /// 回归:同一轮里**混用**"带 id / 不带 id"两种 functionResponse 时不得错位。
+    ///
+    /// 带 id 的结果必须同样"占位"(标记该调用已被认领),否则后面不带 id 的结果会被
+    /// 错配到已被认领的那次调用上,两条结果指向同一个 tool_use_id。
     #[test]
     fn mixed_id_and_idless_responses_do_not_collide() {
         fn call(id: &str) -> Part {
@@ -746,7 +745,7 @@ mod tests {
     }
 
     /// 同一轮里并行调用同名函数:两次调用必须拿到**不同**的 tool_use_id,
-    /// 否则中枢按 id 归并会把两次调用并成一条。
+    /// 否则结果对不回具体是哪次调用。
     #[test]
     fn gemini_to_hub_parallel_same_name_calls_get_distinct_ids() {
         let call = |city: &str| Part {
@@ -839,7 +838,7 @@ mod tests {
         }
     }
 
-    /// 双方都没带 id 时,调用与结果各自按同名序号计数,仍能配上对。
+    /// 双方都没带 id 时:调用按同名序号生成 id,结果回填成对应调用的 id,仍能配上对。
     #[test]
     fn gemini_to_hub_pairs_generated_ids_across_turns() {
         let call = || Part {

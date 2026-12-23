@@ -6,12 +6,14 @@
                                                         owned_by, type, max_tokens,
                                                         rate_multiplier} ] }
      - POST /api/admin/credentials/models/refresh  -> { refreshed, failed,
-                                                        errors:[ {email/credentialId,
-                                                        reason} ] } (per-account)
+                                                        errors:[ {id, error} ],
+                                                        tiers } (errors per account)
 
    Renders a card holding a responsive table of model rows (id / display name /
-   type / owned_by / max_tokens / rate multiplier). The refresh button re-pulls
-   models across every account and surfaces the backend's per-account errors[].
+   type / owned_by / max_tokens / rate multiplier). The refresh button asks the
+   backend to re-pull models (one representative account per subscription tier,
+   plus a bounded discovery over accounts of unknown tier); per-account errors[]
+   are listed only when nothing could be refreshed.
 
    Public entry: registers K.sections.models = { init, onShow, onHide }.
    Dynamic values are written with textContent; every static string carries a
@@ -174,13 +176,13 @@
     });
   }
 
-  // ---------- refresh (across accounts, surface per-account errors[]) ----------
-  // The refresh fans out over ALL accounts server-side and can take a while /
-  // partially fail. It returns { refreshed, failed, errors[] }. We treat a
-  // partial failure as SUCCESS-WITH-WARNINGS (summary + per-account errors[]),
-  // NOT a fatal '发生错误'. A hard error toast is shown ONLY when the request
-  // itself fails (network / non-2xx / client-side timeout).
-  var REFRESH_TIMEOUT_MS = 120000;   // longer client timeout for the fan-out
+  // ---------- refresh (by subscription tier, server-side) ----------
+  // The refresh can take a while / partially fail. It returns
+  // { refreshed, failed, errors[], tiers[] }. refreshed >= 1 counts as success;
+  // refreshed == 0 shows an error summary + per-account errors[]. A hard error
+  // toast is shown ONLY when the request itself fails (network / non-2xx /
+  // client-side timeout).
+  var REFRESH_TIMEOUT_MS = 120000;   // overall client timeout for the refresh
   function refreshModels(btn) {
     if (btn) { btn.disabled = true; btn.textContent = t('common.loading'); }
     // clear any stale per-account error panel from a previous run
@@ -189,8 +191,8 @@
       if (stale) stale.remove();
     }
 
-    // abort-based client timeout so a slow (but progressing) fan-out doesn't die
-    // on a short default; only a real stall trips it.
+    // abort-based client timeout: the request is aborted after REFRESH_TIMEOUT_MS
+    // overall, whether or not the server is still making progress.
     var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     var timedOut = false;
     var timer = ctrl ? setTimeout(function () { timedOut = true; ctrl.abort(); }, REFRESH_TIMEOUT_MS) : null;
@@ -206,9 +208,8 @@
           : (r.errors ? r.errors.length : 0);
         var errors = r.errors || [];
         var tiers = Array.isArray(r.tiers) ? r.tiers : [];
-        // 后端按订阅档位各刷一个代表账号(FREE/PRO...)+有界发现,故 refreshed>=1
-        // 就代表已取得覆盖各档位的完整模型清单 = 成功;跳过/封禁号不算本操作失败
-        // (那是账号本身问题)。仅当没有任何账号能提供模型(refreshed==0)才算失败并列出原因。
+        // 后端按订阅档位各刷一个代表账号 + 有界发现。refreshed>=1 即按成功提示,个别账号
+        // 失败不在这里展开;仅当没有任何账号刷新成功(refreshed==0)才算失败并列出原因。
         if (refreshed >= 1) {
           if (tiers.length) {
             api.toast(t('models.refreshedTiers', {
@@ -269,7 +270,7 @@
     }
   }
 
-  // 标签用 t() 拼进 textContent(无 data-i18n),故切语言需重建整页才刷新为新语言。
+  // 切换语言时重建整页并重新加载列表。
   var langWired = false;
   function wireLangSwitch() {
     if (langWired) return;

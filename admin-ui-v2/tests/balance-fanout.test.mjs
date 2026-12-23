@@ -2,11 +2,11 @@
  *
  *   node --test admin-ui-v2/tests/
  *
- * 覆盖两条曾经打到线上的故障:
- *   ① 仪表盘冷启动会对**每个**启用账号一次性并发打 GET /credentials/{id}/balance。
- *      生产池上千个账号 = 一瞬间上千并发直捅上游 getUsageLimits。
- *   ② 扇出中途撞到 401 后照旧一路发完剩余账号,每个 401 都重弹登录浮层、清空并
- *      抢占输入框焦点,运维被自己的后台锁在门外。
+ * 覆盖两条修过的故障:
+ *   ① 仪表盘冷启动对**每个**启用账号一次性并发打 GET /credentials/{id}/balance,
+ *      并发没有上限。
+ *   ② 扇出中途撞到 401 后照旧发完剩余账号,每个 401 都重弹登录浮层、清空并抢占
+ *      输入框焦点。
  *
  * 这两个分区文件是浏览器里的 IIFE(靠 window/document 全局跑),所以这里用
  * `new Function` 把它们注入一套**最小 DOM 替身**:凡是本次路径不需要的 DOM 查询
@@ -84,7 +84,8 @@ function makeApi(handler) {
           try {
             out = handler(pathname);
           } catch (e) {
-            // api.js 在 401/403 上会先清钥匙 + 调 onUnauthorized,再抛 ApiError。
+            // api.js 在 401 上会先清钥匙 + 调 onUnauthorized,再抛 ApiError
+            // (真实实现不对 403 这么做;本文件的用例只抛 401)。
             if (e && (e.status === 401 || e.status === 403)) {
               stats.unauthorizedCount++;
               api.setAdminKey('');
@@ -137,7 +138,7 @@ function credentials(n) {
 
 // ---------------- 仪表盘 ----------------
 
-const ACCOUNT_COUNT = 200;   // 够大:老代码会一次性把它们全发出去
+const ACCOUNT_COUNT = 200;   // 夹具数量:远大于并发上限,才看得出扇出有没有失控
 
 function bootDashboard(handler) {
   const api = makeApi(handler);
@@ -175,8 +176,8 @@ test('dashboard: 冷启动扇出的并发有上限(不再一次性打满全池)'
   const balanceCalls = () => api._stats.calls.filter((p) => p.endsWith('/balance'));
   assert.ok(await waitFor(() => balanceCalls().length >= ACCOUNT_COUNT), '冷启动应当把全池账号都查一遍');
 
-  // 修复前:Promise.allSettled(全量 map) → maxInFlight === ACCOUNT_COUNT(≈整池并发)。
-  // 修复后:工作者池 → maxInFlight 不超过 GC_FANOUT_CONCURRENCY(源码里是 4)。
+  // 工作者池 → maxInFlight 不超过 GC_FANOUT_CONCURRENCY(源码里是 4);
+  // 若一次性 map 出全部请求,峰值会等于 ACCOUNT_COUNT。
   assert.ok(
     api._stats.maxInFlight <= 8,
     `余额扇出并发失控:峰值 ${api._stats.maxInFlight} 个同时在飞(共 ${ACCOUNT_COUNT} 个账号)`
@@ -202,7 +203,7 @@ test('dashboard: 扇出撞 401 立刻整轮停,不再刷登录浮层', async () 
   await settle();
 
   const balanceCalls = api._stats.calls.filter((p) => p.endsWith('/balance')).length;
-  // 修复前:所有请求早已一次性发出 → balanceCalls === ACCOUNT_COUNT,401 次数上百。
+  // 若照旧把请求发完,balanceCalls 会等于 ACCOUNT_COUNT。
   assert.ok(
     balanceCalls < ACCOUNT_COUNT / 2,
     `401 之后仍继续扇出:一共发了 ${balanceCalls}/${ACCOUNT_COUNT} 个余额请求`
@@ -289,8 +290,7 @@ test('accounts: 扇出撞 401 立刻整轮停(否则登录框被反复清空)', 
   await settle();
 
   const balanceCalls = api._stats.calls.filter((p) => p.endsWith('/balance')).length;
-  // 修复前:.catch 把 ApiError 一律吞掉后无条件 next(),会把 200 个全跑完、
-  // 触发约 196 次 onUnauthorized。
+  // 若 .catch 吞掉 ApiError 后无条件 next(),会把全部账号跑完。
   assert.equal(
     balanceCalls, FAIL_AT,
     `401 之后仍继续扇出:一共发了 ${balanceCalls}/${ACCOUNT_COUNT} 个余额请求`
@@ -324,15 +324,15 @@ test('accounts: 手动查询也带令牌,离开页面能停下来', async () => 
     return {};
   }));
 
-  // 先让账号列表就位,并把自动查询那一轮停掉,再单独驱动手动查询。
+  // 先让账号列表就位,并把自动查询那一轮停掉。
   sections.accounts.onShow();
   const balanceCalls = () => api._stats.calls.filter((p) => p.endsWith('/balance')).length;
   assert.ok(await waitFor(() => balanceCalls() > 0), '自动查询应当已经开始');
   sections.accounts.onHide();
   await settle(10);
 
-  // 手动「查询信息」按钮:通过 window.K 暴露不出来,改用 onShow 再跑一轮 + onHide
-  // 验证同一条取消路径对带按钮的那一轮同样生效。
+  // 「查询信息」按钮没有暴露到 window.K,这里不直接点它:用 onShow 再跑一轮 + onHide,
+  // 验证第二轮也能被令牌取消(手动那轮走的是同一个 runBalanceFanout)。
   const before = balanceCalls();
   sections.accounts.onShow();
   assert.ok(await waitFor(() => balanceCalls() > before), '新一轮扇出应当已经开始');

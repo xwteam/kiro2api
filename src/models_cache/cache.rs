@@ -66,8 +66,8 @@ impl ModelsCache {
 
     /// 失效某凭据的缓存条目;返回是否确有条目被移除。
     ///
-    /// 凭据被删除/替换时必须调用:凭据 id 会被后续新增的凭据复用,残留条目会让新账号
-    /// 在 TTL 内(最长 30 分钟)沿用已删账号的模型清单,并混入 `get_union` 的并集。
+    /// 凭据被删除时必须调用:残留条目在 TTL 内(最长 30 分钟)仍会混入 `get_union` 的并集;
+    /// 编号高水位丢失后已删凭据的 id 可能被新增凭据复用,新账号会沿用这份旧清单。
     pub async fn invalidate(&self, id: &str) -> bool {
         let mut map = self.inner.write().await;
         map.remove(id).is_some()

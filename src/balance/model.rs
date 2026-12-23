@@ -1,8 +1,8 @@
 //! 上游 `getUsageLimits` 响应的 serde 形状 + 额度累加口径。
 //!
-//! 字段名为照观测的 wire 事实(camelCase),`#[serde(default)]` 使缺字段/空对象也能解析。
-//! "总限额/总已用/剩余"的口径:基础额度 + 处于 `ACTIVE` 的 bonus + 处于 `ACTIVE` 的 free
-//! trial,均取 `*WithPrecision` 精确值;这套累加规则为本项目自写。
+//! 字段名为 camelCase,`#[serde(default)]` 使缺字段/空对象也能解析。
+//! "总限额/总已用/剩余"的口径:基础额度 + 处于 `ACTIVE` 的 free trial(这两项取
+//! `*WithPrecision` 字段)+ 处于 `ACTIVE` 的 bonus(取 `usageLimit` / `currentUsage`)。
 
 use serde::Deserialize;
 
@@ -16,7 +16,7 @@ pub struct UsageLimitsResponse {
     /// 订阅信息(标题等)。
     #[serde(default)]
     pub subscription_info: Option<SubscriptionInfo>,
-    /// 用量明细(通常取首个)。
+    /// 用量明细(额度累加只取首条)。
     #[serde(default)]
     pub usage_breakdown_list: Vec<UsageBreakdown>,
 }
@@ -92,7 +92,7 @@ impl UsageLimitsResponse {
         self.usage_breakdown_list.first()
     }
 
-    /// 总限额:基础 + 激活 free trial + 激活 bonus(精确值)。无明细 → 0。
+    /// 总限额:基础 + 激活 free trial + 激活 bonus。无明细 → 0。
     pub fn usage_limit(&self) -> f64 {
         let Some(b) = self.primary() else { return 0.0 };
         let mut total = b.usage_limit_with_precision;
@@ -109,7 +109,7 @@ impl UsageLimitsResponse {
         total
     }
 
-    /// 总已用:基础 + 激活 free trial + 激活 bonus(精确值)。无明细 → 0。
+    /// 总已用:基础 + 激活 free trial + 激活 bonus。无明细 → 0。
     pub fn current_usage(&self) -> f64 {
         let Some(b) = self.primary() else { return 0.0 };
         let mut total = b.current_usage_with_precision;

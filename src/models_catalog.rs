@@ -1,17 +1,12 @@
 //! 服务可服务模型的**唯一目录**。
 //!
-//! 为什么要有这一份:此前管理接口 `GET /api/admin/models` 回落一份 17 条的静态目录,而三个
-//! 协议侧的 `/models` 各自硬编码了一组**互不相同的三条**清单(OpenAI 与 Gemini 甚至含
-//! `gpt-5.6-sol`,Anthropic 侧则是三条 claude)。于是"先列模型再按列出的 id 调用"这条
-//! 客户端标准流程在本服务上不成立:列出来的只是全部可用模型的一个残缺子集,而且换个协议
-//! 列出来的还不一样。
+//! OpenAI、Anthropic、Gemini 三个协议侧的 `/models` 一律用本目录:客户端的模型发现需要稳定、
+//! 可预期的结果,不应随缓存冷热变化,也不该为一次 `/models` 去打上游。管理端点
+//! `GET /api/admin/models` 在**上游模型并集缓存非空**时回并集(反映各账号实际可用的模型),
+//! 为空时才回落本目录。
 //!
 //! 目录内容与 [`crate::kiro::convert::map_model`] 能识别的模型集合保持一致(除路由别名
-//! `auto` 外),故"列出来的就是能用的"。改这里即三处协议端点与管理端点同步生效。
-//!
-//! 注:管理端点在**上游模型并集缓存非空**时优先回并集(那反映各账号档位的真实可用性),
-//! 本目录是它的回落项;协议端点则一律用本目录 —— 客户端的模型发现需要稳定、可预期的
-//! 结果,不应随缓存冷热在重启前后变来变去,也不该为一次 `/models` 去打上游。
+//! `auto` 外),使列出来的 id 都能被识别。改这里,三处协议端点与管理端点的回落清单同步生效。
 
 /// 目录条目:模型 id、展示名、上下文上限(token)。
 pub struct CatalogEntry {
@@ -55,7 +50,7 @@ mod tests {
     use super::*;
 
     /// 目录里的每个 id 都必须能被 `map_model` 识别 —— 否则 `/models` 会列出一个调用即 400
-    /// 的模型,"列出来的就是能用的"这条契约当场破产。
+    /// 的模型。
     #[test]
     fn every_catalogued_id_is_actually_servable() {
         for entry in CATALOG {
@@ -67,10 +62,7 @@ mod tests {
         }
     }
 
-    /// 三个协议的 `/models` 必须列出**同一批** id。
-    ///
-    /// 修复前它们各自硬编码三条且互不相同(OpenAI 含 `gpt-5.6-sol`、Anthropic 只有三条
-    /// claude、Gemini 又是另一组),客户端换个协议就看到不一样的"可用模型"。
+    /// 三个协议的 `/models` 必须列出**同一批** id,且与目录一致。
     #[tokio::test]
     async fn all_three_protocol_model_lists_agree_with_the_catalog() {
         let expected: Vec<String> = CATALOG.iter().map(|e| e.id.to_string()).collect();

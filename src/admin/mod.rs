@@ -14,7 +14,7 @@ use crate::protocol::anthropic::handler::MessagesState;
 /// 统计只读端点从 `MessagesState.stats`(与 relay 数据面共享的同一 `Arc<StatsManager>`)
 /// 读取,故 admin 查询与 relay 写入共享内存,无需单独注入统计层。
 ///
-/// 前端(adopted React SPA)以 `/api/admin` 为 baseURL,故 day-1 端点
+/// 前端以 `/api/admin` 为 baseURL,故 day-1 端点
 /// 全部挂在 `/api/admin/*` 下并按前端契约命名/取形(camelCase)。
 /// 隐式"登录"= 前端存 key 后首个拉 `GET /api/admin/credentials`,鉴权层放行即视为有效。
 ///
@@ -105,7 +105,7 @@ pub fn admin_api_router(state: MessagesState) -> Router {
             get(handler::get_auth_keys).put(handler::set_auth_keys),
         )
         .route("/api/admin/server-info", get(handler::server_info))
-        // 版本检查 / 更新 / 重启(对齐 gemini2api)。
+        // 版本检查 / 更新 / 重启。
         .route("/api/admin/check-update", get(handler::check_update))
         .route("/api/admin/update", post(handler::perform_update))
         .route("/api/admin/restart", post(handler::restart_server))

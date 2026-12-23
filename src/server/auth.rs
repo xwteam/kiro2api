@@ -14,32 +14,20 @@ use crate::apikey::{ApiKeyAuthResult, ApiKeyStore};
 use crate::stats::StatsManager;
 
 /// 单次在途请求对消费上限的“预留额”估算(USD)。准入时无法预知本次真实 cost
-/// (cost 依赖响应后的 token 计数),故用一个保守的名义单次上限做在途预留:
+/// (cost 依赖响应后的 token 计数),故用一个名义单次上限做在途预留:
 /// 把消费上限的并发 check-then-act 收敛为原子 reserve-then-reconcile,令越界
 /// 被界定在“至多一次在途请求之内”。真实 cost 仍由既有 stats 路径在请求完成后记账,
 /// 预留只在请求在途期间临时占额、完成即释放(RAII),不参与持久记账。
-/// 取值口径:一次大请求的量级上限的保守估计;偏大只会让接近上限时更早 402(更保守),
-/// 不会漏放导致无界超支。credits 单位下按 CREDITS_PER_USD_DIVISOR 同步换算。
-/// 取值依据:单次请求实测成本约 $0.0003(输出千余 token 量级),取 $0.05 留约两个数量级
-/// 余量以覆盖长上下文大请求。**必须 >= 单次真实花费**,这是 SpendCache 复用快照不漏放的
-/// 前提(见 `spent_for_admission`);同时不能过大 —— 上限本身若小于一次预留,这把 key 从
-/// 签发起就发不出任何请求。旧值 1.0 USD 是后者的反例(实测成本的三千多倍)。
+///
+/// 取值前提:**设计上假定它不小于单次真实花费**,这是 SpendCache 复用快照不漏放的前提
+/// (见 `spent_for_admission`);又不能过大 —— 上限本身若小于一次预留,这把 key 从签发起就
+/// 发不出任何请求。credits 单位用独立的 `EST_CREDITS_PER_REQUEST`,不由本值换算。
 const EST_COST_PER_REQUEST_USD: f64 = 0.05;
 
-/// credits 单位下的单次在途预留(credits 原生,不由 USD 除算)。
+/// credits 单位下的单次在途预留,按 credits 的量级独立设置,不由 USD 换算:
+/// 已花额取的是上游用量里的真实 credits,两者必须同一量纲。
 ///
-/// 曾经写作 `EST_COST_PER_REQUEST_USD / 0.72` = 1.389 credits。那是 cost 反算时代的产物:
-/// 当时"已花"也是反算的极小值(实测 0.0037),两个错配的量纲凑在一起看不出问题。改用真实
-/// credits 后,已花是真实量级(实测约 0.137/次),再配 1.389 的预留就成了 10 倍超额预留 ——
-/// 一个 2 credits 的上限会在真实只用掉 0.6 时就开始 402,用户看着还剩七成却发不出请求。
-/// 取 1.0:Kiro 自身的名义口径(一次请求 ≈ 1 credit),仍比实测保守约 7 倍,
-/// 偏大只会更早 402(保守方向),不会漏放。
-/// 取值依据:单次请求实测约 0.137 credits,取 0.25 留约一倍余量。
-///
-/// 旧值 1.0 是 credits 由 cost 反算时代的产物,当时"已花"也是反算的极小值,两个错配的量纲
-/// 凑在一起看不出问题。改用真实 credits 后,1.0 的预留会让一个 1 credit 的上限从第一发起
-/// 就 `0.08 + 1.0 > 1.00` → 402:面板显示 0.08/1.00 还剩九成,请求却一个都发不出去(实际踩过)。
-/// 与 USD 同理,此值**必须 >= 单次真实花费**(SpendCache 正确性前提),又不能吃掉整个上限。
+/// 前提与 USD 同理:设计上假定它不小于单次真实花费(SpendCache 的前提),又不能吃掉整个上限。
 const EST_CREDITS_PER_REQUEST: f64 = 0.25;
 
 /// 鉴权闸解析出的 store-key id,经请求扩展下传给 relay 做用量归属。
@@ -84,14 +72,6 @@ fn restricted_binding(bound: Option<Vec<u64>>) -> Option<BoundCredentialIds> {
     bound.filter(|ids| !ids.is_empty()).map(BoundCredentialIds)
 }
 
-/// 鉴权中间件所需状态:
-/// - `api_key`:全局 API key(`None`/空串 = 该来源不设全局 key)。
-/// - `api_keys`:store-backed 每用户 key。协议闸据此放行 store key,并据“store 里是否有 key”
-///   判定协议面是否已启用鉴权;admin 闸虽接同一份 store,但**既不放行也不据它判定**(见 `AuthRole`)。
-/// - `stats`:用量统计(仅协议闸用于消费上限求和;admin 闸传 `None`)。
-///
-/// 放行规则按闸分开(见 `AuthRole`):请求必须命中本闸接受的凭据,否则 401;本闸判定
-/// “尚未配置鉴权”时才维持首次运行的开放模式。
 /// 鉴权闸的角色:决定运行期可变配置里“期望的全局 key”取哪一个字段、是否接受 store key,
 /// 以及**据什么判定“已配置鉴权”**(判定为已配置后,未命中凭据的请求一律 401)。
 /// - `Protocol`:协议闸,期望 = 主 `api_key`;另接受有效 store key。
@@ -105,6 +85,14 @@ pub enum AuthRole {
     Admin,
 }
 
+/// 鉴权中间件所需状态:
+/// - `api_key`:全局 API key(`None`/空串 = 该来源不设全局 key)。
+/// - `api_keys`:store-backed 每用户 key。协议闸据此放行 store key,并据“store 里是否有 key”
+///   判定协议面是否已启用鉴权;admin 闸虽接同一份 store,但**既不放行也不据它判定**(见 `AuthRole`)。
+/// - `stats`:用量统计(仅协议闸用于消费上限求和;admin 闸传 `None`)。
+///
+/// 放行规则按闸分开(见 `AuthRole`):请求必须命中本闸接受的凭据,否则 401;本闸判定
+/// “尚未配置鉴权”时才维持首次运行的开放模式。
 #[derive(Clone)]
 pub struct AuthState {
     /// 静态全局 key(仅在未接 `runtime_cfg` 时使用:既有 `global_only` 及单测直连场景)。
@@ -123,7 +111,7 @@ pub struct AuthState {
 }
 
 impl AuthState {
-    /// 仅全局 key 的鉴权状态(admin 闸用:不接 store、不查消费上限)。
+    /// 仅全局 key 的鉴权状态:不接 store、不查消费上限。
     /// 静态 key 版本:不随运行期轮换,保留给测试/内部直连场景。
     pub fn global_only(api_key: Option<String>) -> Self {
         Self {
@@ -261,7 +249,7 @@ fn attach_reservation_to_response(
 ///    - Valid 且未超消费上限 → 惰性激活 + 把 `ApiKeyId(Some(id))`(以及该 key 若设了账号绑定,
 ///      再加一个 [`BoundCredentialIds`])塞进请求扩展后放行;
 ///    - Valid 但已达/超上限 → 402;
-///    - Disabled / Expired / NotFound → 401(不泄露具体命中与否细节,统一措辞)。
+///    - Disabled / Expired / NotFound → 401(文案分别为已停用 / 已过期 / 无效)。
 ///    admin 闸跳过本步:store key 不得取得管理员权限。
 /// 3. 本闸判定“已配置鉴权”却未命中凭据 → 401。判据按闸不同:
 ///    - 协议闸:主 `api_key` 非空,或 store 里有任意一条 key;
@@ -273,7 +261,7 @@ pub async fn require_api_key(
     next: Next,
 ) -> Response {
     // 查询串鉴权:原生 EventSource(SSE)无法设自定义头,只能把 key 放进 URL query。
-    // 前端日志流用 `?api_key=`,历史契约用 `?token=`,Gemini SDK 用 `?key=`——都接受,
+    // 前端日志流用 `?api_key=`,历史契约用 `?token=`,Gemini REST 调用可用 `?key=`——都接受,
     // 优先级见 [`query_param_key`]。
     let query_key = request.uri().query().and_then(query_param_key);
     let key = extract_key(request.headers(), query_key.as_deref());
@@ -345,13 +333,12 @@ pub async fn require_api_key(
                 {
                     let est = est_cost_in_unit(&limit_unit);
                     // `spent` 走快照缓存:直接调 current_spent 等于**每个请求**都持读锁线性扫描
-                    // 整个用量账本(生产上千万级条目),记账写入还得排在它后面。快照只在
-                    // "连本次在内都够不到上限"时复用,故不会漏放,见 SpendCache。
+                    // 整个用量账本,记账写入还得排在它后面。快照何时可复用见 SpendCache。
                     match spent_for_admission(&auth.spend_cache, stats, id, &limit_unit, limit, est)
                         .await
                     {
-                        // 快照已证明"再放一次的预留都放不下":直接 402。不必再扫账本
-                        // (扫完必然还是这个结论),也不必进预留锁。
+                        // 快照已证明"再放一次的预留都放不下":直接 402,不必再扫账本
+                        // (理由见 SpendCache),也不必进预留锁。
                         Admission::Exhausted => {
                             return payment_required("api key spending limit exceeded");
                         }
@@ -396,17 +383,15 @@ pub async fn require_api_key(
 }
 
 /// 该 store key 当前已花用量,按 limit_unit 归一(与消费上限同单位以便直接算术比较)。
-/// "credits" 单位下 credits = cost / 0.72;其余(含 "usd")直接取 cost。
+/// "credits" 单位取用量记录里的真实 credits 合计;其余(含 "usd")取 cost 合计。
 ///
 /// **代价**:委托到 `usage` 层的 `summary_for_api_key`,那是持读锁**线性扫描整个用量账本**
-/// (记录上限是 每凭据 10_000 × 账号数,生产上约千个账号 = 千万级条目),并为每条命中记录克隆一次
-/// model 串。故不能每个请求都调 —— 调用方一律走 [`SpendCache`] 的快照路径,只在快照不再安全时
-/// 才落到这里重算。
+/// (记录上限是 每凭据 10_000 × 账号数),并为每条命中记录克隆一次 model 串。故不能每个请求都调 ——
+/// 调用方一律走 [`SpendCache`] 的快照路径,只在快照不再安全时才落到这里重算。
 async fn current_spent(stats: &StatsManager, api_key_id: u32, limit_unit: &str) -> f64 {
     let summary = stats.get_summary_by_api_key(api_key_id).await;
     if limit_unit.eq_ignore_ascii_case("credits") {
-        // 真实 credits,不由 cost 反算。闸门比错了数比面板显示错更糟:面板错你看得见,
-        // 闸门错的表现是「限额设了却永远不触发」——以为有保护,其实没有。
+        // 真实 credits,不由 cost 反算:闸门比错了数,限额就会该触发时不触发。
         summary.total_credits
     } else {
         summary.total_cost
@@ -415,20 +400,21 @@ async fn current_spent(stats: &StatsManager, api_key_id: u32, limit_unit: &str) 
 
 /// 已花额快照的最长有效期。
 ///
-/// 快照本身的"不漏放"由下面的名义上界判据保证,与时间无关;TTL 只负责**向下修正**:
-/// 管理员清空某 key 的用量、或账本按每凭据上限淘汰旧记录时,真实已花额会变小,快照偏高会误报 402。
-/// 取 3s:足够短到运营者点完"重置用量"几乎立刻见效,又足够长到把热路径的全量扫描收敛成每秒至多一次。
+/// 放行方向由 [`SpendCache`] 的名义上界判据约束;TTL 主要负责**向下修正**:管理员清空某 key 的
+/// 用量、删除账号(连带清掉它的用量记录)、或账本按每凭据上限淘汰旧记录时,真实已花额会变小,
+/// 快照偏高会误报 402。
+/// 取 3s:重置用量后很快见效,远离上限的 key 在有效期内又不必每请求扫账本。
 const SPEND_CACHE_TTL: Duration = Duration::from_secs(3);
 
 /// 快照表的容量上限(按 store key 计)。超出即先清过期项、仍超则整表清空(下一请求自然重建)。
-/// 纯防御:正常情况下条目数 = 设了消费上限的 key 数(数千量级),这里只保证它不会无界增长。
+/// 纯防御:正常情况下条目数 = 设了消费上限的 key 数,这里只保证它不会无界增长。
 const SPEND_CACHE_MAX_ENTRIES: usize = 4096;
 
 /// 某 store key 的"已花额"快照,以及快照之后本闸放行过多少次请求。
 struct SpendSnapshot {
     /// 取快照时全量聚合出的已花额(按 `unit` 归一)。
     spent: f64,
-    /// 快照所用的计量单位(key 的 limit_unit 被改过就必须重算:credits 与 usd 差 0.72 倍)。
+    /// 快照所用的计量单位(key 的 limit_unit 被改过就必须重算:credits 与 usd 各有来源,不能换算)。
     unit: String,
     /// 取快照的时刻(单调钟,不受系统时钟回拨影响)。
     taken: Instant,
@@ -439,28 +425,32 @@ struct SpendSnapshot {
 /// 消费上限准入用的"已花额"快照缓存。
 ///
 /// 为什么需要它:准入判据要拿"该 key 已花多少",而这个数只能靠扫描整个用量账本聚合出来
-/// (见 [`current_spent`])。账本可以长到千万条,而这段扫描落在**每一个**带消费上限的请求的
-/// 关键路径上,并且持的是账本读锁 —— 记账写入(`record_usage`)得排在它后面。上量之后这会
-/// 从"慢"直接变成"互相拖死"。
+/// (见 [`current_spent`])。不缓存的话,这段扫描落在**每一个**带消费上限的请求的关键路径上,
+/// 并且持的是账本读锁 —— 记账写入(`record_usage`)得排在它后面,账本大时两者互相拖慢。
 ///
-/// 为什么复用快照仍然不会漏放(关键不变量):设快照时刻已花 `S`,此后经本闸放行 `n` 次请求。
-/// 一条用量记录只可能由**经本闸放行的请求**产生,而单次请求的花费按既有预留口径不超过名义预估
-/// `est`([`EST_COST_PER_REQUEST_USD`]),故此刻真实已花 `S_true <= S + n * est`。
+/// 复用快照时的放行判据(关键不变量):设快照时刻已花 `S`,此后经本闸放行 `n` 次请求。
+/// 一条用量记录只可能由**经本闸放行的请求**产生,并**假定**单次花费不超过名义预估
+/// `est`([`est_cost_in_unit`]),则计入这 `n` 次后真实已花 `S_true <= S + n * est`。
 /// 复用的判据取 `S + (n+1) * est <= limit`(把本次也算上),它蕴含 `S_true + est <= limit` ——
-/// 而后者正是精确路径的准入口径本身。也就是说:复用快照放行的请求,拿精确值算同样会放行,
-/// 二者一致而非放宽。一旦这个上界够到上限就落回全量重算 —— 于是"逼近上限"的那一小撮 key 仍
-/// 逐请求按精确值裁决(与修复前完全一致),而绝大多数远离上限的请求不再扫账本。
+/// 而后者正是精确路径的准入口径本身,二者一致而非放宽。上界**超过**上限
+/// 就落回全量重算(恰好等于仍可复用)—— 于是"逼近上限"的 key 仍逐请求按精确值裁决,而远离
+/// 上限的请求在有效期内不扫账本。
 ///
-/// **拒的方向同样走快照**,否则"额度已用完"的 key 就是一台免费的扫描发生器:消费上限是
-/// 终身总额,用完即**永久**状态,而这些请求横竖都要被 402 拒掉 —— 每拒一次却要先全量扫一遍
-/// 账本(快照的名义上界必然够到上限,只能落回精确重算),纯属浪费,且客户端一个重试循环就能
-/// 让服务端持着账本读锁反复扫、把记账写入全堵在后面。判据取 `S + est > limit`:账本只增不减
-/// (记录只追加),故真实已花 `S_true >= S`,精确路径同样会拒(`try_reserve_spend` 还要再加上
-/// 在途预留,只会更严),二者一致而非放宽。
+/// 已知边界:
+/// - 单次花费真超过 `est` 时上面的推导不成立,会少算超出的部分;
+/// - 取快照时仍在途、之后才落账的请求既不在 `S` 里也不计入 `n`,它们结束(预留已释放)到快照
+///   过期之间,这几笔花费可能被少算。
 ///
-/// 反过来的方向(快照偏高导致误报 402)由 [`SPEND_CACHE_TTL`] 兜住:能让 `S_true < S` 的只有
-/// "管理员清用量"与"账本按每凭据上限淘汰旧记录"两种情形,至多 3s 后必然重算。上限本身**每请求**
-/// 从 store 现读,不进快照,故管理员调高上限对已判定用完的 key 也是立即生效。
+/// **拒的方向同样走快照**:消费上限是累计总额,用完后不调高上限、不清用量就一直是 402。
+/// 若每拒一次都先全量扫一遍账本(快照的名义上界必然超过上限,只能落回精确重算),客户端一个
+/// 重试循环就能让服务端持着账本读锁反复扫、把记账写入堵在后面。判据取 `S + est > limit`:
+/// 除下述清理情形外账本只追加,故真实已花 `S_true >= S`,精确路径同样会拒
+/// (`try_reserve_spend` 还要再加上在途预留,只会更严),二者一致而非放宽。
+///
+/// 反过来的方向(快照偏高导致误报 402)由 [`SPEND_CACHE_TTL`] 兜住:能让 `S_true < S` 的是
+/// "管理员清用量""删除账号连带清其用量记录""账本按每凭据上限淘汰旧记录"这几种清理,快照满 3s
+/// 即重算。上限本身**每请求**从 store 现读,不进快照,故管理员调高上限对已判定用完的 key
+/// 也是立即生效。
 #[derive(Default)]
 pub struct SpendCache {
     entries: parking_lot::Mutex<std::collections::HashMap<u32, SpendSnapshot>>,
@@ -496,7 +486,7 @@ impl SpendCache {
         if !snap.spent.is_finite() {
             return SpendVerdict::Recompute;
         }
-        // 拒的方向:快照已花额连一次预留都放不下 → 精确值只会更大,重算改变不了结论。
+        // 拒的方向:快照已花额连一次预留都放不下 → 直接拒,不重算(理由见 SpendCache)。
         if snap.spent + est > limit {
             return SpendVerdict::Exhausted;
         }
@@ -548,9 +538,9 @@ enum Admission {
     Exhausted,
 }
 
-/// 准入判据用的"已花额":能安全复用快照就复用;快照已证明必被拒则直接返回
-/// [`Admission::Exhausted`](省掉一次结论注定不变的全量扫描);否则全量重算并刷新快照。
-/// 语义与直接调 [`current_spent`] 一致(见 [`SpendCache`] 的不变量),只是省掉绝大多数账本扫描。
+/// 准入判据用的"已花额":能复用快照就复用;快照已判定必被拒则直接返回
+/// [`Admission::Exhausted`],省掉一次全量扫描;否则全量重算并刷新快照。
+/// 口径以 [`current_spent`] 为准,复用条件与边界见 [`SpendCache`]。
 async fn spent_for_admission(
     cache: &SpendCache,
     stats: &StatsManager,
@@ -574,7 +564,7 @@ async fn spent_for_admission(
 }
 
 /// 单次在途请求的预留额,按 limit_unit 归一(与 `current_spent`/上限同单位)。
-/// credits 单位下把 USD 名义预估同步换算成 credits;其余按 USD。
+/// credits 与 USD 各用各的预留常量,不互相换算。
 ///
 /// 对外 `pub`:用户面板要按**与本闸完全相同**的算式判断"这把 key 还发不发得出请求"
 /// (见 `crate::user::handler::spending_exhausted`)。面板若自己另算一套(例如只比
@@ -594,9 +584,8 @@ fn now_utc() -> DateTime<Utc> {
 }
 
 /// 从 URL query 串提取用于鉴权的 key:优先 `api_key`(SSE EventSource 用),
-/// 回退 `token`(历史契约),再回退 `key`(Gemini 生态标准的 `?key=<API key>`)。
-/// 原生 EventSource 不能设自定义头,故 query 参数是浏览器端 SSE 唯一的携带 key 通道;
-/// 官方 Gemini SDK 则默认把 key 放在 `?key=`。
+/// 回退 `token`(历史契约),再回退 `key`(Gemini REST 的 `?key=<API key>`)。
+/// 原生 EventSource 不能设自定义头,故 query 参数是浏览器端 SSE 唯一的携带 key 通道。
 pub fn query_param_key(query: &str) -> Option<String> {
     let pairs: Vec<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> =
         url::form_urlencoded::parse(query.as_bytes()).collect();
@@ -611,8 +600,9 @@ pub fn query_param_key(query: &str) -> Option<String> {
 /// 从请求提取调用方 key:优先级
 /// Authorization: Bearer > x-api-key > x-goog-api-key > query(api_key/token/key)。
 ///
-/// `x-goog-api-key` 与 `?key=` 是 Gemini 生态的标准凭据通道:官方 SDK 只会走这两条,
-/// 不带 `Authorization`/`x-api-key`,故 Gemini 兼容路由必须认它们,否则携带正确 key 也 401。
+/// `x-goog-api-key` 与 `?key=` 是 Gemini 生态的标准凭据通道:SDK 默认走 `x-goog-api-key` 头,
+/// 直接调 REST 时也可用 `?key=`。这类请求不带 `Authorization`/`x-api-key`,故 Gemini 兼容路由
+/// 必须认它们,否则携带正确 key 也 401。
 pub fn extract_key(headers: &HeaderMap, query_key: Option<&str>) -> Option<String> {
     if let Some(v) = headers.get("authorization").and_then(|h| h.to_str().ok())
         && let Some(rest) = v.strip_prefix("Bearer ")
@@ -889,7 +879,7 @@ mod tests {
     }
 
     /// 协议闸不受上面的放宽影响:store 里有 key = 数据面已启用鉴权,不带凭据的请求仍 401
-    /// (管理闸放开的只是管理闸自己,协议端点不得跟着裸奔)。
+    /// (管理闸放开的只是管理闸自己,协议端点不得跟着放开)。
     #[tokio::test]
     async fn protocol_gate_still_requires_key_when_store_has_keys() {
         use crate::config::{Config, shared_runtime_config};
@@ -1126,7 +1116,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    /// Gemini 生态标准通道之一:`x-goog-api-key` 请求头(官方 SDK 默认携带方式)。
+    /// Gemini 生态标准通道之一:`x-goog-api-key` 请求头(SDK 默认携带方式)。
     #[tokio::test]
     async fn accepts_correct_x_goog_api_key_header() {
         let app = guarded_router(Some("secret".into()));
@@ -1157,7 +1147,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// Gemini 生态标准通道之二:`?key=<API key>` 查询参数。
+    /// Gemini 生态标准通道之二:`?key=<API key>` 查询参数(直接调 REST 时可用)。
     #[tokio::test]
     async fn accepts_correct_query_key_param() {
         let app = guarded_router(Some("secret".into()));
@@ -1192,7 +1182,7 @@ mod tests {
             Some("aaa")
         );
         assert_eq!(query_param_key("token=bbb").as_deref(), Some("bbb"));
-        // Gemini SDK 的 `?key=`;优先级低于既有两条,不改变既有契约。
+        // Gemini REST 的 `?key=`;优先级低于既有两条,不改变既有契约。
         assert_eq!(query_param_key("key=ccc").as_deref(), Some("ccc"));
         assert_eq!(
             query_param_key("key=ccc&api_key=aaa").as_deref(),
@@ -1347,9 +1337,8 @@ mod tests {
         }
     }
 
-    /// 回归(账号绑定被丢弃):管理面给 key 绑定了账号 [3,7],鉴权闸必须把这份白名单
-    /// 经请求扩展下传给选号层。修复前闸内 `..` 直接丢掉 `bound_credential_ids`,
-    /// 扩展永不出现 → 绑定只存在于存储与面板展示里,数据面任意账号照用不误。
+    /// 管理面给 key 绑定了账号 [3,7],鉴权闸必须把这份白名单经请求扩展下传给选号层;
+    /// 丢掉它的话,绑定只存在于存储与面板展示里,数据面任意账号照用不误。
     #[tokio::test]
     async fn store_key_binding_reaches_request_extensions() {
         let path = tmp_store_path("bound");
@@ -1408,7 +1397,7 @@ mod tests {
     }
 
     /// 空绑定列表按"不受限"处理:面板把它显示成"全局策略(未绑定)",数据面不得把这类 key
-    /// 判死(否则显示与行为不一致,且线上会突然一个账号都选不出)。
+    /// 判死(否则显示与行为不一致,这把 key 会一个账号都选不出)。
     #[tokio::test]
     async fn empty_binding_list_is_treated_as_unrestricted() {
         let path = tmp_store_path("emptybound");
@@ -1704,9 +1693,8 @@ mod tests {
 
     /// 关键回归(热路径):带消费上限的 key 连续请求时,用量账本只应被**全量扫描一次**。
     ///
-    /// 修复前每个请求都调 `current_spent` → `summary_for_api_key`,那是持读锁线性扫描整个
-    /// `records`(每凭据上限 10_000 × 约千个账号 = 千万级条目)并为每条命中记录克隆 model 串;
-    /// 而记账写入还得排在这把读锁后面。上量之后这不是"慢一点",是把数据面和记账互相拖死。
+    /// `current_spent` → `summary_for_api_key` 是持读锁线性扫描整个 `records` 并为每条命中
+    /// 记录克隆 model 串,记账写入还得排在这把读锁后面,不能每个请求都调。
     #[tokio::test]
     async fn spending_limited_key_scans_usage_ledger_once_for_many_requests() {
         let path = tmp_store_path("cache_hit");
@@ -1765,13 +1753,12 @@ mod tests {
         let path = tmp_store_path("cache_cap");
         let _ = std::fs::remove_file(&path);
         let store = ApiKeyStore::load(&path);
-        // 上限 3.0 USD,单次名义预估 est = 1.0 USD:第 4 次请求时上界 0+4*1 > 3 → 必须重算。
+        // 上限 = 3 倍 est:第 4 次请求时快照上界 0 + 4*est 越过上限 → 必须重算。
         let k = store.create(
             "u1".into(),
             None,
-            // 上限取 3 倍单次预留,且**用同一个乘法表达式**写出来:字面量 0.15 与
-            // `3.0 * 0.05` 在浮点下并非同一个数,写死字面量会让"快照上界恰好够到上限"
-            // 这一拍错位、重扫时机随常量取值漂移。
+            // **用同一个乘法表达式**写出上限:字面量 0.15 与 `3.0 * 0.05` 在浮点下并非
+            // 同一个数,写死字面量会让"快照上界恰好够到上限"这一拍错位。
             Some(3.0 * EST_COST_PER_REQUEST_USD),
             Some("usd".into()),
             None,
@@ -1801,8 +1788,8 @@ mod tests {
             .unwrap()
         };
 
-        // 前三次:真实花费每次 0.9 倍 est(不超过单次名义预估,满足快照复用的前提)。
-        // 全部按 est 的倍数表达,常量改值时比例自动跟随,不必回来重算夹具。
+        // 前三次:每次真实花费 0.04 USD,不超过单次名义预估 0.05(满足快照复用的前提)。
+        // 改预留常量时要同步核对这个字面量。
         for i in 0..3 {
             let resp = send(app.clone(), k.key.clone()).await;
             assert_eq!(resp.status(), StatusCode::OK, "第 {i} 次请求应放行");
@@ -1823,7 +1810,7 @@ mod tests {
                 )
                 .await;
         }
-        // 此刻真实已花 2.7 倍 est:第 4 次的快照上界(4×est)越过上限 → 重算 → 2.7+1 > 3.5 → 402。
+        // 此刻真实已花 0.12:第 4 次的快照上界(4×est)越过上限 → 重算 → 0.12 + 0.05 > 0.15 → 402。
         let resp = send(app.clone(), k.key.clone()).await;
         assert_eq!(
             resp.status(),
@@ -1836,10 +1823,9 @@ mod tests {
 
     /// 关键回归:**已用完额度**的 key 被反复重试时,不得每次都全量扫描一遍账本。
     ///
-    /// 消费上限是终身总额,用完即永久状态;这些请求横竖都会被 402 拒掉,却在修复前每拒一次
-    /// 就先持账本读锁线性扫一遍全部记录(快照的名义上界必然够到上限 → 只能落回精确重算)。
-    /// 客户端一个重试循环就能把服务端按在这条路径上反复扫,记账写入(需写锁)全被堵在后面 ——
-    /// 纯浪费且可被无限撞。此处钉住:连撞 5 次只该扫一次账本,且 5 次都必须仍是 402。
+    /// 每拒一次都扫账本的话,客户端一个重试循环就能让服务端持着账本读锁反复扫,
+    /// 记账写入(需写锁)全被堵在后面。此处钉住:快照有效期内连撞 5 次只该扫一次账本,
+    /// 且 5 次都必须仍是 402。
     #[tokio::test]
     async fn exhausted_key_keeps_402_without_rescanning_ledger_every_request() {
         let path = tmp_store_path("exhausted_rescan");
@@ -1985,7 +1971,7 @@ mod tests {
             SpendVerdict::Recompute,
             "过期快照必须重算"
         );
-        // 计量单位被改过(credits 与 usd 差 0.72 倍)→ 不复用。
+        // 计量单位被改过 → 不复用(credits 与 usd 各有来源,不能换算)。
         assert_eq!(
             cache.decide(1, "credits", 100.0, 1.4, t0),
             SpendVerdict::Recompute,
@@ -2049,7 +2035,7 @@ mod tests {
         let path = tmp_store_path("stream_hold");
         let _ = std::fs::remove_file(&path);
         let store = ApiKeyStore::load(&path);
-        // usd 上限 10.0(足够放行一次 est=1.0 的预留)。
+        // usd 上限 10.0(远大于一次在途预留,足够放行)。
         let k = store.create(
             "u1".into(),
             None,

@@ -4,34 +4,34 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use serde::Deserialize;
 
-/// 运行期配置。字段命名与含义为本项目自有(不沿用任何上游命名)。
+/// 运行期配置。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Config {
     pub host: String,
     pub port: u16,
     pub region: String,
-    /// 主 API key(为空则启动时校验失败,由上层处理)。
+    /// 主 API key。为空且没有任何 store key 时协议端点处于开放模式(启动时会告警)。
     pub api_key: Option<String>,
-    /// 管理端 key;非空时启用 admin/user API+UI(P0 仅占位)。
+    /// 管理端 key;为空时管理面回退用主 `api_key` 校验,两者都为空则管理面开放(启动时会告警)。
     pub admin_api_key: Option<String>,
     /// Kiro 账号凭据文件路径(默认相对路径,部署时按需覆盖)。
     pub credentials_path: String,
-    /// 伪装 UA 里的 Kiro 版本号(契约 §3)。
+    /// 上游请求 UA 里的 Kiro 版本号(契约 §3)。
     pub kiro_version: String,
-    /// 上游客户端身份:`ide`(旧 q 地址)、`ide-runtime`(默认,官方 IDE 1.4.x 默认的新服务地址)、`cli`。
+    /// 上游客户端身份:`ide`(旧 q 地址)、`ide-runtime`(默认,新服务地址)、`cli`。
     pub upstream_endpoint: String,
     /// CLI 客户端版本。
     pub kiro_cli_version: String,
-    /// 伪装 UA 里的 `os/{system_version}`(契约 §3)。
+    /// 上游请求 UA 里的 `os/{system_version}`(契约 §3)。
     pub system_version: String,
-    /// 伪装 UA 里的 `md/nodejs#{node_version}`(契约 §3)。
+    /// 上游请求 UA 里的 `md/nodejs#{node_version}`(契约 §3)。
     pub node_version: String,
-    /// 全局 machineId 覆盖(可选)。优先级:凭据自带 > 本配置 > 由 refresh_token 派生。
+    /// 全局 machineId 覆盖(可选)。优先级:凭据自带 > 本配置 > 由凭据派生
+    /// (OAuth 用 refresh_token,API Key 用 ksk)。
     ///
-    /// 有此项时整池共用同一个 machineId —— 适合"一台机器、一个身份"的部署形态;
-    /// 不设则每个账号派生各自的 machineId(默认,与真实客户端"一账号一机器"一致)。
-    /// 此前只有凭据级覆盖,缺配置级兜底。
+    /// 有此项时,没有自带 machineId 的账号都用这一个;不设则每个账号派生各自的
+    /// machineId(默认)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_id: Option<String>,
     /// 全局出站代理。凭据级 `proxyUrl` 未设时用它;凭据级填 `"direct"` 可单独退回直连。
@@ -40,16 +40,15 @@ pub struct Config {
     /// TLS 后端:`"native-tls"`(默认)或 `"rustls"`。**运行时可切,改配置重启即生效。**
     ///
     /// 为什么要能切:两者的 CA 处理不同 —— native-tls 用系统证书库,rustls 用内置根证书。
-    /// 一旦走自签 CA 的代理(企业出口、自建 MITM 代理),往往只有其中一个能握上手,
-    /// 而现象是"刷不出令牌"或"直接连不上",与 TLS 毫无字面关系。此前是**编译期**二选一,
-    /// 换后端得重新出镜像 —— 排查时最不该卡在这种地方。
+    /// 走自签 CA 的代理(企业出口、自建 MITM 代理)时可能只有其中一个能完成握手,
+    /// 做成配置项就不必为换后端重新出镜像。
     ///
     /// 取值非法时按默认处理并记 warn,不让服务因为一个拼错的配置起不来。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_backend: Option<String>,
     /// 每凭据每分钟最大请求数;0 = 无限(默认,兼容既有行为)。
     pub max_rpm_per_credential: u32,
-    /// 负载均衡模式:"priority"(默认,等权轮询)或 "balanced"(按权重轮询)。
+    /// 负载均衡模式:"priority"(默认,粘住当前账号,不可用才换下一个)或 "balanced"(按权重轮询)。
     pub load_balancing_mode: String,
     /// 本服务与调用方之间**可信反代的跳数**,决定从 `X-Forwarded-For` 的哪一项取客户端 IP。
     ///
@@ -65,15 +64,15 @@ pub struct Config {
     pub trusted_proxy_hops: u8,
     /// 实时日志历史环形缓冲容量(条数)。>0 时启用日志捕获(admin 日志端点回放/流式);
     /// 0 = 关闭捕获(不建缓冲、不挂捕获层,admin 日志端点返回 503)。默认 5000
-    /// (对齐 gemini2api 的"全量连续日志"体验:每请求一条 INFO + 关键生命周期事件,容量要够大
-    /// 才能在实时日志页看到一段连续的活动记录,而非只剩最近十几条)。
+    /// (每请求一条 INFO + 关键生命周期事件,容量要够大才能在实时日志页看到一段连续的
+    /// 活动记录,而非只剩最近十几条)。
     pub log_capacity: usize,
     /// 浏览器跨源访问(CORS)允许的来源清单。`["*"]`(默认)= 任意来源;**空数组 = 整个 CORS 层关闭**。
     ///
-    /// 为什么默认放开:四条协议端点的调用方常常是浏览器里的网页(自建聊天前端、在线调试页),
+    /// 为什么默认放开:四条协议端点的调用方可能是浏览器里的网页(自建聊天前端、在线调试页),
     /// 而浏览器在发真正的请求之前会先发一次预检 `OPTIONS`。没有 CORS 层时预检落到路由上吃 405,
-    /// 浏览器当场把随后的请求掐掉 —— 现象是"网页端一个端点都调不通,同样的 key 用 curl 却全通",
-    /// 排查方向完全被带偏。放开的代价很小:本服务的鉴权材料一律走请求头(Authorization / x-api-key),
+    /// 浏览器当场把随后的请求掐掉 —— 现象是"网页端一个端点都调不通,同样的 key 用 curl 却全通"。
+    /// 放开的代价很小:本服务的鉴权材料由调用方显式携带(请求头或查询参数),
     /// 不用 Cookie,浏览器不会替攻击者自动附上任何凭据。
     ///
     /// 但这只对**协议端点 + /health** 成立;管理面/用户面 REST API 另说,见 [`Self::cors_allow_admin`]。
@@ -88,9 +87,7 @@ pub struct Config {
     pub cors_allow_admin: bool,
     /// 用环境变量直接注入的 Kiro API Key(`ksk_…`);多把用逗号或换行分隔。
     ///
-    /// 容器化部署此前只有"挂载 credentials.json"一条路:临时起一个实例、CI 里跑一次冒烟、
-    /// 用 compose 的 `env_file` 统一发配置时,都要先在宿主机上落一个文件才能有账号。
-    /// 有了它,`-e KIRO_API_KEY=ksk_xxx` 就能把服务起起来。
+    /// 容器部署可直接 `-e KIRO_API_KEY=ksk_xxx` 起服务,不必先在宿主机上落一份 credentials.json。
     ///
     /// 装载语义见 `server::inject_configured_api_keys`:与文件里已有的账号按 key 去重,
     /// 只有确实新增时才写盘。
@@ -230,7 +227,7 @@ pub const CORS_ANY_ORIGIN: &str = "*";
 ///
 /// 归一两件事:去掉尾部 `/`(`https://a.com/` 与 `https://a.com` 是同一个来源,但浏览器发出的
 /// `Origin` 头**永远不带**尾斜杠,照抄进白名单就永远匹配不上)、转小写(scheme 与 host 大小写不敏感)。
-/// 整串写 `none`/`off`/`disabled` 时返回空清单 = 彻底关掉 CORS —— 环境变量给空串会被当作"未设置"
+/// 整串写 `none`/`off`/`disabled`/`false` 时返回空清单 = 彻底关掉 CORS —— 环境变量给空串会被当作"未设置"
 /// (见 [`env_non_empty`]),故必须留一个显式的关闭写法。
 fn parse_origin_list(raw: &str) -> Vec<String> {
     if matches!(
@@ -273,8 +270,8 @@ fn env_non_empty(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-/// 运行期可变配置存储:仅承载**可在运行时改写**的字段(auth key / RPM / 负载均衡模式),
-/// 与不可变的 `Arc<Config>`(host/port/region/版本号等)分离,改动面最小。
+/// 运行期可变配置存储:只承载 auth key、负载均衡模式与 RPM 上限(RPM 目前没有运行时改写入口,
+/// 只随写回原样带上),与不可变的 `Arc<Config>`(host/port/region/版本号等)分离,改动面最小。
 ///
 /// 读多写少 → `Arc<RwLock<_>>`。auth 闸每请求读当前 key(轮换即时生效);
 /// admin 设置端点写入后立即持久化回 `config.json`(tmp+rename 原子替换)。
@@ -305,9 +302,9 @@ impl RuntimeConfig {
     }
 
     /// 把当前可变字段原子写回 `config.json`:读原文件为 JSON(不存在则空对象)→
-    /// 仅更新受管字段(保留其它字段/格式尽量不动)→ 写临时文件 → `rename` 原子替换。
+    /// 仅更新受管字段(其它字段的值保留,排版按 pretty JSON 重排)→ 写临时文件 → `rename` 原子替换。
     ///
-    /// 原子性:先写同目录下 `*.tmp.<pid>`,再 `fs::rename`(同分区 rename 原子),
+    /// 原子性:先写同目录下的唯一临时文件,再 `fs::rename`(同分区 rename 原子),
     /// 避免半写导致的配置损坏;调用方失败时应记录但不必回滚(运行期已生效)。
     pub fn persist(&self) -> anyhow::Result<()> {
         use std::path::Path;
@@ -339,7 +336,7 @@ impl RuntimeConfig {
         );
 
         let output = serde_json::to_string_pretty(&json)?;
-        // 复用共享原子写:唯一 tmp 名(不再是每进程固定名——两个并发管理请求会互相踩)、
+        // 复用共享原子写:唯一 tmp 名(并发的管理请求互不相踩)、
         // 建 tmp 即 0600(config.json 装着主 apiKey 与 adminApiKey 明文,不能全局可读)、
         // rename 前 fsync 数据、rename 后 fsync 父目录(崩溃后不会整体回退)、顺手清孤儿 tmp。
         crate::stats::persist::write_bytes_atomic(path, output.as_bytes())?;
@@ -358,7 +355,7 @@ pub fn shared_runtime_config(cfg: &Config) -> SharedRuntimeConfig {
 #[cfg(test)]
 mod tests {
     /// 回归:config.json **显式**写了 credentialsPath(哪怕值恰好等于内置默认名)时,
-    /// 绝不能被"就近解析"搬到配置文件旁边——那会让老部署的数据目录静默换位置。
+    /// 绝不能被"就近解析"搬到配置文件旁边——那会让数据目录静默换位置。
     #[test]
     fn explicit_credentials_path_is_never_relocated() {
         let dir = std::env::temp_dir().join(format!("k2a_cfg_explicit_{}", std::process::id()));
@@ -403,7 +400,7 @@ mod tests {
 
     #[test]
     fn client_identity_config_is_backward_compatible() {
-        // 不写该字段 → 取默认身份(官方 IDE 1.4.x 默认的新服务地址)。
+        // 不写该字段 → 取默认身份(`ide-runtime`,新服务地址)。
         let old: Config = serde_json::from_str(r#"{"kiroVersion":"1.2.3"}"#).unwrap();
         assert_eq!(old.upstream_endpoint, "ide-runtime");
         assert_eq!(old.kiro_cli_version, "3.10.2");
@@ -427,7 +424,7 @@ mod tests {
         // 凭据文件路径:相对、无害的默认(不硬编码任何绝对生产路径)。
         assert_eq!(c.credentials_path, "credentials.json");
         assert!(!c.credentials_path.starts_with('/'));
-        // 伪装版本号默认(契约 §3)。
+        // 客户端身份版本号默认(契约 §3)。
         assert_eq!(c.kiro_version, "1.7.25");
         assert_eq!(c.system_version, "win32#10.0.22631");
         assert_eq!(c.node_version, "24.22.1");
@@ -465,7 +462,7 @@ mod tests {
     }
 
     /// 来源清单的归一:尾斜杠与大小写都要抹平 —— 浏览器发出的 `Origin` 永远不带尾斜杠,
-    /// 而配置里顺手写成 `https://A.com/` 是最常见的写法,不归一就永远匹配不上且毫无提示。
+    /// 而配置里可能写成 `https://A.com/`,不归一就永远匹配不上且毫无提示。
     /// 显式的 `none` 是"关掉 CORS"的写法(环境变量给空串会被当成未设置)。
     #[test]
     fn origin_list_is_normalized_and_can_be_switched_off() {

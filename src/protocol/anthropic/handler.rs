@@ -1,8 +1,8 @@
-//! `POST /v1/messages` 处理器:Anthropic 请求 → Kiro 数据面 → Anthropic 响应(非流式文本 MVP)。
+//! `POST /v1/messages` 处理器:Anthropic 请求 → Kiro 数据面 → Anthropic 响应(非流式 + 流式)。
 //!
-//! 流程:解析 [`MessagesRequest`] → [`anthropic_to_kiro`] → 从池选账号 → 即将过期则内存刷新
-//! (不写盘)→ 打 Kiro(生产走端点回退 `call_with_fallback`;测试/代理可用 `endpoint_override`
-//! 指定单一 base)→ 读 body → 事件流解码 → [`kiro_events_to_anthropic`] → `Json` 返回。
+//! 流程:解析 [`MessagesRequest`] → 从池选账号 → 令牌即将过期则刷新(写回池并落盘)→ 转换成
+//! Kiro 请求体 → 打 Kiro(生产走 `call_with_fallback_no_report`;测试/代理可用 `endpoint_override`
+//! 指定单一 base)→ 事件流解码 → 非流式经 [`kiro_events_to_anthropic`] 以 `Json` 返回,流式编码成 SSE。
 //!
 //! 时钟以 `now_unix` 注入 [`relay_core`],axum handler 计算真实 now 再委托,保持全仓一致的注入纪律。
 
@@ -38,16 +38,9 @@ use crate::protocol::anthropic::types::{
 use crate::server::auth::{ApiKeyId, BoundCredentialIds};
 use crate::stats::StatsManager;
 
-/// 选账号后,离过期不足此秒数即先内存刷新(仅内存,不写盘)。
+/// 选账号后,离过期不足此秒数即先刷新令牌。
 const REFRESH_MARGIN_SECS: u64 = 300;
 
-/// 从请求头或连接对端地址提取客户端真实 IP(CDN 无关)。
-///
-/// 优先级:`CF-Connecting-IP` / `True-Client-IP`(Cloudflare/Akamai 边缘写入,不可伪造)
-/// → `X-Forwarded-For` 首跳(通用反代 / EdgeOne)→ `X-Real-IP`(nginx 等)
-/// → socket 对端地址(`peer.ip()`,直连公网时即真实客户端)。
-/// 经 Docker `-p` 端口映射且无反代时,本机回环请求的对端会被改写为 docker 网关(172.x),
-/// 属预期(改用 host 网络或经 CDN/反代注入上述头即可拿到真实客户端 IP)。IP 非机密,可安全落库/展示。
 /// 对端是否可信到能采信其转发头:回环 / 私网(RFC1918、CGNAT、link-local、唯一本地 IPv6)。
 /// 无对端信息(测试或非 TCP 场景)按可信处理,保持既有单测与内部调用的语义不变。
 fn peer_is_trusted(peer: Option<std::net::SocketAddr>) -> bool {
@@ -100,13 +93,18 @@ fn sanitize_ip(raw: &str) -> Option<String> {
         .map(|ip| ip.to_string())
 }
 
+/// 从请求头或连接对端地址提取客户端真实 IP(CDN 无关)。
+///
+/// 对端不可信(见 [`peer_is_trusted`])或 `trusted_proxy_hops` 为 0 时只认 socket 对端地址;
+/// 否则依次取:`X-Forwarded-For` 倒数第 `trusted_proxy_hops` 项 → `CF-Connecting-IP` /
+/// `True-Client-IP` → `X-Real-IP` → socket 对端地址。
 pub(crate) fn extract_client_ip(
     headers: &axum::http::HeaderMap,
     peer: Option<std::net::SocketAddr>,
     trusted_proxy_hops: u8,
 ) -> Option<String> {
     // 转发头一律**只在对端是私网/回环时**才采信:这些头是普通请求头,任何能直连本服务的
-    // 客户端都能自己写一个。反代/CDN 回源必然来自私网或回环,故先按对端网段判别。
+    // 客户端都能自己写一个。这里假定反代从私网或回环地址连过来,故先按对端网段判别。
     //
     // ⚠️ 局限(照实说明):经 Docker `-p` 端口映射时,**直连公网端口的请求**在容器内看到的
     // 对端同样是 docker 网关(172.x,私网),与经反代回源无法区分。要真正堵死伪造,需把
@@ -163,9 +161,8 @@ pub(crate) fn extract_client_ip(
 
 /// `/v1/messages` 处理器共享状态。
 ///
-/// 池以 `Arc<tokio::sync::Mutex<Pool>>` 持有(非 parking_lot):handler 在 `call_with_fallback`
-/// 内的网络 `.await` 期间持有 `&mut Pool`,若用同步锁跨 `.await` 持锁是 bug。用异步锁串行化池访问
-/// 是本 MVP 的可接受取舍(单请求整条链路串行占锁,后续可细化为更短临界区)。
+/// 池以 `Arc<tokio::sync::Mutex<Pool>>` 持有:选号、反馈成败时短暂持锁,令牌刷新与数据面调用
+/// 等网络 `.await` 期间**不得**持有池锁。
 #[derive(Clone)]
 pub struct MessagesState {
     pub pool: Arc<Mutex<Pool>>,
@@ -179,20 +176,19 @@ pub struct MessagesState {
     /// auth 闸读当前 key 使轮换即时生效。与 `cfg`(不可变启动值)分离,改动面最小。
     pub runtime_cfg: crate::config::SharedRuntimeConfig,
     /// 数据面基址覆盖(合法用途:自建代理/网关或测试 mock)。
-    /// `Some(url)` → 直接 POST 到该 URL 并自行反馈池;`None` → 走生产端点回退。
+    /// `Some(url)` → 直接 POST 到该 URL;`None` → 按身份走默认端点。
     pub endpoint_override: Option<String>,
     /// 统计持久化层(Phase 1)。relay 在数据面记录用量/失败/限流;admin 只读查询。
     /// 记录经异步/批量存储,不在热路径做 I/O、不跨池锁调用。
     pub stats: Arc<StatsManager>,
     /// API-KEY 存储(P2)。auth 闸校验 store key、relay 归属用量、admin/user handler
-    /// 增删改查与用量查询共用同一 `Arc<ApiKeyStore>`。本阶段仅接线到 state,
-    /// 消费方(auth/relay 归属/admin/user)由后续阶段接入。
+    /// 增删改查与用量查询共用同一 `Arc<ApiKeyStore>`。
     pub api_keys: Arc<ApiKeyStore>,
     /// 余额缓存(Phase 4)。admin `GET /api/admin/credentials/{id}/balance` 查询上游剩余额度
     /// (getUsageLimits)时读缓存(5 分钟 TTL);miss/过期则实拉上游并回填。relay 热路径不消费。
     pub balance: Arc<crate::balance::BalanceCache>,
     /// 动态模型清单缓存(FIX 1)。admin `GET /api/admin/models` 汇总各账号上游
-    /// `ListAvailableModels` 的并集(TTL 内命中缓存);空时回落静态 17 模型目录。
+    /// `ListAvailableModels` 的并集(TTL 内命中缓存);空时回落静态模型目录。
     /// 刷新端点按需实拉并回填。relay 热路径不消费。
     pub models_cache: Arc<crate::models_cache::ModelsCache>,
     /// Builder-ID 设备码登录会话中转态(Phase 3)。`/login/builderid/start` 放入待批准态并回
@@ -211,7 +207,7 @@ pub struct MessagesState {
     /// 令牌刷新上下文(单飞协调器 + credentials.json 路径 + 落盘锁)。
     /// relay/balance/models 三方经 [`crate::kiro::ensure_fresh`] 刷新时共用同一份:
     /// per-credential 单飞锁避免并发刷新同一凭据的级联 401(Bug A);刷新成功后原子落盘
-    /// credentials.json,防止重启加载已轮换作废的旧 refresh_token(Bug B)。
+    /// credentials.json,防止重启加载已被替换的旧 refresh_token(Bug B)。
     pub refresh_ctx: crate::kiro::ensure_fresh::RefreshCtx,
 }
 
@@ -224,14 +220,12 @@ pub enum RelayError {
     NoAccount,
     /// 刷新或上游调用失败 → 502。
     Upstream(String),
-    /// 确定性请求错误:上游明确拒绝该请求(如 `INVALID_MODEL_ID` —— 所请求的模型对当前
-    /// 账号档位不可用)→ 400,携带对客户端可见的说明(换账号重试无用,故不重试)。
     /// 上游**瞬态**失败(网络抖动、5xx、限流):换账号前值得退避一下,免得把上游的
     /// 抖动放大成尖峰。与 [`Upstream`](Self::Upstream) 对外表现一致(同为 502),
     /// 只在重试策略上区分开。
     UpstreamTransient(String),
-    /// 确定性请求错误(换账号重试无用):模型对当前档位不可用、或请求体超上游长度上限。
-    /// 曾名 `InvalidModel` —— 在它开始承载"上下文超长"之后,那个名字本身就是个假陈述。
+    /// 确定性请求错误(换账号重试无用,故不重试)→ 400,携带对客户端可见的说明:工具规格畸形、
+    /// 缺工具定义、上下文超长、客户端版本被停用等(见 `pool::invalid_request_message`)。
     InvalidRequest(String),
     /// 该模型对**当前账号**不可用。带模型名,供全池试尽后给客户端一句说得清的话。
     /// 与 [`InvalidRequest`](Self::InvalidRequest) 不同,它会触发换账号重试。
@@ -277,7 +271,7 @@ impl RelayError {
             RelayError::Upstream(_) | RelayError::UpstreamTransient(_) => {
                 "upstream request failed".to_string()
             }
-            // 清晰的不可用说明(确定性、可安全外露):把"该模型不可用、请换一个"透传给客户端。
+            // 说明(按分类给出的文案,或上游错误摘要)直接透传给客户端。
             RelayError::InvalidRequest(msg) | RelayError::AccountConfig(msg) => msg.clone(),
             RelayError::QuotaExhausted => "All accounts in the pool have exhausted their quota \
                  for the current billing period. Add accounts, or wait for the quota to reset."
@@ -304,8 +298,8 @@ impl IntoResponse for RelayError {
 }
 
 /// HTTP 状态码 → Anthropic 错误类型串(照公开错误规范的对照表)。
-/// 上游 exception 经 [`exception_status`] 只会落到 400/403/429/502 这几档,
-/// 其余状态码一律按 `api_error` 处理。
+/// 上游 exception 经 [`exception_status`] 只会落到 400/403/429/502 这几档;
+/// 表里没列的状态码一律按 `api_error` 处理。
 fn anthropic_error_type(status: u16) -> &'static str {
     match status {
         400 => "invalid_request_error",
@@ -360,9 +354,8 @@ pub(crate) struct CallOutcome {
     /// `短名 → 原名`。超长工具名上行前被缩短,上游回来的 `tool_use` 用的是短名;
     /// 出口处必须还原,否则客户端收到一个它没声明过的工具名。名字都没超长时为空表。
     pub tool_name_map: std::collections::HashMap<String, String>,
-    /// 选中凭据的**字符串** id。数值 `credential_id` 只够记账,反馈账号池要的是这个 —— 缺了它,
-    /// 另外三个协议的流式出口在结构上就没法在「200 的流里报错」时惩罚账号、也没法换号:
-    /// 于是同一个坏号在那三条路上永远只有"刚刚成功过"。
+    /// 选中凭据的**字符串** id。数值 `credential_id` 只够记账,反馈账号池要的是这个:另外三个
+    /// 协议的流式出口靠它在「200 的流里报错」时把失败记到账号头上。
     pub cred_id: String,
 }
 
@@ -385,13 +378,13 @@ fn restore_tool_names(
     }
 }
 
-/// 把 `Credential.id`(内部 String,磁盘上多为整数)解析为统计层用的 u32;非数值回落 0。
+/// 把 `Credential.id`(字符串)解析为统计层用的 u32;非数值回落 0。
 fn credential_id_num(id: &str) -> u32 {
     id.parse::<u32>().unwrap_or(0)
 }
 
-/// 把一次分类失败落进统计层(池锁必须已释放)。热路径 fire-and-forget:
-/// Auth(401/403)→ 失败日志;Quota(429)→ 限流日志;Transient 不落(非账号级凭据事件)。
+/// 把一次分类失败落进统计层(池锁必须已释放),返回是否落了日志。先看状态码:401/403 → 失败日志、
+/// 429 → 限流日志;其余按分类:Auth → 失败日志、Quota → 限流日志,另外几类不落。
 /// `now_unix` 为 u64 秒,转成统计层的 i64;`request_type` 恒 "api"(Phase 1 无 MCP 区分)。
 async fn record_classified_failure(
     stats: &StatsManager,
@@ -424,9 +417,9 @@ async fn record_classified_failure(
         return true;
     }
     match kind {
-        // 两类鉴权失败(永久失效 / 歧义冷却)恒来自 401/403,均落失败日志。
+        // 两类鉴权失败(永久失效 / 歧义)均落失败日志。
         FailureKind::AuthInvalid | FailureKind::AuthAmbiguous => {
-            // Auth 分类恒来自 401/403;status 为 0(无从解析)时回落 401 以满足模型语义。
+            // status 为 0(无从解析)时回落 401 以满足模型语义。
             let code = if status == 401 || status == 403 {
                 status
             } else {
@@ -449,26 +442,24 @@ async fn record_classified_failure(
             true
         }
         FailureKind::Transient => false,
-        // 确定性请求错误(INVALID_MODEL_ID 等):非账号故障,不落账号级失败日志。
-        // (上层会在反馈池前短路,一般不会带此类走到这里;此 arm 仅为防御性穷尽。)
+        // 确定性请求错误:非账号故障,不落账号级失败日志。
         FailureKind::InvalidRequest => false,
     }
 }
 
 /// 跨账号重试的上限(自适应,见 [`select_stream_with_retry`])。
 ///
-/// 采用 spec 的 `N = min(pool_size, 3)`(最多试 3 个不同账号即放弃,随池大小自然缩放),
-/// 再叠加一个防御性硬顶,避免超大池上重试放飞。取值理由:3 是常见默认,足以覆盖"选中的
-/// 账号偶发失败、换一个就好"的绝大多数场景,又不至于把一次请求拖成对全池的串行扫描。
+/// 取 `N = min(pool_size, 3)`(最多试 3 个不同账号即放弃,随池大小自然缩放),再叠加一个
+/// 防御性硬顶:既给"换个账号就可能成功"的失败留了余地,又不至于把一次请求拖成对全池的串行扫描。
+/// 账号级确定性失败(模型不可用 / 额度耗尽 / 配置不被接受)不占这份预算。
 const DEFAULT_MAX_CROSS_ACCOUNT_ATTEMPTS: usize = 3;
-/// 跨账号重试的硬顶(防御性):即便池很大,单请求最多也只试这么多个账号。
+/// 跨账号重试的硬顶(防御性):即便上面的默认值被调大,也不超过这个数。
 const MAX_CROSS_ACCOUNT_ATTEMPTS_HARD_CAP: usize = 5;
 
-/// 瞬态失败后的退避:指数增长 + 抖动,上限 2 秒。
+/// 瞬态失败后的退避:指数增长,封顶 2 秒,再加至多四分之一的抖动。
 ///
 /// 只用于**瞬态**错误(网络抖动、上游 5xx/限流)。账号级失败(令牌失效、额度耗尽)不等 ——
-/// 那类失败换个账号立刻就能成,等待只是白白拖慢用户。此分工照观测:真实客户端在 408/429/5xx
-/// 与发送失败上退避,在 401/403 换账号时不退避,而它打同一个上游长期稳定。
+/// 那类失败换个账号可能成功,等待只是白白拖慢用户。
 ///
 /// 抖动是为了避免上游抖动时多个并发请求同拍重试、把故障放大成尖峰。
 fn transient_backoff(attempt: usize) -> std::time::Duration {
@@ -495,16 +486,17 @@ fn cross_account_attempts(pool_size: usize) -> usize {
 }
 
 /// 跨账号重试包装:在账号级数据面失败时换下一个未试过的健康账号重试,直到成功或用尽
-/// `min(pool_size, 3)` 次尝试;请求级致命错误(`Convert`/400)不重试、立即返回。
+/// `min(pool_size, 3)` 次尝试(账号级确定性失败另计,见 [`select_and_call_verified`]);
+/// 请求级致命错误(`Convert`/400)不重试、立即返回。
 ///
 /// 与既有的每账号内重试正交、且在其外层组合:
-/// - 每账号内:端点回退(`provider::call_with_fallback`)、403 强制刷新令牌重试一次、ensure_fresh——
-///   这些都发生在 [`select_and_call_once`] 之内,本层只看其"最终成败"。
-/// - 冷却/禁用跳过:失败账号照常经 `report_failure` 反馈池,下一次选择自动跳过它;
-///   已试过的 id 还会显式排除,确保每次重试都换一个不同账号。
+/// - 每账号内:端点回退(`provider::call_with_fallback_no_report`)、401/403 强制刷新令牌重试一次、
+///   ensure_fresh——这些都发生在 [`select_and_call_once`] 之内,本层只看其"最终成败"。
+/// - 换号:已试过的 id 显式排除,确保每次重试都换一个不同账号;失败照常反馈池,
+///   由池决定该账号是否冷却/停用。
 ///
-/// 关键:整个重试循环在**任何响应体被消费/流式转发之前**完成——`relay_core` 与 `relay_stream`
-/// 都先拿到本函数返回的成功 `CallOutcome` 才开始读 body / 建 SSE,故失败账号的响应永不会开始下发。
+/// 关键:整个重试循环在**向客户端下发任何字节之前**完成——调用方先拿到成功的 `CallOutcome`
+/// (连同开局预读的字节)才建流,故失败账号的响应不会开始下发。
 ///
 /// 池锁纪律:选择/反馈池均为短临界区,绝不跨网络 `.await` 持锁(见 [`select_and_call_once`])。
 pub(crate) async fn select_stream_with_retry(
@@ -562,7 +554,7 @@ enum VerifyMode {
 enum VerifiedBody {
     /// 非流式:整份帧序列(已确认不含 exception)。
     Frames(Vec<crate::kiro::eventstream::frame::Message>),
-    /// 流式 / 不验真:尚未读完的响应,外加**预读时已经从连接上取走**的字节 ——
+    /// 流式:尚未读完的响应,外加**预读时已经从连接上取走**的字节 ——
     /// 那些字节本就是这条流的一部分,必须原样交回主循环消化,不能凭空丢掉。
     Stream {
         resp: reqwest::Response,
@@ -616,10 +608,10 @@ fn give_up(last: Option<LastFailure>, fallback: RelayError) -> Result<VerifiedCa
 
 /// 流式开局预读的时间预算。
 ///
-/// 为什么必须有上限:预读期间**响应头还发不出去**。上游"想"得久时(长推理、长工具链)
-/// 会几十秒一个字节都不出 —— 没有预算的话,这段沉默就从"流里的静默"(有 SSE keep-alive
-/// 兜着)变成"连响应头都没有",中间的 CDN / 反代 / 客户端会直接判超时。
-/// 而拒绝类 exception 上游是**立刻**回的,一个很短的预算就足以把它们全数拦下。
+/// 为什么必须有上限:预读期间**响应头还发不出去**。上游长时间不出字节时(长推理、长工具链),
+/// 没有预算的话,这段沉默就从"流里的静默"(有 SSE keep-alive 兜着)变成"连响应头都没有",
+/// 中间的 CDN / 反代 / 客户端可能直接判超时。
+/// 预算内没等到内容或 exception 就照常建流,之后才到的 exception 由主循环处理,不再换号。
 const STREAM_PREROLL_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// [`preroll_stream`] 的结论。
@@ -639,7 +631,7 @@ enum Preroll {
 /// 开始下发才发现,既没法换账号重来(字节已经在线上了),账号池也只会记下一次"成功"。
 /// 预读把"一开口就被拒"的请求挡在流开始之前,于是它能和真实 HTTP 失败一样换号重试。
 ///
-/// 不额外增加正常请求的延迟:一见到第一个内容帧就返回 —— 那本来就是首字节时刻。
+/// 见到第一个内容帧就返回,不多等;每次尝试至多预读一个 [`STREAM_PREROLL_BUDGET`]。
 async fn preroll_stream(resp: &mut reqwest::Response) -> Preroll {
     let deadline = std::time::Instant::now() + STREAM_PREROLL_BUDGET;
     let mut raw: Vec<u8> = Vec::new();
@@ -710,8 +702,8 @@ fn stream_exception_failure(e: &StreamException) -> (FailureKind, u16, String) {
         .to_string();
     let kind = classify_with_body(status, &body);
     // 校验类 exception 被映射成 400,而 classify 在 400 上的兜底是"瞬态、可重试"。它不是:
-    // 请求本身不合法,换账号重试只会把一个个健康账号打伤(线上曾一下午把 253 个号打成
-    // 149 个带伤、26 个进冷却,而每一次重试都注定失败)。故 400 上的兜底改判为确定性请求错误。
+    // 请求本身不合法,换账号重试不会成功,只会给健康账号平白记失败。
+    // 故 400 上的兜底改判为确定性请求错误。
     let kind = if status == 400 && kind == FailureKind::Transient {
         FailureKind::InvalidRequest
     } else {
@@ -753,9 +745,9 @@ pub(crate) async fn report_stream_exception(
 ) -> (FailureKind, String, bool) {
     let now_unix = current_unix();
     let (kind, status, body) = stream_exception_failure(e);
-    // 这两档**不罚账号**,与真实 HTTP 失败那条路的处置严格一致(见 `select_and_call_once`
-    // 的 5.5 / 5.6):请求本身不合法是请求的事;模型不可用只是这个账号的档位不含它 ——
-    // 账号都没坏。罚下去只会把一个个健康账号打成带伤,而每次重试都注定失败。
+    // 这三档**不罚账号**,与真实 HTTP 失败那条路一致(见 `select_and_call_once` 的 5.5 / 5.6):
+    // 请求本身不合法是请求的事;模型不可用、配置不被接受只说明这个账号不合适 ——
+    // 账号都没坏,不该给健康账号记失败。
     if matches!(
         kind,
         FailureKind::InvalidRequest | FailureKind::ModelUnavailable | FailureKind::AccountConfig
@@ -791,11 +783,11 @@ pub(crate) async fn report_stream_exception(
 /// [`select_stream_with_retry`] 的本体:多一个**验真**环节。
 ///
 /// 为什么需要验真:上游把限流 / 鉴权 / 参数错误放在 **HTTP 200** 的事件流里下发。只看
-/// HTTP 状态码的话,这类被拒的请求会被记成成功 —— 坏账号的 strike 每次都清零、永远不被
-/// 惩罚,而且**不换号重试**,用户直接吃到失败。`verify` 由调用方给出(非流式读完整帧序列、
-/// 流式预读开局),它说 [`PostCall::Rejected`] 就走与真实 HTTP 失败**同一条**反馈路径。
+/// HTTP 状态码的话,这类被拒的请求会被记成成功:strike 被清零,也**不换号重试**。怎么验由
+/// `mode` 决定(非流式读完整帧序列、流式预读开局),结论为 [`PostCall::Rejected`] 就走与真实
+/// HTTP 失败**同一条**反馈路径。
 ///
-/// 成功也只在验真通过后才记(`report_success`),故被拒的那次不会把 strike 清零。
+/// 成功只在读完整条响应后才记:非流式在这里记,流式由调用方在流正常结束时记。
 ///
 /// `started` 是调用方开始计时的时刻:延迟口径统一为"至上游响应就绪",跨账号重试的耗时
 /// 算在里面(用户等的就是这段),读体与下发不算。
@@ -815,15 +807,11 @@ async fn select_and_call_verified(
 
     let mut tried_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut last: Option<LastFailure> = None;
-    // "该模型对这个账号不可用"单独计数,**不占**账号故障的重试预算。
+    // 账号级**确定性**结论(模型不可用 / 配额耗尽 / 配置不被接受)的独立配额,上限为池大小。
     //
-    // 两者代价与含义都不同:账号故障意味着上游可能真出问题了,连试几个就该收手;而模型
-    // 不可用只是"这个账号的档位不含这个模型",一次尝试就是一个廉价的确定性 400,继续往下
-    // 找完全合理。混着 FREE 与付费档时,支持该模型的账号可能排在很后面——共用 3 次预算的
-    // 话根本轮不到它(实测:14 个账号的池只试到第 3 个就放弃,而唯一支持的账号排第 14)。
-    // 账号级**确定性**结论(模型不可用 / 配额耗尽)的独立配额。
-    // 这类失败换个账号就可能成,且每次尝试只是一个廉价的确定答复,不该占用
-    // "上游可能出问题了"那档(Auth/Transient)的重试预算。
+    // 这类失败只说明这个账号不合适,换个账号就可能成,不该占用"上游可能出问题了"那档
+    // (Auth/Transient)的重试预算:混着不同订阅档位时,支持该模型的账号可能排在很后面,
+    // 共用 3 次预算就轮不到它。
     let mut deterministic_skips = 0usize;
     let max_deterministic_skips = pool_size;
 
@@ -990,7 +978,7 @@ async fn select_and_call_verified(
             }
             // 请求级致命错误:任何账号上都会同样失败,不重试。
             // - Convert:请求无法转换(含未映射模型);
-            // - InvalidModel:上游确定性拒绝(INVALID_MODEL_ID:该模型对当前档位不可用)。
+            // - InvalidRequest:上游确定性拒绝(工具规格畸形、上下文超长等)。
             Err((e @ (RelayError::Convert(_) | RelayError::InvalidRequest(_)), _)) => {
                 return Err(e);
             }
@@ -1000,14 +988,13 @@ async fn select_and_call_verified(
             Err((RelayError::NoAccount, _)) => {
                 return give_up(last, RelayError::NoAccount);
             }
-            // 模型对该账号不可用:**换个账号再试**,而不是直接回 400。
+            // 账号级**确定性**失败(模型不可用 / 额度耗尽 / 配置不被接受):**换个账号再试**,
+            // 而不是直接回错误。
             //
-            // 可用模型随订阅档位变化,而我们对客户端暴露的是全池并集 —— 池里混着不同档位时,
-            // 并集里的模型落到不支持它的账号上必错。此前它被当作请求级致命错误直接返回,
-            // 于是"ksk 和 FREE 同时启用就报错、只留一种就正常"。
+            // 以模型为例:可用模型随订阅档位变化,模型列表里有的模型,选中的账号不一定支持。
             //
             // 记下这个账号并继续;若全池试尽仍不行,循环外会把这个错误原样返回,
-            // 客户端得到的是一句说得清的 400(见 `RelayError::ModelUnavailable` 的文案)。
+            // 客户端得到的是一句说得清的说明(见 [`RelayError::message`])。
             Err((
                 e @ (RelayError::ModelUnavailable(_)
                 | RelayError::QuotaExhausted
@@ -1025,7 +1012,7 @@ async fn select_and_call_verified(
                 attempt += 1;
                 continue;
             }
-            // 账号级失败(Auth/Quota/Transient):记下已试账号,换下一个重试。
+            // 账号级失败(Auth/Transient 等):记下已试账号,换下一个重试。
             Err((e @ (RelayError::Upstream(_) | RelayError::UpstreamTransient(_)), tried_id)) => {
                 let transient = matches!(e, RelayError::UpstreamTransient(_));
                 if let Some(id) = tried_id {
@@ -1043,11 +1030,11 @@ async fn select_and_call_verified(
                         "账号级失败,跨账号重试"
                     );
                 }
-                // 瞬态失败在换账号前退避(指数 + 抖动,上限 2s);账号级失败不等。
+                // 瞬态失败在换账号前退避(见 `transient_backoff`);账号级失败不等。
                 if transient && tried_ids.len() < max_attempts {
                     tokio::time::sleep(transient_backoff(attempt)).await;
                 }
-                // 还有下一轮就继续;这是最后一轮则落到循环外返回 last_err。
+                // 还有下一轮就继续;这是最后一轮则落到循环外,返回 `last` 记下的失败。
                 attempt += 1;
                 continue;
             }
@@ -1060,11 +1047,11 @@ async fn select_and_call_verified(
     )
 }
 
-/// 选账号→(即将过期则内存刷新)→转换→调用 Kiro→反馈池,返回上游响应 + 凭据 id。
-/// 整条选-调链路串行占池锁,网络发出后即释放(见 [`MessagesState`] 说明)。
-/// 分类失败(401/403/429)在池锁释放后落进统计层(不阻塞、不跨锁)。
+/// 单次选-调:选账号→(令牌即将过期则刷新)→转换→调用 Kiro→失败反馈池。
+/// 池锁只在选号与反馈时短暂持有,不跨网络 `.await`(见 [`MessagesState`] 说明);
+/// 分类失败在池锁释放后落进统计层。
 ///
-/// 单次选-调(可排除已试账号)。返回 `Ok((outcome, tried_id))` 或 `Err((error, tried_id))`,
+/// 返回 `Ok((outcome, tried_id))` 或 `Err((error, tried_id))`,
 /// `tried_id` 为本次实际选中的凭据 id(选择即失败=`NoAccount` 时为 `None`,供跨账号重试跟踪)。
 ///
 /// `exclude_ids`:本请求已试过的凭据 id,选择时跳过(除既有 disabled/冷却/RPM 纪律外再叠加)。
@@ -1075,14 +1062,14 @@ pub(crate) async fn select_and_call_once(
     exclude_ids: &std::collections::HashSet<String>,
     bound: Option<&BoundCredentialIds>,
 ) -> Result<(CallOutcome, String), (RelayError, Option<String>)> {
-    // 1) 选账号(整条链路串行占锁,见 MessagesState 说明);排除本请求已试过的账号。
+    // 1) 选账号(短暂持锁);排除本请求已试过的账号。
     let mut pool = state.pool.lock().await;
     let mut cred = pool
-        // 按模型选号:跳过**已知不支持该模型**的账号,免得每次都拿一堆 FREE 号去撞 400。
+        // 按模型选号:跳过**已知不支持该模型**的账号,免得再拿它们去撞 400。
         .select_for_model(now_unix, exclude_ids, bound, Some(req.model.as_str()))
         .ok_or((RelayError::NoAccount, None))?;
 
-    // 2) 即将过期 → 集中刷新并写回活池(不各自反复轮换令牌;见 kiro::ensure_fresh)。
+    // 2) 即将过期 → 集中刷新并写回活池(不各自重复刷新;见 kiro::ensure_fresh)。
     //    ensure_fresh 内部先释放再重取池锁,不跨网络 .await 持锁;这里为避免持有本
     //    handler 的池锁(会与 ensure_fresh 内的重取死锁)先释放,刷新后再重新占锁。
     // 本次实际选中的凭据 id(供跨账号重试跟踪;从此处起任何 Err 都带上它)。
@@ -1166,21 +1153,21 @@ pub(crate) async fn select_and_call_once(
         )
     })?;
 
-    // 4) 构造伪装身份并调用 Kiro。
+    // 4) 构造客户端身份并调用 Kiro。
     //    这里先释放池锁:数据面调用**不持锁**发出(force_refresh 内部要重取池锁,持锁会死锁),
     //    调用返回后再短暂重取锁反馈成败。
     let imp = Impersonation::for_credential(&cred, &state.cfg);
 
-    // 一次数据面尝试:成功→Ok(Response);失败→Err((kind, status))。**不反馈池**,由本函数
-    // 在决定是否重试后统一反馈,避免首个 Auth 失败就把可刷新自愈的好账号立即禁用。
+    // 一次数据面尝试:成功→Ok(Response);失败→Err((kind, status, body))。**不反馈池**,由本函数
+    // 在决定是否重试后统一反馈,避免首个 Auth 失败就把刷新后可恢复的账号立即禁用。
     let attempt = call_data_plane(state, &cred, &imp, &body).await;
 
     // 5) 数据面 401/403(Auth)→ 强制刷新该账号令牌、用新令牌重试一次;仅重试仍失败才反馈池。
     //    重试至多一次(无循环),不会成环。
     let outcome = match attempt {
         Ok(r) => Ok(r),
-        // 两类鉴权失败(永久失效 / 歧义冷却)都先强制刷新令牌重试一次:AuthAmbiguous 常为
-        // 令牌抖动/过期,刷新后即自愈;AuthInvalid 刷新多半也失败,回落原失败交由反馈池禁用。
+        // 两类鉴权失败(永久失效 / 歧义)都先强制刷新令牌重试一次:可能只是令牌过期,换新后即可
+        // 恢复;刷新失败则回落原失败类别,交由下方反馈池。
         Err((
             orig_kind @ (FailureKind::AuthInvalid | FailureKind::AuthAmbiguous),
             status,
@@ -1221,10 +1208,10 @@ pub(crate) async fn select_and_call_once(
         Err(other) => Err(other),
     };
 
-    // 5.5) 确定性请求错误(如上游 INVALID_MODEL_ID:该模型对当前账号档位不可用):
-    //      **非账号故障** —— 换任何同档账号都会同样失败。故此处**不反馈池**(不冷却/不禁用/
-    //      不累计 strike)、**不落账号级失败日志**,直接返回 [`RelayError::InvalidModel`],
-    //      由 [`select_stream_with_retry`] 当作致命错误**不重试**、以 400 把清晰的不可用说明回客户端。
+    // 5.5) 确定性请求错误(工具规格畸形、缺工具定义、上下文超长等):**非账号故障** ——
+    //      换哪个账号都会同样失败。故此处**不反馈池**(不冷却/不禁用/不累计 strike)、
+    //      **不落账号级失败日志**,直接返回 [`RelayError::InvalidRequest`],由
+    //      [`select_and_call_verified`] 当作致命错误**不重试**、以 400 把清晰的说明回客户端。
     if let Err((FailureKind::InvalidRequest, _, body)) = &outcome {
         // 文案按 reason 码分别给:这一档现在含义不止一种(工具规格畸形 / 缺工具定义 /
         // 上下文超长),笼统套一句会把其中一种讲成另一种,使用者照着改,改多少次都没用。
@@ -1234,16 +1221,13 @@ pub(crate) async fn select_and_call_once(
 
     // 5.6) 该模型对**这个账号**不可用(INVALID_MODEL_ID)。
     //
-    // 这是**账号级**的,不是请求级的:可用模型随订阅档位变化(FREE 与付费档、ksk 与 OAuth
-    // 各不相同),而我们对客户端暴露的是全池模型的**并集** —— 并集里的模型落到不支持它的
-    // 账号上就必错。此前它和请求级错误共用一档、直接回 400,于是池里一混档位就报错,
-    // 只留一种账号反而正常。
+    // 这是**账号级**的,不是请求级的:可用模型随订阅档位变化,模型列表里有的模型,
+    // 选中的账号不一定支持。
     //
     // 故此处同样**不罚账号**(它没坏),但把它当作账号级失败交给上层:上层会把它排除出
     // 本次请求的候选、换个账号再试;全池都不支持时才由重试循环收口成 400。
     if let Err((FailureKind::ModelUnavailable, _, _)) = &outcome {
-        // 记下"这个账号不支持这个模型":档位是账号的稳定属性,下次直接跳过,
-        // 不必再花一次上游 400 去重新发现。
+        // 记下"这个账号不支持这个模型"(仅内存):下次直接跳过,不必再花一次上游 400 去重新发现。
         {
             let mut pool = state.pool.lock().await;
             pool.mark_model_unsupported(&tried_id, &req.model);
@@ -1265,14 +1249,13 @@ pub(crate) async fn select_and_call_once(
     // 6) 失败则反馈池(短暂持锁)。分类失败随后在池锁释放外落统计。
     //
     // **成功不在这里记**:上游会把限流/鉴权失败放在 HTTP 200 的事件流里,拿到 200 的这一刻
-    // 还不知道这次到底成没成。此前在这里就 `report_success`,于是流里带 exception 的请求被
-    // 记成成功——坏账号的 strike 每次都被清零、永远攒不到阈值,也就永远不被惩罚。成功由
-    // [`select_and_call_verified`] 在**验真之后**统一记。
+    // 还不知道这次到底成没成;在这里就 `report_success` 会把 strike 误清零。成功等完整读完响应
+    // 之后再记(非流式见 [`select_and_call_verified`],流式由各出口在流正常结束时记)。
     let failure_to_record: Option<(FailureKind, u16, String)> = match &outcome {
         Ok(_) => None,
         Err((kind, status, body)) => {
             // 顺带把这次失败的**具体原因**记进池:上游响应体在这里还在手上,分类完就丢
-            // 的话,面板永远只能显示一个笼统的"异常"(封禁/限流/额度耗尽全混在一起)。
+            // 的话,面板只能显示一个笼统的"异常"(封禁/限流/额度耗尽全混在一起)。
             let reason = crate::kiro::pool::status_reason_from_body(body);
             let mut pool = state.pool.lock().await;
             pool.report_failure_with_reason(&cred.id, *kind, reason, now_unix);
@@ -1280,10 +1263,10 @@ pub(crate) async fn select_and_call_once(
         }
     };
 
-    // 分类失败落库(池锁已释放,fire-and-forget,不阻塞热路径的其它请求)。
+    // 分类失败落库(池锁已释放;统计层先记内存,由后台任务写盘)。
     if let Some((kind, status, body)) = failure_to_record {
         // 写进持久字段的结论(永久禁用 / 额度恢复时刻)当场落盘:只写内存的话,进程被 kill
-        // 就全丢,重启后又拿用户的额度把"谁没额度"重新学一遍。
+        // 就全丢,重启后又要拿用户的请求重新试出来。
         crate::kiro::ensure_fresh::persist_failure_conclusion(
             &state.pool,
             Some(&state.refresh_ctx),
@@ -1292,16 +1275,13 @@ pub(crate) async fn select_and_call_once(
         .await;
         record_classified_failure(&state.stats, credential_id, kind, status, &body, now_unix).await;
         // 瞬态与账号级分开:前者值得退避后再换号(上游抖动时不放大),后者换个账号
-        // 立刻就能成、等待纯属拖慢用户。此分工照观测 —— 真实客户端在 408/429/5xx 上退避、
-        // 在 401/403 换账号时不退避,而它打同一个上游长期稳定。
+        // 可能成功,不必等待。
         let msg = "data-plane request failed".to_string();
         return Err((
             match kind {
                 FailureKind::Transient => RelayError::UpstreamTransient(msg),
-                // 配额耗尽是**确定性**的:这个计费周期内换谁试都是同一个结论,
-                // 一次尝试就是一个廉价的确定答复,不该占用"上游可能出问题了"那档的重试预算。
-                // 此前它和鉴权失败共用一档(上限 3 次),于是池里躺着一批耗尽的号时,
-                // 用户的前几次请求会连续失败(实测:13 个耗尽号,前 2 次请求 502,第 3 次才成)。
+                // 配额耗尽是账号级的**确定性**结论:换个账号就可能成,不占用
+                // "上游可能出问题了"那档的重试预算。
                 FailureKind::Quota => RelayError::QuotaExhausted,
                 _ => RelayError::Upstream(msg),
             },
@@ -1321,28 +1301,19 @@ pub(crate) async fn select_and_call_once(
     ))
 }
 
-/// 数据面调用的有效 region:优先取 profileArn 里编码的 region(账号真实 region),
-/// 回落到 `cred.region`,再回落到 `us-east-1`。
-///
-/// 动机(#9):非 us-east-1 账号的 profileArn ARN 段带真实 region;若只看 `cred.region`
-/// (默认 us-east-1)会把请求发到 us-east-1 主机 → 403/400。ARN 解析在
-/// [`crate::kiro::endpoint::region_from_profile_arn`]。
-/// 数据面的有效 region。收口到 [`crate::kiro::endpoint::effective_region`] —— 此前这套逻辑
-/// 只活在数据面,余额与模型清单各用裸 `cred.region`,同一个账号会打到两个 region 的主机。
+/// 数据面调用的有效 region:直接用全项目唯一入口 [`crate::kiro::endpoint::effective_region`]
+/// (profileArn 里编码的 region > `cred.region` > `us-east-1`),不要只看 `cred.region`(#9)。
 fn effective_region(cred: &crate::kiro::credential::Credential) -> String {
     crate::kiro::endpoint::effective_region(cred)
 }
 
-/// 发一次数据面请求(**不反馈池**)。成功→`Ok(Response)`;失败→`Err((FailureKind, status))`,
-/// status 为可精确解析到的 HTTP 码(端点回退路径无从精确解析时回落 0)。
+/// 发一次数据面请求(**不反馈池**)。成功→`Ok(Response)`;失败→`Err((FailureKind, status, 响应体))`。
 ///
 /// 覆盖两条路径:`endpoint_override`(代理/mock,单端点直调 [`provider::call`])与生产端点回退
-/// [`provider::call_with_fallback_no_report`]。是否重试/反馈池由调用方 [`select_stream_with_retry`] 决定。
+/// [`provider::call_with_fallback_no_report`]。是否重试/反馈池由调用方 [`select_and_call_once`] 决定。
 ///
-/// 分类:override 路径能精确拿到状态码与响应体,故用 [`classify_with_body`] 依响应体升级判定
-/// (真凭据失效才永久禁用);端点回退路径由 provider 内部分类,status 回落 0。
-///
-/// 数据面 region 取自 [`effective_region`](profileArn 优先),而非裸 `cred.region`(#9)。
+/// 分类:两条路径都用 [`classify_with_body`] 依响应体判定(真凭据失效才永久禁用)。override 路径的
+/// status 是上游原值;端点回退路径由 provider 内部分类、不回原值,status 按分类反推。
 async fn call_data_plane(
     state: &MessagesState,
     cred: &crate::kiro::credential::Credential,
@@ -1360,10 +1331,10 @@ async fn call_data_plane(
                 Ok(r) => Ok(r),
                 Err(e) => {
                     // provider::call 在非 2xx 时读体后返回 `UpstreamHttp{status, body}`
-                    //(见 provider::call 的 #2 body capture):携带**数字状态码**与**真响应体**
-                    // 摘要。把二者一并喂给 body-aware classify_with_body,使真凭据失效信号可达
-                    // AuthInvalid(永久禁用);其余变体(纯传输层 Http / 语义标签 Upstream)无
-                    // HTTP 体可解析,status 回落 0、body 空串 → classify 保守落 AuthAmbiguous/Transient。
+                    //(见 provider::call 的 #2 body capture):携带**数字状态码**与有界截断的
+                    // **原始响应体**。把二者一并喂给 body-aware classify_with_body,使真凭据失效信号
+                    // 可达 AuthInvalid(永久禁用);其余变体(纯传输层 Http / 语义标签 Upstream)无
+                    // HTTP 体可解析,status 回落 0、body 空串 → 归 Transient。
                     let (status, body) = match &e {
                         LoginError::UpstreamHttp { status, body } => (*status, body.as_str()),
                         _ => (0u16, ""),
@@ -1373,8 +1344,7 @@ async fn call_data_plane(
             }
         }
         None => provider::call_with_fallback_no_report(
-            // 按该账号自己的代理取客户端。数据面与下面的刷新/余额必须同一出口,
-            // 否则等于主动告诉上游这两条流量属于同一个中转。
+            // 按该账号自己的代理取客户端。数据面与下面的刷新/余额必须同一出口。
             &crate::http::streaming_for(cred),
             &effective_region(cred),
             "auto",
@@ -1407,8 +1377,8 @@ async fn call_data_plane(
 
 /// 可测试内核(非流式):接收注入的 `now_unix`,跑完整条中转链路 → 一个 [`MessagesResponse`]。
 ///
-/// 兼容入口:用量记录归属到无 store-key(id=0)。其它协议(openai/gemini/responses)
-/// 复用此签名;需归属 store-key 时用 [`relay_core_attributed`]。
+/// 兼容入口:用量记录归属到无 store-key(id=0);需归属时用 [`relay_core_attributed`]。
+/// 四个协议的 handler 都走 [`relay_core_outcome`],不走这里。
 pub async fn relay_core(
     state: &MessagesState,
     req: MessagesRequest,
@@ -1453,8 +1423,8 @@ pub enum CoreOutcome {
 
 /// 非流式内核本体(见 [`relay_core_attributed`] 的参数语义)。
 ///
-/// 与旧版的唯一差别:把上游事件流里的 exception 帧当作一等结果返回,而不是还原成
-/// "空内容 + end_turn" 的假成功。命中 exception 时**不**落用量记录(本轮没有产出内容)。
+/// 上游事件流里的 exception 帧当作一等结果返回,而不是还原成 "空内容 + end_turn" 的假成功。
+/// 命中 exception 时**不**落用量记录(本轮没有产出内容)。
 pub async fn relay_core_outcome(
     state: &MessagesState,
     req: MessagesRequest,
@@ -1468,8 +1438,8 @@ pub async fn relay_core_outcome(
     // 请求级致命错误(Convert/400)不重试。
     //
     // 验真在这里就是"读完体、查有没有 exception":上游把限流/鉴权/参数错误放在 HTTP 200 的
-    // 事件流里下发,只看状态码的话这类被拒的请求会被记成成功——账号池永远学不会谁在被拒,
-    // 用户也拿不到重试。故读体挪进重试循环内,exception 与真实 HTTP 失败同路处置。
+    // 事件流里下发,只看状态码的话这类被拒的请求会被记成成功,也不会换号重试。故读体放在
+    // 重试循环内,exception 与真实 HTTP 失败同路处置。
     let verified = select_and_call_verified(
         state,
         &req,
@@ -1525,17 +1495,15 @@ pub async fn relay_core_outcome(
         .and_then(|m| m.cache_creation_input_tokens);
 
     // 成功中转 → 记录一条用量(池锁已释放,异步/批量存储,不阻塞热路径)。
-    // token 数取自解码后的 usage:meteringEvent 带真实计量时即上游口径。上游只回报 credits、
-    // 不含 token,故实际总是走回退:output = 响应字符数/4,input 此前**恒为 0**。
-    // input 为 0 不是"没有输入",是解码器看不到请求;而这里请求就在手边,故补上估算——
-    // 否则 USD 少算了成本里通常更大的一半,按 USD 设的上限会系统性偏松。
+    // token 数取自解码后的 usage:meteringEvent 带真实计量时即上游口径,否则 output 为加权估算、
+    // input 为 0。input 为 0 不是"没有输入",是解码器看不到请求;而这里请求就在手边,故补上估算——
+    // 否则 USD 成本会漏掉输入部分,按 USD 设的上限跟着偏松。
     let input_tokens = if out.usage.input_tokens == 0 {
         estimate_request_input_tokens_weighted(&req)
     } else {
         out.usage.input_tokens
     };
-    // **同一个数也要回给客户端**。此前估算只喂了计费,响应里的 `usage.input_tokens` 仍是 0 ——
-    // 客户端拿它算成本、算上下文占用,看到的是"这次请求没有输入",与事实和我们自己的账都对不上。
+    // **同一个数也要回给客户端**:客户端拿 `usage.input_tokens` 算成本、算上下文占用,必须与记账一致。
     out.usage.input_tokens = input_tokens;
     let estimated_cost = crate::stats::pricing::calculate_cost(
         &req.model,
@@ -1565,8 +1533,8 @@ pub async fn relay_core_outcome(
 }
 
 /// 流式用量记账哨兵(#18):无论流如何结束(正常收尾 / 客户端断连 / 上游中途出错),
-/// 只要 `stream!` future 被 drop,本哨兵的 [`Drop`] 就会用**当时已累计**的 token/credits 落一条用量,
-/// 避免"记账代码在读循环之后、中途丢弃即漏记"。
+/// 只要 `stream!` future 被 drop,本哨兵的 [`Drop`] 就会用**当时已累计**的 token/credits 落一条用量
+/// (没有任何产出、也没收到计量的除外),避免"记账代码在读循环之后、中途丢弃即漏记"。
 ///
 /// 记账本身是异步的(写入经 `.await` 的锁),而 `Drop` 不能 `.await`,故 Drop 里 `tokio::spawn`
 /// 一个短任务完成落库(持 `Arc<UsageTracker>`,与流生命周期解耦)。`recorded` 防重复:正常收尾
@@ -1579,20 +1547,16 @@ struct StreamUsageGuard {
     client_ip: Option<String>,
     model: String,
     now_unix: i64,
-    /// 累计输出字符数(收尾按 ÷4 估算 output_tokens);随流增量更新。
+    /// 累计输出字符数;随流增量更新。output_tokens 的估算用下面两个分类计数,不用它。
     total_chars: usize,
     /// 按字符类别分开累计,末尾一次性换算成 token。
     ///
-    /// 不逐块换算:每块各自向上取整会把一个长回答的估算抬高一大截(几百块就是几百次进位)。
-    /// 也不再用全局 `字符数 / 4` —— 那对中文低估约三倍,直接把用量统计和按 USD 设的限额
-    /// 一起带偏(见 `crate::kiro::convert::estimate_tokens`)。
+    /// 不逐块换算:每块各自向上取整,块数一多就会把估算抬高。口径同
+    /// `crate::kiro::convert::estimate_tokens`(按字符类别加权)。
     cjk_chars: usize,
     other_chars: usize,
-    /// 由请求估算出的输入 token(加权口径)。
-    ///
-    /// 上游 meteringEvent 只回报 credits、不含 token 计量,故此前流式记账的 input **恒为 0**——
-    /// 等于把成本里通常更大的那一半整个抹掉,按 USD 设的上限因此系统性偏松。非流式那条路
-    /// 早就补了估算,流式却一直没有,两条路的账对不上。
+    /// 由请求估算出的输入 token(加权口径)。meteringEvent 没带 token 计量时用它记账,与非流式
+    /// 同口径;记成 0 会漏掉输入成本,按 USD 设的上限跟着偏松。
     estimated_input_tokens: u32,
     /// 末次 meteringEvent 的真实计费(有则优先于字符估算)。
     metering: Option<crate::kiro::convert::MeteringUsage>,
@@ -1609,9 +1573,9 @@ struct StreamUsageGuard {
 }
 
 impl StreamUsageGuard {
-    /// 本次流是否累计到**有意义的用量**:有输出字符(→ output_tokens>0)或收到过 meteringEvent
-    /// (上游真实计费,可能 output 为 0 但仍有 input/credits/缓存计费)。二者皆无 = 极早取消
-    /// (纯工具轮尚未产出文本、或计量前客户端断连),落库只会写一条零/近零行,应跳过。
+    /// 本次流是否累计到**有意义的用量**:有产出(文本或工具调用)或收到过 meteringEvent
+    /// (上游真实计费,可能 output 为 0 但仍有 input/credits/缓存计费)。二者皆无 = 极早取消,
+    /// 落库只会写一条零/近零行,应跳过。
     fn has_meaningful_usage(&self) -> bool {
         crate::stats::usage::should_record_stream_usage(
             false,
@@ -1650,13 +1614,12 @@ impl StreamUsageGuard {
             return;
         }
 
-        // token 数优先取 meteringEvent 的真实计量,逐项回退:input 无从估算 → 0;
-        // output → 累计字符数 ÷ 4。
+        // token 数优先取 meteringEvent 的真实计量,缺哪项回退哪项的估算。
         let input_tokens = self
             .metering
             .as_ref()
             .and_then(|m| m.input_tokens)
-            // 上游没给就用请求估算,而不是 0(见 `estimated_input_tokens`)。
+            // 上游没给就用请求估算(见 `estimated_input_tokens`)。
             .unwrap_or(self.estimated_input_tokens) as i32;
         let output_tokens = self
             .metering
@@ -1713,10 +1676,9 @@ impl StreamUsageGuard {
 impl Drop for StreamUsageGuard {
     fn drop(&mut self) {
         // 正常收尾已显式 flush 过 → recorded=true,此处 flush 立即 no-op(不双写)。
-        // 未收尾即被 drop(客户端中途断连 / 上游中途出错)才走补记:但只在**已累计到有意义
-        // 用量**时补记——极早取消(纯工具轮未产出文本、或计量前断连)只会写零/近零行,直接跳过
-        // (#16)。`recorded` + `has_meaningful_usage` 双闸:正常路径靠前者防双写,补记路径靠后者
-        // 滤零行。
+        // 未收尾即被 drop(如客户端中途断连)才走补记:但只在**已累计到有意义用量**时补记——
+        // 极早取消(没有产出、也没收到计量)只会写零/近零行,直接跳过(#16)。
+        // `recorded` + `has_meaningful_usage` 双闸:正常路径靠前者防双写,补记路径靠后者滤零行。
         if self.recorded {
             return;
         }
@@ -1765,7 +1727,7 @@ pub async fn relay_stream_attributed(
     )
     .await?;
     // 账号试尽仍是"200 + exception":一个字节都还没下发,但 SSE 的错误契约要求以
-    // `event: error` 告知(状态码已在 error 事件里)。种进 `stream_error`,复用同一条收尾路径,
+    // `event: error` 告知(错误类型在事件体里)。种进 `stream_error`,复用同一条收尾路径,
     // 不另起一份下发逻辑。已在重试循环里逐个账号反馈过池,故此处**不再**重复反馈。
     let (mut resp, preroll, credential_id, cred_id, tool_name_map, latency_ms, seeded_exception) =
         match verified {
@@ -1818,15 +1780,15 @@ pub async fn relay_stream_attributed(
     let usage_handle = state.stats.usage.clone();
     let record_model = req.model.clone();
     // 输入 token 估算必须在这里算:req 随后被移进流闭包,之后就取不到了。
-    // 上游只回 credits 不回 token 计量,故 input 全靠这一份估算——不算就恒为 0。
+    // meteringEvent 没带 token 计量时,input 就用这一份估算。
     let estimated_input = estimate_request_input_tokens_weighted(&req);
 
-    // 块索引状态机(照 Anthropic 公开流式规范;Kiro toolUseEvent 帧序照真机观测):
+    // 块索引状态机(照 Anthropic 公开流式规范与 Kiro toolUseEvent 帧序):
     // 不变量 = 同一时刻至多一个内容块打开(先关后开);每块分配唯一递增 index;
     // 工具块按 toolUseId 键控;文本块懒开(首个文本增量到达才发 text 的 content_block_start),
     // 故纯工具轮不产出空文本块。文本块收到工具块后可重开(index 递增)。
     // 已发过 content_block_stop 的 index 记进 `closed_blocks`:该块此后不再产出任何
-    // delta,也不会再发第二个 stop——上游偶发的迟到 input/stop 帧会让严格校验的官方 SDK
+    // delta,也不会再发第二个 stop——把迟到的 input/stop 帧照发出去,会让严格校验的官方 SDK
     // 报解析错误或把参数拼错块。
     let body = async_stream::stream! {
         let id = crate::kiro::convert::new_message_id();
@@ -1854,9 +1816,7 @@ pub async fn relay_stream_attributed(
             has_output: false,
         };
 
-        // `message_start` 里的 input_tokens 此前硬编码 0 —— 客户端从这里读输入用量,
-        // 于是看到的是"这次请求没有输入"。上游不回报 token 计量,估算就是我们能给的最好答案,
-        // 且与记账用的是同一个数(不会出现"账单说有、响应说没有")。
+        // 客户端从 `message_start` 读输入用量。此刻还没收到上游计量,先给请求估算值。
         yield Ok(to_event(stream::message_start(&id, &model, estimated_input)));
 
         let mut dec = StreamDecoder::new();
@@ -2038,7 +1998,7 @@ pub async fn relay_stream_attributed(
             feedback_state.pool.lock().await.report_success_started(&cred_id, started);
         }
 
-        // 收尾:把切分器里还压着的内容吐干净(半截标签按普通内容处理),绝不吞。
+        // 收尾:把切分器里还压着的内容吐干净(半截标签按普通内容处理)。
         for piece in splitter.finish() {
             match piece {
                 crate::kiro::convert::Piece::Thinking(tt) => {
@@ -2098,8 +2058,8 @@ pub async fn relay_stream_attributed(
             );
             yield Ok(to_event(stream_error_event(status, &exception_detail(&e))));
         } else {
-            // stop_reason 与非流式 kiro_events_to_anthropic 同口径:tool_use 优先级最高,
-            // 其次才看截断信号,最后才是 end_turn。
+            // stop_reason 与非流式 kiro_events_to_anthropic 同口径:拒答优先,其次 tool_use,
+            // 再看截断信号,最后才是 end_turn。
             let stop_reason = if refused {
                 "refusal"
             } else if any_tool {
@@ -2126,17 +2086,17 @@ pub async fn relay_stream_attributed(
         // flush 幂等并置 recorded,故随后哨兵 Drop 不会重复落库。若客户端在收尾前断连,
         // 则本行不执行,由 usage_guard 的 Drop 补记同样的累计量(#18)。
         //
-        // 开局就被拒(账号试尽)那种不落用量:这一轮压根没产出内容,也没有账号可归属,
-        // 记下去只会给 0 号账号平白挂一条空账(与非流式命中 exception 时不记用量同口径)。
+        // 开局就被拒(账号试尽)那种不在这里落用量:没有产出内容,也没有账号可归属,记下去只会给
+        // 0 号账号平白挂一条空账。预读时收到过计量的,选-调循环里已按各自的账号记过。
         if !already_reported {
             usage_guard.flush();
         }
     };
 
     Ok(Sse::new(body).keep_alive(
-        // SSE 保活。上游"想"得久时(长推理、长工具链)会有几十秒一个字节都不出,
-        // 中间的 CDN / 反代 / 客户端读超时会把这条静默的连接掐掉,表现成"会话莫名其妙断了"。
-        // 25 秒一个注释帧,既低于常见的 30/60 秒空闲阈值,又不干扰任何客户端解析
+        // SSE 保活。上游长时间不出字节时(长推理、长工具链),中间的 CDN / 反代 / 客户端
+        // 读超时可能把这条静默的连接掐掉。
+        // 25 秒一个注释帧,低于 30/60 秒这类空闲阈值,又不干扰客户端解析
         //(`:` 开头的注释行是 SSE 规范里明确要求忽略的)。
         axum::response::sse::KeepAlive::new()
             .interval(std::time::Duration::from_secs(25))
@@ -2144,7 +2104,8 @@ pub async fn relay_stream_attributed(
     ))
 }
 
-/// axum handler:计算真实 now,按 `stream` 分流到 [`relay_stream`] 或 [`relay_core`]。
+/// axum handler:计算真实 now,按 `stream` 分流到 [`relay_stream_attributed`] 或
+/// [`relay_core_outcome`];纯 web_search 请求在此之前截给 `handle_web_search`。
 ///
 /// 鉴权闸(见 `server::auth`)命中 store key 时会把 [`ApiKeyId`] 塞进请求扩展;
 /// 全局 key/开放模式下扩展缺失,归属 id 记 0。
@@ -2171,7 +2132,7 @@ pub async fn messages(
     let api_key_id = api_key_id.and_then(|axum::Extension(k)| k.0).unwrap_or(0);
     // store-key 绑定白名单(鉴权闸解析;扩展缺席 = 不受限)。下传给选号层执行。
     let bound = bound.map(|axum::Extension(b)| b);
-    // 客户端 IP:优先 X-Forwarded-For/X-Real-IP(反代场景),否则取 socket 对端地址。
+    // 客户端 IP:取值规则见 extract_client_ip。
     // ConnectInfo 经 make-service 塞进请求扩展,以 `Option<Extension<..>>` 读取:单测用 oneshot
     // 不带连接信息,此时为 None、回落到仅头部提取(ConnectInfo 本身在 axum 0.8 无 Option 提取器)。
     let client_ip = extract_client_ip(
@@ -2247,8 +2208,9 @@ async fn report_mcp_failure(
 /// 处理一条服务端内置搜索请求:调 MCP 拿结果,合成 Anthropic 形状的响应。
 ///
 /// 形状照公开规范:`server_tool_use`(服务端工具调用,input 一次性给全,不走增量)
-/// 后跟 `web_search_tool_result`(结果数组)。搜索失败**不让整条请求失败** ——
-/// 回一个空结果集,客户端至少知道"搜了但没结果",而不是一个语焉不详的 5xx。
+/// 后跟 `web_search_tool_result`(结果数组)。搜索调用失败**不让整条请求失败** ——
+/// 回一个空结果集,客户端至少知道"搜了但没结果",而不是一个语焉不详的 5xx。例外是配置类拒绝
+/// (客户端版本被停用、profileArn 不被接受),以 400 说明原因。
 async fn handle_web_search(
     state: &MessagesState,
     req: &MessagesRequest,
@@ -2275,9 +2237,8 @@ async fn handle_web_search(
     let cred_id = cred.id.clone();
     let credential_id = credential_id_num(&cred_id);
 
-    // 令牌保鲜:这条路和数据面一样是拿账号去打上游,凭据即将过期就必须先换新。
-    // 此前它是全仓唯一一个选完号直接就用的入口 —— 令牌一过期就是一个必然的 401,
-    // 而那 401 还只表现成"搜了但没搜到",谁都看不出真实原因。
+    // 令牌保鲜:这条路和数据面一样是拿账号去打上游,凭据即将过期就必须先换新。否则拿过期令牌
+    // 去搜会被上游拒绝,而客户端只看到"搜了但没搜到"。
     let cred = match crate::kiro::ensure_fresh::ensure_fresh(
         &state.pool,
         &cred_id,
@@ -2400,11 +2361,11 @@ const IMAGE_TOKEN_ESTIMATE: usize = 1_600;
 /// 字符→token 的粗略换算基数(英文经验粗估)。
 const CHARS_PER_TOKEN: usize = 4;
 
-/// 估算单条消息 `content` 的可计费字符数:文本块取其字符数;工具调用取其 input 的序列化长度;
-/// 工具结果取其 content 的序列化长度;图片单独按固定 token 计(见 [`IMAGE_TOKEN_ESTIMATE`]),
-/// 这里以等值字符数回抵进字符池,便于末尾统一除以 [`CHARS_PER_TOKEN`]。
+/// 估算单条消息 `content` 的可计费字符数:文本块取其字符数;工具调用取工具名与 input 的序列化
+/// 长度;工具结果取其 content 的序列化长度。
 ///
-/// 返回 `(chars, image_count)`:`chars` 计入字符池、`image_count` 每张按固定 token 另加。
+/// 返回 `(chars, image_count)`:`chars` 由调用方除以 [`CHARS_PER_TOKEN`],图片不计字符,由调用方
+/// 按张另加固定 token(见 [`IMAGE_TOKEN_ESTIMATE`])。
 fn count_content_chars(content: &crate::protocol::anthropic::types::ContentIn) -> (usize, usize) {
     use crate::protocol::anthropic::types::{Block, ContentIn};
     match content {
@@ -2435,19 +2396,8 @@ fn count_content_chars(content: &crate::protocol::anthropic::types::ContentIn) -
     }
 }
 
-/// `POST /v1/messages/count_tokens`:粗略估算输入 token 数。计入 `system`、每条消息的文本,
-/// **以及 `tools` 定义、`tool_use` 的 input、`tool_result` 的 content、图片**(#19):
-/// 文本/JSON 按字符数 ÷ 4;图片按每张固定 token 估算。下限 1。**非官方 tokenizer**,仅供参考;
-/// 纯函数:不选账号、不打网络。
-///
-/// 请求体以 `Result<Json<..>, JsonRejection>` 提取,与 `/v1/messages` 同法:解析失败时回标准
-/// Anthropic 错误体的 400,而不是 axum 默认的纯文本 422 —— 后者 SDK 用 `response.json()` 读
-/// 错误时只会抛解析异常,真正的失败原因被吞掉;且 422 也不在 Anthropic 的错误码契约里。
-/// 由请求估算输入 token(与 `/v1/messages/count_tokens` 同一口径)。
-///
-/// 上游 meteringEvent 只回报 credits、不含 token 计量,故记账时输入项此前**硬编码为 0**——
-/// 等于把成本里通常更大的那一半整个抹掉,USD 上限因此系统性偏松(长上下文尤甚)。
-/// 这里复用 count_tokens 的统计口径,不另起一套平行实现,免得两处估算各说各话。
+/// 由请求估算输入 token(与 [`count_tokens`] 同一口径:`字符数 / 4` + 每图固定 token)。
+/// 记账不用它,用 [`estimate_request_input_tokens_weighted`]。
 pub fn estimate_request_input_tokens(req: &MessagesRequest) -> u32 {
     let mut chars = req
         .system
@@ -2476,12 +2426,10 @@ pub fn estimate_request_input_tokens(req: &MessagesRequest) -> u32 {
     (chars / CHARS_PER_TOKEN + images * IMAGE_TOKEN_ESTIMATE).max(1) as u32
 }
 
-/// 由请求估算输入 token,**按字符类别加权**(中文不再被低估约三倍)。
+/// 由请求估算输入 token,**按字符类别加权**(见 [`crate::kiro::convert::estimate_tokens`])。
 ///
-/// 与 [`estimate_request_input_tokens`] 的区别只在权重:那一版是 `字符数 / 4` 的旧口径,
-/// 保留是因为 `/v1/messages/count_tokens` 对外承诺过那个数值口径,改它属于契约变更。
-/// **记账走这一版** —— 用量统计与按 USD 设的限额必须尽量贴近真实,否则中文用户能超支
-/// 两三倍而限额毫无察觉。
+/// **记账走这一版**:全局 `字符数 / 4` 会低估中文,按 USD 设的限额跟着偏松。
+/// `/v1/messages/count_tokens` 对外保持 `字符数 / 4` 的数值口径,改它属于契约变更。
 pub fn estimate_request_input_tokens_weighted(req: &MessagesRequest) -> u32 {
     use crate::kiro::convert::estimate_tokens;
     let mut tokens = req
@@ -2507,7 +2455,8 @@ pub fn estimate_request_input_tokens_weighted(req: &MessagesRequest) -> u32 {
     (tokens + images * IMAGE_TOKEN_ESTIMATE).max(1) as u32
 }
 
-/// 同 `count_content_chars`,但返回**加权 token 数**而非字符数。
+/// 同 `count_content_chars`,但返回**加权 token 数**而非字符数;文本、图片之外的块按整块序列化后的
+/// JSON 估算。
 fn weigh_content(content: &crate::protocol::anthropic::types::ContentIn) -> (usize, usize) {
     use crate::kiro::convert::estimate_tokens;
     use crate::protocol::anthropic::types::{Block, ContentIn};
@@ -2532,6 +2481,14 @@ fn weigh_content(content: &crate::protocol::anthropic::types::ContentIn) -> (usi
     }
 }
 
+/// `POST /v1/messages/count_tokens`:粗略估算输入 token 数。计入 `system`、每条消息的文本,
+/// **以及 `tools` 定义、`tool_use` 的 input、`tool_result` 的 content、图片**(#19):
+/// 文本/JSON 按字符数 ÷ 4;图片按每张固定 token 估算。下限 1。**非官方 tokenizer**,仅供参考;
+/// 纯函数:不选账号、不打网络。
+///
+/// 请求体以 `Result<Json<..>, JsonRejection>` 提取,与 `/v1/messages` 同法:解析失败时回标准
+/// Anthropic 错误体的 400,而不是 axum 默认的纯文本 422 —— 后者 SDK 用 `response.json()` 读
+/// 错误时只会抛解析异常,真正的失败原因被吞掉;且 422 也不在 Anthropic 的错误码契约里。
 pub async fn count_tokens(
     payload: Result<Json<MessagesRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
@@ -2580,8 +2537,7 @@ pub async fn count_tokens(
 /// `GET /claude/v1/models`:固定的 Anthropic 形状模型列表(本中转支持的模型),
 /// 不读时钟、不打网络。
 pub async fn anthropic_models() -> Json<AnthropicModelList> {
-    // 目录来自 `models_catalog::CATALOG`(与 OpenAI / Gemini 侧及管理端点同源);
-    // 此前这里硬编码三条 claude,列出来的远少于实际能服务的模型。
+    // 目录来自 `models_catalog::CATALOG`(与 OpenAI / Gemini 侧及管理端点同源)。
     let data: Vec<AnthropicModel> = crate::models_catalog::CATALOG
         .iter()
         .map(|e| AnthropicModel {
@@ -2619,29 +2575,25 @@ pub fn messages_router(state: MessagesState) -> Router {
 #[cfg(test)]
 mod tests {
 
-    /// 账号级**确定性**失败(配额耗尽 / 模型不可用)不得占用"上游可能出问题了"那档的
-    /// 重试预算。
+    /// 瞬态档的跨账号重试预算([`cross_account_attempts`])不随池大小无限增长:上限为 3。
     ///
-    /// 回归:配额耗尽此前和鉴权失败共用一档(上限 3 次)。于是池里躺着一批已耗尽的号时,
-    /// 用户的**前几次请求会连续失败** —— 线上实测 13 个耗尽号,前 2 次请求 502、第 3 次才成
-    /// (每次请求烧掉 3 个号才把它们停用)。这类失败换个账号就可能成,且每次尝试只是一个
-    /// 廉价的确定答复,继续往下找完全合理。
+    /// 只检查这个预算函数。账号级确定性失败另有独立预算(上限为池大小,见
+    /// [`select_and_call_verified`] 里的 `max_deterministic_skips`),本用例不验证它。
     #[test]
     fn deterministic_account_failures_get_their_own_retry_allowance() {
-        // 确定性档的额度按池大小给,而不是共用 max_attempts(它恒 <= 3)
         for pool in [1usize, 5, 14, 50] {
             let transient_budget = cross_account_attempts(pool);
             assert!(
                 transient_budget <= 3,
                 "瞬态档应保持小上限:{transient_budget}"
             );
-            // 确定性档 = 池大小:支持该模型/仍有额度的账号排多后面都能找到
+            // 预算不超过池大小
             assert!(
                 pool >= transient_budget,
                 "确定性档({pool})不得小于瞬态档({transient_budget})"
             );
         }
-        // 关键不变式:一个 14 号的池里,确定性失败允许试满 14 次,而瞬态只试 3 次
+        // 池再大,瞬态档也只试 3 次
         assert_eq!(cross_account_attempts(14), 3);
     }
     use super::*;
@@ -2961,12 +2913,9 @@ mod tests {
 
     /// ksk 账号在**数据面**必须各有各的 machineId。
     ///
-    /// 回归(第三次栽在同一个坑):`impersonation_for` 在本文件里留了一份**同名私有实现**,
-    /// 遮蔽了声称"全项目唯一入口"的 `Impersonation::for_credential`。私有那版走
-    /// `machine_id::resolve_with_config`,对空 `refresh_token` 无条件 `derive("")` —— 而 ksk
-    /// 凭据的 refresh_token 恰恰是空的。于是**所有 ksk 账号在数据面共用同一个 machineId**
-    /// (那个常数 = sha256("KotlinNativeAPI/")),而在余额/模型清单等走共享入口的链路上又
-    /// 各是各的。同一批账号既相互串成一台机器、又前后自相矛盾,这正是最强的关联信号。
+    /// ksk 凭据的 refresh_token 是空的,拿它去 `derive("")` 会让所有 ksk 账号得到同一个常数。
+    /// 数据面必须走共享入口 `Impersonation::for_credential`,不要在本文件里另写一份解析,
+    /// 否则同一个账号在数据面与余额/模型清单等链路上取值会不一致。
     #[tokio::test]
     async fn ksk_accounts_get_distinct_machine_ids_on_the_data_plane() {
         let server = MockServer::start().await;
@@ -2993,7 +2942,7 @@ mod tests {
         let app = messages_router(st);
         let body = r#"{"model":"sonnet","messages":[{"role":"user","content":"hi"}]}"#;
         for _ in 0..2 {
-            // 两次请求;粘滞选号下第二次仍是同一个账号,故手动打第二个账号见下。
+            // 两次请求不要求落到不同账号:下面的断言对两枚 ksk 都成立。
             let resp = app
                 .clone()
                 .oneshot(
@@ -3016,7 +2965,7 @@ mod tests {
             let ua = r.headers["user-agent"].to_str().unwrap();
             assert!(
                 !ua.contains(&constant),
-                "ksk 账号拿到了空 refresh_token 派生的常数 machineId —— 所有 ksk 会串成同一台机器: {ua}"
+                "ksk 账号拿到了空 refresh_token 派生的常数 machineId —— 所有 ksk 会共用同一个值: {ua}"
             );
             // 就是该账号的 ksk 派生出来的那个。
             let want_a = crate::kiro::machine_id::derive_from_api_key("ksk_AAA");
@@ -3030,7 +2979,7 @@ mod tests {
 
     /// 跨账号重试:第一个账号 502(瞬时),换第二个账号成功 → 整体请求 200。
     /// mock:头一次请求回 502(`up_to_n_times(1)` + 高优先级),之后回带 "pong" 的 200。
-    /// Priority 轮转保证两次选到不同账号;断言最终 200 且文本为 "pong"。
+    /// 已试过的账号会被排除,故两次选到不同账号;断言最终 200 且文本为 "pong"。
     #[tokio::test]
     async fn cross_account_first_502_second_succeeds() {
         let server = MockServer::start().await;
@@ -3238,11 +3187,8 @@ mod tests {
         assert_eq!(v["content"][0]["text"], "pong");
     }
 
-    /// 上游错误体必须经**生产链路**落进失败日志,而不是只在单测里手工注入。
-    ///
-    /// 修复前 `record_classified_failure` 收到的 response_body 恒为空串:provider 明明读了
-    /// 响应体、分类完就丢。于是面板上"失败/限流"详情列线上永远是 `—`,运维点开什么也看不到,
-    /// 真正的上游原因(权限不足?模型不可用?令牌失效?)只存在于进程日志里。
+    /// 上游错误体必须经**完整中转链路**落进失败日志,而不是只在单测里手工注入:面板的
+    /// "失败/限流"详情列靠它显示上游给的原因。
     #[tokio::test]
     async fn upstream_error_body_reaches_the_failure_log() {
         let server = MockServer::start().await;
@@ -3285,9 +3231,8 @@ mod tests {
 
     /// 绑定必须**真的**约束选号,而不是"白名单送到了扩展里"就算修好。
     ///
-    /// 上一轮的回归测试只断言扩展在场,选号层从没读过它,于是绑定形同虚设却带着"已修复"
-    /// 的标签发了版。这里改为断言可观测行为:绑定指向池里没有的账号时必须回 503,
-    /// 绝不能悄悄回落到一个未授权但健康的账号(那才是这条 finding 的真实危害)。
+    /// 只断言扩展在场证明不了选号层读了它,故这里断言可观测行为:绑定指向池里没有的账号时
+    /// 必须回 503,绝不能悄悄回落到一个未授权但健康的账号。
     #[tokio::test]
     async fn binding_to_absent_account_yields_503_instead_of_falling_back() {
         let server = MockServer::start().await;
@@ -3345,7 +3290,6 @@ mod tests {
 
     /// `count_tokens` 的畸形请求体必须回 Anthropic 形状的 400,而不是 axum 默认的纯文本 422。
     ///
-    /// 上一轮把四个中转端点都改成了 `Result<Json<..>, JsonRejection>`,唯独漏了这个端点 ——
     /// SDK 用 `response.json()` 读错误时,纯文本体只会抛解析异常,真正的原因被吞掉。
     #[tokio::test]
     async fn count_tokens_malformed_body_returns_anthropic_error_not_plain_422() {
@@ -3442,10 +3386,9 @@ mod tests {
     }
 
     /// 数据面 401/403(裸状态码,无失效信号 → AuthAmbiguous):handler 会尝试 force_refresh +
-    /// 重试一次。测试环境下 force_refresh 打真实 AWS 刷新端点必失败(网络不可达),故重试不成立、
-    /// 回落原 AuthAmbiguous 失败 → 502。**关键**:裸 403 归类 AuthAmbiguous,单次上报只记 1 strike
-    /// (未达 AUTH_AMBIGUOUS_STRIKES=2),**绝不**因裸状态码就永久禁用或冷却,账号仍可用
-    /// (与旧的"一次 Auth 即永久禁用"契约相区分;真机上 refresh_token 有效时会重试成功)。
+    /// 重试一次。测试凭据在刷新端点上换不到新令牌,故重试不成立、回落原 AuthAmbiguous 失败 → 502。
+    /// **关键**:裸 403 归类 AuthAmbiguous,单次上报只记 1 strike(未达 AUTH_AMBIGUOUS_STRIKES=2),
+    /// **绝不**因裸状态码就永久禁用或冷却,账号仍可用。
     #[tokio::test]
     async fn data_plane_auth_failure_disables_after_retry() {
         let server = MockServer::start().await;
@@ -3540,7 +3483,7 @@ mod tests {
     #[tokio::test]
     async fn streaming_tool_use_emits_input_json_delta() {
         let server = MockServer::start().await;
-        // 探针实测的 6 帧 toolUseEvent 生命周期(open→input×4→stop),toolUseId="tu1"。
+        // 6 帧 toolUseEvent 生命周期(open→input×4→stop),toolUseId="tu1"。
         let mut body = event_frame(
             "toolUseEvent",
             br#"{"name":"get_weather","toolUseId":"tu1"}"#,
@@ -3913,7 +3856,7 @@ mod tests {
     // ==================== usage 用上游真实计量 ====================
 
     /// 流式:meteringEvent 带真实 token 计量时,message_delta 的 usage 必须用它,
-    /// 而不是"输出字符数 ÷ 4"的估算(2 个字符本会估成 0)。
+    /// 而不是按输出文本估算。
     #[tokio::test]
     async fn streaming_message_delta_uses_metering_output_tokens() {
         let server = MockServer::start().await;
@@ -3942,8 +3885,8 @@ mod tests {
         );
     }
 
-    /// 非流式:meteringEvent 的真实 token 计量应原样出现在响应 usage 里
-    /// (input 不再恒 0、output 不再是字符估算)。
+    /// 非流式:meteringEvent 的真实 token 计量应原样出现在响应 usage 里,
+    /// 而不是估算值。
     #[tokio::test]
     async fn non_streaming_usage_uses_metering_tokens() {
         let server = MockServer::start().await;
@@ -4406,9 +4349,7 @@ mod tests {
     /// 非流式:上游 200 但流里是一个限流 exception → 必须当作**账号级失败**换个账号重试,
     /// 而不是把这次拒绝原样丢给用户。
     ///
-    /// 回归:200 一到手就 `report_success`,而 exception 是读完体才发现的。于是上游明明
-    /// 拒绝了这次请求,池子却记成成功 —— 坏账号的 strike 永远清零、永远不被惩罚,更不会
-    /// 换号重试,用户直接吃到失败。
+    /// exception 要读完体才能发现,200 一到手就 `report_success` 会把被拒的请求记成成功。
     #[tokio::test]
     async fn a_200_with_an_exception_retries_on_another_account() {
         let server = MockServer::start().await;
@@ -4449,7 +4390,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["content"][0]["text"], "pong");
 
-        // 被拒的那个账号必须记到一次失败(否则池子永远学不会谁在被上游拒)。
+        // 被拒的那个账号必须记到一次失败。
         let st_snapshot = pool.lock().await.stats(1000);
         let failed: u64 = st_snapshot.iter().map(|a| a.failures).sum();
         assert_eq!(failed, 1, "上游拒了一次就该记一次失败;实际:{st_snapshot:?}");
@@ -4503,7 +4444,7 @@ mod tests {
     /// 流式:上游一开口就是 exception(还没出任何内容)→ 换个账号重试,客户端拿到的是
     /// 正常的流,而不是一个 `event: error`。
     ///
-    /// 流式是 Claude Code 的主路径,只修非流式等于没修。
+    /// 与非流式同一要求,两条出口都要覆盖。
     #[tokio::test]
     async fn a_streaming_200_with_an_immediate_exception_retries_on_another_account() {
         let server = MockServer::start().await;
@@ -4547,7 +4488,7 @@ mod tests {
     }
 
     /// 流式:内容已经开始下发之后上游才报 exception(此时换号已来不及)→ 至少必须把
-    /// 这次拒绝反馈给账号池,否则这个号在池子眼里永远只有"刚刚成功过"。
+    /// 这次拒绝反馈给账号池。
     #[tokio::test]
     async fn a_mid_stream_exception_is_still_reported_to_the_pool() {
         let server = MockServer::start().await;
@@ -5195,8 +5136,7 @@ mod tests {
 
     /// 数据面判出的**额度耗尽**必须当场落盘。
     ///
-    /// 这正是"额度用完的账号不是已经禁用了吗,为什么还会请求到已禁用的账号"的来由:
-    /// 结论只写内存,进程一重启就全丢,又拿用户的额度重新学一遍。
+    /// 只写内存的话,进程一重启结论就丢了,额度还没恢复的账号又会参与选号。
     #[tokio::test]
     async fn a_quota_verdict_from_the_data_plane_is_written_to_disk_at_once() {
         let server = MockServer::start().await;
@@ -5240,9 +5180,8 @@ mod tests {
 
     /// web_search 选完账号必须先保鲜令牌。
     ///
-    /// 回归:全仓三个 `ensure_fresh` 调用点里没有它 —— 令牌过期就是一个 401,而且失败了
-    /// 池子什么都学不到。这里给一个即将过期的凭据:保鲜必然发生(测试环境到不了上游刷新
-    /// 端点,故它会失败),于是整条请求以错误收场,而不是拿着过期令牌去打一枪必然被拒的 MCP。
+    /// 这里给一个即将过期的凭据:必然触发保鲜,而测试凭据换不到新令牌,于是整条请求以错误
+    /// 收场并反馈账号池,而不是拿着过期令牌去打 MCP。
     #[tokio::test]
     async fn web_search_keeps_the_token_fresh_before_using_the_account() {
         let server = MockServer::start().await;
@@ -5266,8 +5205,8 @@ mod tests {
 
     /// web_search 调用失败必须反馈账号池。
     ///
-    /// 回归:选了号直接就用,失败了池子什么都学不到 —— 一个已经不能用的账号会被
-    /// 一次次挑中去打同一枪。(搜索失败本身仍不让整条请求失败,回空结果集。)
+    /// 不反馈的话,一个已经不能用的账号会被反复选中。
+    /// (搜索失败本身仍不让整条请求失败,回空结果集。)
     #[tokio::test]
     async fn web_search_failure_teaches_the_pool() {
         let server = MockServer::start().await;
@@ -5275,7 +5214,7 @@ mod tests {
         let st = state(&server.uri(), vec![cred()]);
         let pool = st.pool.clone();
 
-        // MCP 生产端点在测试环境不可达 → 调用必然失败。
+        // 测试凭据打不通 MCP 端点 → 调用失败。
         let resp = handle_web_search(&st, &web_search_req(), None, 1000).await;
         assert_eq!(
             resp.status(),
@@ -5635,7 +5574,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["content"][0]["text"], "pong");
 
-        // 被拒的那个账号必须记到一次失败(否则池子永远学不会谁在被上游拒)。
+        // 被拒的那个账号必须记到一次失败。
         let st_snapshot = pool.lock().await.stats(1000);
         let failed: u64 = st_snapshot.iter().map(|a| a.failures).sum();
         assert_eq!(failed, 1, "上游拒了一次就该记一次失败;实际:{st_snapshot:?}");

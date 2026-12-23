@@ -1,26 +1,26 @@
-//! 统计层共享数据模型。全部为本项目自写,持久化为 JSON(内部字段 snake_case,
+//! 统计层共享数据模型。持久化为 JSON(内部字段 snake_case,
 //! 磁盘落盘沿用 serde 默认 snake_case;面向前端的 camelCase 转换在 admin handler
 //! 完成,本层只管存与取)。
 //!
 //! 时间:内部一律以 unix 秒(`created_at_unix`)存储,避免落盘依赖系统时钟解析;
-//! 需要 RFC3339/日期分桶时由查询侧按注入时钟或固定偏移换算(见 `daykey`)。
+//! 需要 RFC3339/日期分桶时由查询侧按注入时钟或固定偏移换算(见 [`cst_daykey`])。
 
 use serde::{Deserialize, Serialize};
 
-/// CST(UTC+8)每秒对应的秒偏移。
+/// CST(UTC+8)相对 UTC 的偏移(秒)。
 pub const CST_OFFSET_SECS: i64 = 8 * 3600;
 
-/// 单条用量记录(每次成功中转落一条)。
+/// 单条用量记录。失败或中断的请求只在已有输出或上游计量时才落一条。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageRecord {
-    /// 归属凭据的数值 id(与 credentials.json 的整数 id 对齐)。
+    /// 归属凭据 id 的数值形式(凭据 id 内部与落盘均为字符串);解析不出数值时记 0。
     pub credential_id: u32,
     pub model: String,
     pub input_tokens: i32,
     pub output_tokens: i32,
     /// 估算成本(USD)。
     pub estimated_cost: f64,
-    /// Phase 2 占位:积分消耗。
+    /// 上游计量回报的真实积分消耗;上游没回报则为 `None`,不由成本反算。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits_used: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -75,7 +75,7 @@ pub struct FailureEvent {
     pub created_at_unix: i64,
 }
 
-/// 429 限流事件。
+/// 429 限流事件;判为额度耗尽、状态码又不是 401/403 的失败也记在这里。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThrottleEvent {
     pub credential_id: u32,
@@ -97,8 +97,7 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 
 /// unix 秒 → CST(UTC+8)日期键 "YYYY-MM-DD"。
 ///
-/// 用固定偏移把 unix 秒平移到 CST 后按 86400 取整算历日,不引入时区库依赖以外的
-/// 复杂度,且午夜边界行为可被单测钉死。
+/// 用固定偏移把 unix 秒平移到 CST 后取历日,不依赖系统时区,午夜边界行为可被单测钉死。
 pub fn cst_daykey(created_at_unix: i64) -> String {
     let shifted = created_at_unix + CST_OFFSET_SECS;
     // chrono 的 from_timestamp 以 UTC 解释;这里把"CST 墙钟"当成 UTC 秒喂进去,

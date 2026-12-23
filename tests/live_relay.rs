@@ -1,9 +1,10 @@
 //! 真机端到端中转测试(`#[ignore]`,默认不跑,须手动 `--ignored`)。
 //!
 //! 安全约束(严格遵守):
-//! - 只读凭据文件,绝不写回、绝不调用任何持久化保存、绝不写 `.tmp` 兄弟文件。
+//! - 只读凭据文件,绝不写回原文件。凭据若有更新(如令牌刷新),结果(含令牌)写到系统
+//!   临时目录下的 `kiro2api_refreshctx_tests_*` 文件,跑完后应删除。
 //! - 绝不 `println!`/日志任何 token/refreshToken/accessToken 值。
-//! - 只发一次真实调用(tiny prompt "ping"),失败即报错、不对真实后端重试。
+//! - 测试只发起一次调用(tiny prompt "ping"),失败即报错、不再重跑;内核自身的重试不受此限。
 //!
 //! 凭据文件路径来源:环境变量 `KIRO2API_LIVE_CREDS`(必须显式设置,无默认路径)。
 //! 未设置时本测试直接跳过(打印提示后 return),不 panic、不失败。
@@ -23,7 +24,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// 真机一次性中转:选 social 账号(契约验证通路)、走生产端点回退、断言响应文本非空。
+/// 真机一次性中转:选 social 账号(契约验证通路)、走生产端点、断言响应文本非空。
 #[tokio::test]
 #[ignore = "hits real production Kiro backend; run manually with --ignored"]
 async fn live_relay_one_ping() {
@@ -36,8 +37,7 @@ async fn live_relay_one_ping() {
     let creds = credential::load(&path).expect("加载凭据文件失败");
     assert!(!creds.is_empty(), "凭据文件为空,无法进行真机测试");
 
-    // 优先选唯一的 social 账号(带 profileArn,契约验证的工作通路)。
-    // 只把该账号放进池,确保 select 必命中它;其余账号一律不入池。
+    // 只把未禁用的 social 账号放进池,确保 select 只会命中它们;其余账号一律不入池。
     let social: Vec<_> = creds
         .into_iter()
         .filter(|c| c.auth == AuthMethod::Social && !c.disabled)
@@ -51,7 +51,7 @@ async fn live_relay_one_ping() {
         control_client: reqwest::Client::new(),
         cfg: Arc::new(Config::default()),
         runtime_cfg: kiro2api::config::shared_runtime_config(&Config::default()),
-        endpoint_override: None, // 生产路径:真实端点回退
+        endpoint_override: None, // 生产路径:打真实端点
         stats: kiro2api::stats::StatsManager::load_from_dir(&std::env::temp_dir()),
         api_keys: kiro2api::apikey::ApiKeyStore::load(
             std::env::temp_dir().join("kiro2api_live_relay_apikeys.json"),
@@ -87,7 +87,7 @@ async fn live_relay_one_ping() {
         tool_choice: None,
     };
 
-    // select→expires_soon?refresh:use 的分支都由 relay_core 内部处理(内存刷新不写盘)。
+    // select→expires_soon?refresh:use 的分支都由 relay_core 内部处理(刷新结果写到上面的临时路径)。
     match relay_core(&state, req, now_unix()).await {
         Ok(resp) => {
             let text = match &resp.content[0] {

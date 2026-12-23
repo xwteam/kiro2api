@@ -17,8 +17,7 @@ pub mod wire;
 /// 生成一个 RFC 4122 UUID v4 的标准写法(8-4-4-4-12,带连字符)。
 ///
 /// 上游请求里有好几个字段本就是 UUID:`amz-sdk-invocation-id`、`conversationId`、
-/// `agentContinuationId`。此前它们发的是 32 位无连字符十六进制 —— 形状不对,而这些字段
-/// 出现在**每一个**请求上,是零成本、100% 命中的判别器。故统一收口到这里。
+/// `agentContinuationId`。都从这里生成,保证格式一致。
 pub fn uuid_v4() -> String {
     let mut b = [0u8; 16];
     getrandom::getrandom(&mut b).expect("CSPRNG");

@@ -2,9 +2,8 @@
 //! 内存缓存(去抖异步落盘 `kiro_balance_cache.json`)。
 //!
 //! 分层:
-//! - [`client`]:上游 `getUsageLimits` 客户端。请求形态(GET、host `q.{region}.amazonaws.com`、
-//!   `origin=AI_EDITOR&resourceType=AGENTIC_REQUEST`、可选 `profileArn`、Bearer + 伪装头)为照
-//!   观测的 wire 事实;请求编排/响应解析/额度累加口径均为本项目自写。
+//! - [`client`]:上游额度查询(getUsageLimits)客户端,附令牌保鲜与鉴权失败重试。
+//!   主机、方法和参数随客户端身份不同,见该模块各分支处的说明。
 //! - [`model`]:上游响应的 serde 形状 + "限额/已用/剩余"的累加口径(基础额度 + 激活的 bonus
 //!   + 激活的 free trial)。
 //! - [`cache`]:`BalanceCache`(按凭据 id 键控,5 分钟 TTL,原子写 + 约 5s 去抖落盘,复用

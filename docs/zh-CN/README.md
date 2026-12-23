@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.23.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.1-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -61,6 +61,7 @@
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-12-24 | v0.23.1 - 🛠️ **修正管理面板的 Gemini 接入示例**。旧示例照抄会返回 404;现在地址只填到端口,接口版本单独指定为 `v1beta`。同时精简源码注释,其余行为不变。 |
 | 2026-12-12 | v0.23.0 - 🎯 **默认 Kiro CLI 版本更新到 3.10.2**。默认 `kiroCliVersion` `3.3.0` → `3.10.2`,其余行为不变。对话/模型列表/余额/联网搜索均已验证可用。CLI 端点仍为可选项,默认仍 ide-runtime。 |
 | 2026-12-12 | v0.22.0 - 🎯 **默认 Kiro IDE 版本更新到 1.7.25**。默认 `kiroVersion` `1.4.178` → `1.7.25`、内置 agent 运行时(KAS) `0.66.102-hotfix.1` → `0.66.164`,其余行为不变。对话/模型列表/余额/联网搜索均已验证可用。 |
 | 2026-11-15 | v0.21.0 - 🎯 **新增「IDE 新地址」端点并设为默认**。上游旧地址已停用,现改走新服务 `runtime`/`management.kiro.dev`;`upstreamEndpoint` 现为 `ide`(旧地址兜底)/`ide-runtime`(默认)/`cli`。对话/模型列表/余额/联网搜索均已验证可用;升级后未显式配置的部署自动从已停用的旧地址切到新服务。 |
@@ -247,7 +248,7 @@ kiro2api 内置令牌自愈机制：token 到期**自动内存刷新**（单飞�
 ```bash
 # 健康检查
 curl http://localhost:8080/health
-# {"service":"kiro2api","status":"ok","version":"0.21.0"}
+# {"service":"kiro2api","status":"ok","version":"0.23.1"}
 
 # 查看协议侧模型清单（固定短清单，不代表账号档位真的授权）
 curl http://localhost:8080/v1/models \

@@ -1,4 +1,4 @@
-/* kiro2api Admin UI v2 — section-logs.js
+/* kiro2api Admin UI v2 — sec-logs.js
    Renders the Live Logs section (<section id="sec-logs">).
 
    Registers K.sections.logs = { init, onShow, onHide } and exposes

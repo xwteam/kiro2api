@@ -1,4 +1,4 @@
-//! OpenAI ↔ 中枢转换自写;形状照 OpenAI 公开规范/中枢既有(`anthropic::types`)。
+//! OpenAI ↔ 中枢转换;形状照 OpenAI 公开规范/中枢既有(`anthropic::types`)。
 use super::types::{
     ChatCompletion, ChatCompletionRequest, ChatMessage, Choice, ContentPart, OpenAiContent,
     OpenAiUsage, RespMessage, ToolCall, ToolCallFunction,
@@ -19,8 +19,7 @@ fn random_hex_id() -> String {
 /// 推理档位 → 思考预算(token)。
 ///
 /// OpenAI 系协议只给一个档位名,而中枢/上游要的是一个具体上限(见 `kiro::convert` 里
-/// thinking 配置怎么变成 system 指令),故必须在这里定一组数。档位之间按量级拉开,
-/// 最高档也留在一轮回答能写完的范围内,不至于把预算全烧在思考上。
+/// thinking 配置怎么变成 system 指令),故必须在这里定一组数,随档位递增。
 fn effort_budget(effort: &str) -> Option<u32> {
     Some(match effort {
         "minimal" => 1024,
@@ -34,8 +33,7 @@ fn effort_budget(effort: &str) -> Option<u32> {
 /// OpenAI 系推理档位 → 中枢 thinking 配置。
 ///
 /// Chat Completions 的 `reasoning_effort` 与 Responses 的 `reasoning.effort` 是同一套取值,
-/// 故**两个入口共用这一份**:各写一份必然漂移,而"同一个 effort 在两个入口上开出不同的思考
-/// 深度"是使用者根本无从察觉的差异。
+/// 故**两个入口共用这一份**,免得同一个 effort 在两个入口上开出不同的思考深度。
 ///
 /// 缺省 / `none` / `off` → 不开思考(绝不无故给请求加指令)。认得出的档位按 [`effort_budget`]
 /// 给定额预算;认不出的档位(将来新增的档位名)按 `adaptive` 让模型自己决定深浅 ——
@@ -61,9 +59,8 @@ pub(crate) fn thinking_from_effort(effort: Option<&str>) -> Option<ThinkingConfi
 /// 在上游看到的是**同一个** conversationId。
 ///
 /// 为什么需要:上游的 conversationId 取自 `metadata.user_id` 里的 session UUID(见
-/// `kiro::convert`)。OpenAI / Gemini / Responses 三个入口此前恒传 None,于是同一场对话的
-/// 每一轮在上游看来都是一段全新会话 —— 既丢了会话连续性,"同一个账号每分钟开几十段全新
-/// 会话"这个形状本身也不正常。
+/// `kiro::convert`)。OpenAI / Gemini / Responses 三个入口的请求里没有这个字段,传 None 会让
+/// 同一场对话的每一轮都新生成一个,丢了会话连续性。
 ///
 /// 取材两处,一起做指纹:
 /// - `explicit`:协议自己的会话标识(OpenAI 的 `user`、Responses 的 `conversation` /
@@ -72,11 +69,9 @@ pub(crate) fn thinking_from_effort(effort: Option<&str>) -> Option<ThinkingConfi
 ///   是唯一一个所有协议都拿得到的稳定锚点。
 ///
 /// 两者一起用,才能既不把同一个用户的两场对话并成一段,也不把同一场对话拆成两段。
-/// 刻意接受的取舍:没有 `explicit` 且两场对话的开场白一字不差时会共用一个 id —— 这比
-/// "每个请求都是一段全新会话"离真实客户端的形态近得多。
+/// 刻意接受的取舍:没有 `explicit` 且两场对话的开场白一字不差时会共用一个 id。
 ///
-/// 三个协议共用这一份实现,不各抄一遍:本仓已经因为"同名私有实现遮蔽共享实现"栽过几次,
-/// 每次都是全仓 grep 看着已经统一、实际只落了一部分调用点。
+/// 三个协议共用这一份实现,不要各抄一遍。
 pub(crate) fn session_metadata(
     explicit: Option<&str>,
     messages: &[InMsg],
@@ -97,8 +92,7 @@ pub(crate) fn session_metadata(
 
 /// 把 `(会话标识, 对话开头)` 折成一个 UUID v4 写法的会话 id。
 ///
-/// 必须是标准 UUID 写法:中枢只认 8-4-4-4-12 的 session id(其余一律丢弃重新生成),
-/// 而 conversationId 出现在**每一个**上行请求里,形状不对就是个零成本、100% 命中的判别器。
+/// 必须是标准 UUID 写法:中枢只认 8-4-4-4-12 的 session id(其余一律丢弃重新生成)。
 /// 必须确定性:同一场对话的每一轮都得算出同一个值,否则等于没做。
 fn derive_session_uuid(explicit: &str, opening: &str) -> String {
     use sha2::Digest;
@@ -302,8 +296,7 @@ pub fn openai_to_hub(req: ChatCompletionRequest) -> MessagesRequest {
             continue;
         }
         if let Some(hub_msg) = convert_message(msg) {
-            // 只在角色相邻相同时合并;单条消息(happy path)原样入列,连 ContentIn::Text
-            // 都不块化,形状与改动前完全一致。
+            // 只在角色相邻相同时合并;其余消息原样入列,连 ContentIn::Text 都不块化。
             match messages.last_mut() {
                 Some(prev) if prev.role == hub_msg.role => merge_same_role(prev, hub_msg),
                 _ => messages.push(hub_msg),
@@ -330,8 +323,7 @@ pub fn openai_to_hub(req: ChatCompletionRequest) -> MessagesRequest {
     });
 
     MessagesRequest {
-        // `reasoning_effort` 是这个协议表达"要不要思考 / 思考多深"的唯一方式;此前恒传 None,
-        // 于是 OpenAI 入口**完全开不出** extended thinking(而 Anthropic 入口可以)。
+        // `reasoning_effort` 是这个协议表达"要不要思考 / 思考多深"的唯一方式。
         thinking: thinking_from_effort(req.reasoning_effort.as_deref()),
         // 会话标识:OpenAI 只有 `user` 这一个稳定标识,再与对话开头一起做指纹(见 session_metadata)。
         metadata: session_metadata(req.user.as_deref(), &messages),
@@ -349,6 +341,7 @@ pub fn openai_to_hub(req: ChatCompletionRequest) -> MessagesRequest {
 
 /// 把中枢 `stop_reason` 映射成 OpenAI `finish_reason`,流式复用。
 ///
+/// - `refusal`(上游拒答)→ `content_filter`
 /// - `tool_use` → `tool_calls`
 /// - `max_tokens` / `model_context_window_exceeded`(上游截断)→ `length`
 /// - 其余(含 `end_turn`)→ `stop`
@@ -371,7 +364,7 @@ pub fn hub_to_openai(resp: MessagesResponse, created: u64) -> ChatCompletion {
 
     for block in &resp.content {
         match block {
-            // OpenAI Chat Completions 没有思考块,思考内容并入正文——不丢弃。
+            // 非流式把思考内容并入正文——不丢弃(流式走 `reasoning_content`)。
             OutBlock::Text { text: t } | OutBlock::Thinking { thinking: t } => text.push_str(t),
             OutBlock::ToolUse { id, name, input } => {
                 let arguments = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string());

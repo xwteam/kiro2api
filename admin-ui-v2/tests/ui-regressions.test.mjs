@@ -2,18 +2,19 @@
  *
  *   node --test admin-ui-v2/tests/
  *
- * 每个用例都钉住一个真实修过的线上/可见故障,拿掉对应修复就会挂:
+ * 下列可见故障都修过,各有用例钉住:
  *   ① api.js:登录被拒绝(403)被当成"管理员密钥无效",把人踢出后台;
  *   ② 账号页:每行 RPM 恒为 0(列表接口根本不返回这个字段);
  *   ③ 账号页:自动查询期间点「查询信息」静默无响应;
  *   ③b 账号页:自动查询期间重载列表(导入/删号/刷新),在飞那轮既不作废也不重启,
- *       继续照旧快照跑完 —— 新导入的账号永远查不到「剩余」;
+ *       继续照旧快照跑完 —— 新导入的账号查不到「剩余」;
  *   ③c 账号页:离开再进来会开出并发的第二轮余额扇出(扇出必须严格串行);
- *   ④ 账号页:失败/限流日志的"详情"列永远是「—」;
+ *   ④ 账号页:失败/限流日志的"详情"列显示成「—」;
  *   ⑤ 账号页:清空昵称提示"已保存",实际后端根本没改;
  *   ⑥ API 管理:编辑保存失败也弹"API 密钥已保存";
  *   ⑦ 仪表盘 / 使用统计:统计接口挂了却印出 0.0000、$0.0000 冒充真实零流量;
- *   ⑧ 模型测试:只有主 API Key 时,发完第一条消息密钥下拉框被永久禁用。
+ *   ⑧ 模型测试:只有主 API Key 时,发完第一条消息密钥下拉框被锁死;
+ *   ⑨ 设置页:Gemini 接入示例照抄会 404(地址带了 /v1beta,又没指定接口版本)。
  *
  * 分区文件是浏览器里的 IIFE,这里用 `new Function` 把它们注入一套**迷你 DOM**。
  * 迷你 DOM 只实现被测路径用得上的那部分(树 / class / 属性 / dataset / 事件),
@@ -243,8 +244,8 @@ function apiError(status, message) {
 
 /* 假 K.api:记录每次调用、可按路径延迟/抛错;toast 全部留痕供断言。
  * 另外单独跟踪**余额请求**的同时在飞条数并留下峰值 maxInFlight —— 余额扇出必须
- * 严格串行,这个峰值是唯一能证明它没并发的观测点(列表/日用量之类的一次性请求
- * 不属于扇出,不计入)。 */
+ * 严格串行,用例靠这个峰值断言它没有并发(列表/日用量之类的一次性请求不属于扇出,
+ * 不计入)。 */
 function makeApi(handler, opts) {
   opts = opts || {};
   const stats = { calls: [], puts: [], posts: [], toasts: [], inFlight: 0, maxInFlight: 0 };
@@ -413,7 +414,7 @@ test('accounts: 每行 RPM 来自 /rpm 快照,而不是列表里根本不存在�
 });
 
 test('accounts: 自动查询期间点「查询信息」要真的顶掉它,而不是静默无视', async () => {
-  // 余额请求放慢,保证点击时自动那一轮还在跑(生产是上千个账号、好几分钟)。
+  // 余额请求放慢,保证点击时自动那一轮还在跑。
   const { api, dom, sections } = bootAccounts(accountsHandler(), {
     delay: (p) => (p.endsWith('/balance') ? 30 : 0)
   });
@@ -426,8 +427,7 @@ test('accounts: 自动查询期间点「查询信息」要真的顶掉它,而不
   assert.ok(btn, '工具栏里应当有「查询信息」按钮');
   fire(btn, 'click');
 
-  // 修复前:queryAllInfo 开头 `if (queryingInfo) return;` —— 按钮不禁用、不提示、
-  // 什么都不发生,用户只会以为按钮坏了。
+  // queryAllInfo 不能因为 queryingInfo 就静默返回:那样按钮不禁用、也没有提示。
   assert.equal(btn.disabled, true, '点击后按钮没有任何反馈(看起来像坏了)');
 
   // 手动这一轮跑完会弹一条汇总提示(自动那轮 toast=false,不会弹)。
@@ -437,12 +437,9 @@ test('accounts: 自动查询期间点「查询信息」要真的顶掉它,而不
 });
 
 test('accounts: 列表重载要顶掉在飞的余额扇出(新导入的账号必须查得到「剩余」)', async () => {
-  // 场景 = 生产上最常见的那一步:池子很大、进页面的自动查询要跑好几分钟,运维在这
-  // 期间做了一次批量导入/删号(或者只是点了「刷新」),列表换了一批账号。
-  //
-  // 修复前 autoQueryBalances 开头是 `if (queryingInfo) return;`(而且在 ++token
-  // 之前),重载既不作废也不重启在飞的那一轮 —— 它继续照着**重载前**的快照往下走:
-  // 新导入的账号一个都查不到、「剩余」永远是未设置,刚删掉的账号还在被请求余额。
+  // 场景:自动查询尚未结束时,列表因导入、删除或刷新发生变化。重载必须作废在飞的那一轮
+  // 并按新列表重开;否则它会照着**重载前**的快照往下走,新账号查不到,已删的账号还在被
+  // 请求余额。
   let roster = [1, 2, 3, 4, 5, 6, 7, 8];
   const { api, dom, sections } = bootAccounts((p) => {
     if (p === '/credentials') {
@@ -465,7 +462,7 @@ test('accounts: 列表重载要顶掉在飞的余额扇出(新导入的账号必
   assert.ok(reloadBtn, '工具栏里应当有「刷新」按钮');
   fire(reloadBtn, 'click');
 
-  // ① 新账号必须真的被查一遍(修复前:这两发请求一辈子不会出现)。
+  // ① 新账号必须真的被查一遍。
   assert.ok(
     await waitFor(() => {
       const after = balancePaths();
@@ -495,10 +492,8 @@ test('accounts: 列表重载要顶掉在飞的余额扇出(新导入的账号必
 });
 
 test('accounts: 离开再进来不能开出并发的第二轮扇出', async () => {
-  // 上一条修好"重载要顶掉在飞那轮"之后,自动查询改成了"等在飞那轮收工再开新一轮"。
-  // 这就要求 queryingInfo 必须诚实:onHide 若照旧顺手把它清零,手上那一发请求还没
-  // 落地就会被放行,第二轮当场开跑 —— 两轮同时打上游,正是扇出注释里那条"绝不成批
-  // 爆发"的硬约束不许发生的事。
+  // 自动查询要等在飞那轮收工才开新一轮,这依赖 queryingInfo 如实反映"还有一轮在跑":
+  // onHide 若顺手把它清零,手上那一发请求还没落地第二轮就会开跑,违反扇出的串行约束。
   const { api, sections } = bootAccounts(accountsHandler(), {
     delay: (p) => (p.endsWith('/balance') ? 40 : 0)
   });
@@ -678,6 +673,24 @@ test('settings: client identity form edits the saved (pending-restart) values, n
   assert.deepEqual(api._stats.puts[0], { path: '/config/client-identity', body: { kiroCliVersion: '3.4.0' } });
 });
 
+// Gemini SDK 会自己把「接口版本」拼进路径:地址里再带 /v1beta 会拼重,只给地址不给版本
+// 又会落到 SDK 默认的 /v1,两种都是 404。所以地址只到端口,版本单独指定。
+test('settings: Gemini 接入示例的地址只到端口,接口版本单独指定为 v1beta', () => {
+  const { host, sections } = boot('sec-settings.js', 'sec-settings', () => ({}));
+  sections.settings.init();
+  const card = host.querySelector('.int-card');
+  const pick = (label) => card.querySelectorAll('.seg-btn').find((b) => b.textContent === label).click();
+  const code = () => card.querySelector('code').textContent;
+
+  pick('Gemini');
+  pick('Python');
+  assert.ok(code().includes('http_options={"base_url": "http://test.local", "api_version": "v1beta"}'), code());
+  pick('Node.js');
+  assert.ok(code().includes('httpOptions: { baseUrl: "http://test.local", apiVersion: "v1beta" }'), code());
+  pick('cURL');
+  assert.ok(code().includes('"http://test.local/v1beta/models/'), code());
+});
+
 // ---------------------------------------------------------------- 模型测试 ----
 
 test('modeltest: 只配了主 API Key 时,发完一条消息密钥下拉框不能被锁死', async () => {
@@ -701,7 +714,6 @@ test('modeltest: 只配了主 API Key 时,发完一条消息密钥下拉框不�
   fire(host.querySelector('#mtSendBtn'), 'click');
   await settle(20);
 
-  // 修复前:setSending(false) 里 `on || !state.keys.length` → 没创建密钥就恒 true,
-  // 下拉框被永久禁用,整场会话都点不开。
+  // setSending(false) 若只看 state.keys.length,没创建密钥时下拉框会一直禁用。
   assert.equal(keySel.disabled, false, '发送结束后密钥下拉框被锁死了');
 });

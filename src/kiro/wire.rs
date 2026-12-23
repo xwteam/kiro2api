@@ -1,4 +1,4 @@
-//! Kiro 数据面请求体 DTO(照 Kiro 数据面契约 §2;文本 MVP,代码自写)。
+//! Kiro 数据面请求体 DTO(照 Kiro 数据面契约 §2;文本 MVP)。
 use serde::{Deserialize, Serialize};
 
 /// Kiro 数据面请求体顶层。
@@ -14,15 +14,14 @@ pub struct KiroRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationState {
-    /// 本轮代理续跑标识。真实客户端每个请求发一个新的 UUID;此前我们**根本不发这个字段**。
+    /// 本轮代理续跑标识,每个请求一个新的 UUID。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_continuation_id: Option<String>,
     pub agent_task_type: String,
     pub chat_trigger_type: String,
     pub current_message: CurrentMessage,
     /// 会话标识。**同一次会话内应当保持不变**,故优先取客户端 `metadata.user_id` 里的
-    /// session UUID;取不到才新生成。此前是每请求一个新的 32 位无连字符十六进制 ——
-    /// 既不是 UUID 形状,也让每个请求看起来都是一段全新对话。
+    /// session UUID;取不到才新生成。取值是带连字符的标准 UUID 写法。
     pub conversation_id: String,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub history: Vec<HistoryItem>,
@@ -47,7 +46,7 @@ pub struct UserInputMessage {
     pub images: Option<Vec<ImageBlock>>,
 }
 
-/// 用户输入消息上下文(照 Kiro 数据面契约/观测:工具定义 + 工具执行结果;均可缺省)。
+/// 用户输入消息上下文(照 Kiro 数据面契约:工具定义 + 工具执行结果;均可缺省)。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserInputMessageContext {
@@ -57,7 +56,7 @@ pub struct UserInputMessageContext {
     pub tool_results: Option<Vec<ToolResultWire>>,
 }
 
-/// 单个工具规格包装(照 Kiro 数据面契约/观测)。
+/// 单个工具规格包装(照 Kiro 数据面契约)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolSpec {
@@ -69,8 +68,8 @@ pub struct ToolSpec {
 #[serde(rename_all = "camelCase")]
 pub struct ToolSpecInner {
     pub name: String,
-    /// **恒为字符串,绝不为 null。** 此前是 `Option<String>`,客户端没给描述时会序列化成
-    /// `"description": null` —— 而真实客户端在这个位置永远是个字符串(没有就是空串)。
+    /// **恒为字符串,绝不为 null。** 不要改成 `Option<String>`:客户端没给描述时会序列化成
+    /// `"description": null`。
     pub description: String,
     pub input_schema: InputSchemaJson,
 }
@@ -82,7 +81,7 @@ pub struct InputSchemaJson {
     pub json: serde_json::Value,
 }
 
-/// 单条工具执行结果(照 Kiro 数据面契约/观测)。
+/// 单条工具执行结果(照 Kiro 数据面契约)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolResultWire {
@@ -100,7 +99,7 @@ pub struct ToolResultText {
     pub text: String,
 }
 
-/// 助手回复里的单个工具调用(照 Kiro 数据面契约/观测)。
+/// 助手回复里的单个工具调用(照 Kiro 数据面契约)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolUseWire {
@@ -109,7 +108,7 @@ pub struct ToolUseWire {
     pub input: serde_json::Value,
 }
 
-/// 图片内容块(照 Kiro 数据面契约/观测)。
+/// 图片内容块(照 Kiro 数据面契约)。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageBlock {
@@ -234,7 +233,7 @@ mod tests {
         );
     }
 
-    // --- 工具调用 / 图片 wire DTO(照 Kiro 数据面契约/观测)---
+    // --- 工具调用 / 图片 wire DTO(照 Kiro 数据面契约)---
 
     #[test]
     fn empty_user_input_message_context_serializes_to_empty_object() {

@@ -1,8 +1,7 @@
 /* kiro2api Admin UI v2 — sec-apikeys.js
    API Key management section (#sec-apikeys).
 
-   Visual structure is a vanilla-JS clean-room replica of the reference panel's
-   ApiKeysPanel (React): a service-connection card, five status stat cards,
+   Visual structure: a service-connection card, five status stat cards,
    a sort + search toolbar, and card-based key rows grouped into "绑定账号"
    (bound) and "全局策略" (global). Each key card shows serial (#NNN), name,
    status badge, bound-credential chips, masked key, created date, a
@@ -19,7 +18,7 @@
      DELETE /api/admin/api-keys/:id             -> delete
      DELETE /api/admin/api-keys/:id/usage        -> reset usage
 
-   The create dialog mirrors the reference panel exactly: 编号 (serial) field with
+   The create dialog: 编号 (serial) field with
    conflict check, a 限制方式 mode toggle (按日期 / 按额度), quick-duration
    chips + custom number + hours/days unit, or a metering-unit toggle
    (美元估算 / 真实 Credits) with quick-amount chips + custom, and a bound-
@@ -87,13 +86,13 @@
   function fmtCost4(n) { n = Number(n); return isFinite(n) ? n.toFixed(4) : '0.0000'; }
   function fmtCredits(n) { n = Number(n); return isFinite(n) ? n.toFixed(2) : '0.00'; }
   function fmtCredits4(n) { n = Number(n); return isFinite(n) ? n.toFixed(4) : '0.0000'; }
-  // detail dialog: locale-grouped token count (matches reference formatTokens)
+  // detail dialog: locale-grouped token count
   function formatTokens(n) { n = Number(n); return isFinite(n) ? Math.round(n).toLocaleString('zh-CN') : '0'; }
-  // detail dialog: $X.XXXX (matches reference formatCost)
+  // detail dialog: $X.XXXX
   function formatCost(n) { return '$' + fmtCost4(n); }
-  var CREDIT_RATE = 0.72; // 1 credit ≈ $0.72 (matches reference divisor)
+  var CREDIT_RATE = 0.72; // 仅在缺少真实 credits 时用来折算显示(1 credit ≈ $0.72)
 
-  // model → color class (matches reference getModelColor: opus/sonnet/haiku)
+  // model → color class (opus/sonnet/haiku)
   var MODEL_COLORS = { opus: 'model-opus', sonnet: 'model-sonnet', haiku: 'model-haiku' };
   function getModelColor(model) {
     var lower = String(model || '').toLowerCase();
@@ -120,7 +119,7 @@
     return k.slice(0, 7) + '…' + k.slice(-4);
   }
 
-  // the reference panel duration helpers ------------------------------------------
+  // duration helpers ------------------------------------------
   function toDays(value, unit) { return unit === 'hours' ? Number(value) / 24 : Number(value); }
   function formatDuration(days) {
     days = Number(days);
@@ -140,7 +139,7 @@
     { labelKey: 'keyForm.quick7d', value: 7, unit: 'days' }
   ];
 
-  // ---------- lucide icons (inline SVG, matching the reference panel's icon set) ----------
+  // ---------- lucide icons (inline SVG) ----------
   var LUCIDE = {
     key: '<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4"/><path d="m21 2-9.6 9.6"/><circle cx="7.5" cy="15.5" r="5.5"/>',
     copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
@@ -251,7 +250,7 @@
     });
   }
 
-  // segmented control: array of [key, label i18n key, isActive] with onSelect(key)
+  // segmented control: options = [{ key, labelKey, iconName? }], onSelect(key, wrap)
   function segmented(options, current, onSelect) {
     var wrap = el('div', 'seg-group');
     options.forEach(function (o) {
@@ -408,7 +407,7 @@
       renderStatGrid();
       renderList();
 
-      // best-effort accounts + balances for chip labels (non-blocking)
+      // best-effort accounts for chip labels (non-blocking)
       loadAccountsForBind();
     }).catch(function (e) {
       api.toast(e.message || t('common.error'), 'error');
@@ -438,7 +437,7 @@
     return '#' + id;
   }
 
-  // ---------- key status (mirrors the reference panel getKeyStatus) ----------
+  // ---------- key status ----------
   function getKeyStatus(k) {
     if (k.enabled === false) return 'disabled';
     if (k.expiresAt && new Date(k.expiresAt) <= new Date()) return 'expired';
@@ -765,7 +764,7 @@
   }
 
   // ---------- per-key detail (usage summary + by-model + request log) ----------
-  // 1:1 layout of the reference ApiKeyDetailPage: five summary cards, by-model
+  // Layout: five summary cards, by-model
   // cards (model name color-coded), and a paged 请求日志 table.
   var DETAIL_PAGE_SIZE = 50;
   function showDetail(k) {
@@ -946,7 +945,7 @@
     return line;
   }
 
-  // ---------- create / edit dialog (the reference panel replica) ----------
+  // ---------- create / edit dialog ----------
   function openKeyForm(k) {
     var editing = !!k;
 
@@ -965,8 +964,7 @@
         mode = 'date'; spendingLimit = 50; limitUnit = 'usd';
         if (k.durationDays != null && k.durationDays < 1) { duration = Math.round(k.durationDays * 24 * 100) / 100; durationUnit = 'hours'; }
         // durationDays 为 null = 永不过期,表单里对应 duration === null(「永不过期」按钮高亮)。
-        // 曾回落成 1:打开一把永不过期的 key,表单预填「1 天」、按钮不高亮,用户没察觉就保存,
-        // 这个错误显示当场变成真值 —— 永不过期的 key 被静默改成「首次使用后 1 天到期」。
+        // 不能回落成 1:用户没察觉就保存,永不过期的 key 会被改成「首次使用后 1 天到期」。
         else { duration = k.durationDays != null ? k.durationDays : null; durationUnit = 'days'; }
       }
     } else {
@@ -1212,10 +1210,8 @@
         }
         loadKeys();
       }).catch(function (e) {
-        // 失败提示必须用「保存失败」——老写法在编辑分支里复用了成功文案 t('key.saved'),
-        // PUT 失败也会弹「API 密钥已保存: <错误>」,而失败路径又不会 loadKeys(),
-        // 卡片还显示旧值,看起来跟"保存成功但没改动"一模一样。改额度上限时这等于
-        // 让运维以为新的花费上限已经生效,实际还是老的 → 真金白银超支。
+        // 失败提示必须用「保存失败」,不能复用成功文案 key.saved:否则改额度上限失败时,
+        // 会让运维以为新的花费上限已经生效。
         api.toast((editing ? t('keyForm.saveFailed') : t('keyForm.createFailed')) + ': ' + (e.message || t('common.error')), 'error');
         save.disabled = false;
       });

@@ -32,7 +32,7 @@ pub struct ApiKey {
     pub id: u32,
     /// "sk-<hex>" 形式的密钥明文。
     pub key: String,
-    /// 用户可见标签(常为数字流水号)。
+    /// 用户可见标签。
     pub name: String,
     /// 运行期启用/停用开关。
     #[serde(default = "default_enabled")]
@@ -54,7 +54,8 @@ pub struct ApiKey {
     /// 首次使用时刻(UTC);None = 尚未激活(pending)。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activated_at: Option<DateTime<Utc>>,
-    /// 绑定的凭据 id 列表;Some 时该 key 仅可用这些账号(池过滤为后续阶段)。
+    /// 绑定的凭据 id 列表;非空时该 key 仅可用这些账号(鉴权闸下传白名单,选号层执行),
+    /// `None` 与空列表都表示不受限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bound_credential_ids: Option<Vec<u64>>,
 }
@@ -109,9 +110,8 @@ const MAX_DURATION_DAYS: f64 = 3_650_000.0;
 /// 把任意 f64 时长收敛到安全范围:NaN → 0(立即过期,失败方向取"更严"而非"无限期可用"),
 /// 其余按 ±[`MAX_DURATION_DAYS`] 截断(±Inf 也在此被截断)。
 ///
-/// 为什么必须有:`CreateApiKeyRequest.duration_days` 是裸 `Option<f64>`,从 HTTP body 一路
-/// 原样存进 `ApiKey`,中间没有任何范围校验。管理员误填 `1000000000`(或 JSON 里的 `1e999`
-/// 解析出的 Inf)本身不报错,坏账要到**该 key 第一次被使用**时才爆。
+/// 为什么必须有:`CreateApiKeyRequest.duration_days` 是裸 `Option<f64>`,HTTP 层不做范围校验。
+/// 不收敛的话,误填 `1000000000` 入库时不报错,要到**该 key 第一次被使用**、换算过期时刻时才越界。
 fn sanitize_duration_days(days: f64) -> f64 {
     if days.is_nan() {
         return 0.0;
@@ -207,10 +207,10 @@ pub struct SpendReservation {
 /// 预留清理阈值:释放后残额 <= 此值即从 map 移除该项。
 ///
 /// 单个 `f64::EPSILON`(≈2.22e-16)对“多次 est 累加/相减”的浮点残渣过紧:
-/// 连续 reserve/release 若干个 `est = 1.0/0.72` 这类无法精确表示的量后,残额可能停在
-/// 1e-16 ~ 1e-12 量级(既非精确 0、也可能落在 EPSILON 之上),用 EPSILON 判零会漏清、
-/// 令 map 残留近零僵尸项无限累积。取一个远大于典型残渣、又远小于任何真实 est 的小阈值,
-/// 使“已全部释放”稳定判为归零并移除;真实在途预留(est 量级 ≥ ~1)绝不会被误清。
+/// 连续 reserve/release 若干个无法用 f64 精确表示的 est 后,残额可能既非精确 0、
+/// 又落在 EPSILON 之上,用 EPSILON 判零会漏清、让 map 残留近零僵尸项。
+/// 本值须远大于浮点残渣、又远小于单次预留额(见 `server::auth::est_cost_in_unit`),
+/// 使“已全部释放”稳定判为归零并移除,而真实在途预留不被误清。
 /// 负残额(减多了的浮点抖动)天然 <= 阈值,一并按归零移除。
 const RESERVATION_CLEANUP_EPSILON: f64 = 1e-9;
 
@@ -271,7 +271,7 @@ impl ApiKeyStore {
     }
 
     /// 校验明文 key:命中后按 启用 + 过期(注入 now)裁决。不检查消费上限
-    /// (上限求和依赖 stats 层,由 relay/handler 另行处理)。
+    /// (上限求和依赖 stats 层,由鉴权闸 `server::auth::require_api_key` 处理)。
     ///
     /// 比较走常量时间(与全局 key 同规约),且**遍历全部候选**不在命中处提前退出:
     /// 否则耗时会随"命中的是第几条 key"/"与某条 key 前多少字节相同"变化,
@@ -436,7 +436,7 @@ impl ApiKeyStore {
         Some(changed)
     }
 
-    /// 停用指定 key(消费上限触发时用)。返回是否改动(已停用/不存在返回 false)。
+    /// 停用指定 key。返回是否改动(已停用/不存在返回 false)。
     pub fn disable(&self, id: u32) -> bool {
         let changed = {
             let mut guard = self.keys.write();
@@ -532,25 +532,23 @@ pub fn api_keys_path_from(credentials_path: &str) -> PathBuf {
 }
 
 /// 逐条抢救坏文件时,最多逐条打印多少条坏 key 的明细(其余只计入总数)。
-/// 上限的理由与凭据池同:线上 api_keys.json 有上千条客户 key,整体格式走样时不能让启动日志
-/// 被刷爆(日志同时进实时日志面板的环形缓冲,刷爆等于把别的线索一起冲掉)。
+/// 上限的理由与凭据池同:key 多而整体格式走样时,不能让启动日志被刷爆
+/// (日志同时进实时日志面板的环形缓冲,刷爆等于把别的线索一起冲掉)。
 const MAX_BAD_APIKEY_LOGS: usize = 20;
 
 /// 载入落盘的 key 列表——**解析失败绝不静默当空 store**。返回 `(可用 key, next_id 下界)`。
 ///
-/// 为什么不能再写 `read_json(..).ok().flatten()`:那会把「解析失败」和「文件根本不存在」
-/// 折叠成同一个 `None`。线上这份 api_keys.json 装着全部客户 key,而 serde 是整份文件
-/// all-or-nothing —— 任何**一条** key 写坏(`created_at` 不是 RFC3339、缺 `key` 字段、
-/// 手工编辑多一个逗号、文件被截断)都会让整份文件解析失败。旧写法的后果是:进程带着 0 个 key
-/// 启动、日志里一个字都没有,全部客户当场 401、管理面 API-KEY 页空空如也;运营者只能猜
-/// 「那就重新发一个 key」——这一下 `create` 置脏,5s 去抖刷盘就把内存里仅有的那条新 key
-/// 整份原子覆写上去,原本还能人工修好的上千条客户 key 当场蒸发且不可逆。
+/// 不能写 `read_json(..).ok().flatten()`:那会把「解析失败」和「文件根本不存在」折叠成同一个
+/// `None`。serde 是整份文件 all-or-nothing —— 任何**一条** key 写坏(`created_at` 不是 RFC3339、
+/// 缺 `key` 字段、手工编辑多一个逗号、文件被截断)都会让整份文件解析失败。若静默当空 store
+/// 启动,全部 key 都会 401 且日志无提示;此后任何一次写入(如新建 key)都会让去抖刷盘用内存里的
+/// 残缺内容整份覆写,原本还能人工修好的 key 就丢了。
 ///
 /// 故这里与 `server::load_credentials_resilient` / `stats::usage` 同规格做三件事:
 /// 1. **原样备份**(复制而非改名):存成 `{path}.corrupt.{unix秒}.{序号}`,原文件留在原处供人工
 ///    修复,备份档任凭后续任何原子写都覆不掉;
 /// 2. **逐条抢救**:文件本体还是 JSON(新版对象 / 旧版裸数组)时按条反序列化,坏条目跳过、
-///    好 key 照常入库 —— 1 条坏 key 不再拖垮另外 999 条,客户继续能用;整份文件连 JSON 都不是
+///    好 key 照常入库 —— 一条坏 key 不再拖垮其余 key,客户继续能用;整份文件连 JSON 都不是
 ///    (多打一个逗号 / 写盘中途被截断)时再退一步,按原始字节切片抢救(见 `salvage_from_raw_bytes`);
 /// 3. **大声报错**并抬高 `next_id` 下界:坏条目进不了内存,但它占用过的 id 仍要计入下界,
 ///    否则新建 key 会复用该 id、直接继承前任的用量明细与累计消费(跨客户串账,见 `create` 注释)。
@@ -689,10 +687,10 @@ fn salvage_api_keys(raw: &[u8]) -> SalvagedKeys {
 /// 并把幸存字节里出现过的 `next_id` / `id` 数值统统计入 `next_id` 下界。
 ///
 /// 为什么非做不可:这两种坏法里 key 明文和 id 都还原封不动地躺在文件里,断的只是外层语法。
-/// 早先「解析不出就整体放弃」的做法会让 `next_id` 一路退回 1,而用量账本是**另一份文件、
-/// 不会跟着一起坏**。于是管理员补发的第一条 key 拿到 1 号,当场继承原 1 号客户幸存在账本里
-/// 的调用明细(IP/模型/费用跨用户泄露)与累计消费(可能一上来就撞上限 402)——正是 `create`
-/// 注释里写死的那条硬约束被破。顺带把完整条目捞回来,客户也不必集体 401 等人工修文件。
+/// 解析不出就整体放弃的话,`next_id` 会退回 1,而用量账本是**另一份文件、不会跟着一起坏**:
+/// 新建的第一条 key 拿到 1 号,就会继承原 1 号 key 留在账本里的调用明细(IP/模型/费用跨用户
+/// 泄露)与累计消费(可能一上来就撞上限 402),违反 `create` 注释里的硬约束。
+/// 顺带把完整条目捞回来,这些 key 不必等人工修文件就能继续鉴权。
 ///
 /// 取舍是**宁可高估不可低估**:扫描是纯文本匹配,理论上某条 key 的 name 里塞一段形如
 /// `"id": 999` 的文本会把下界抬高。抬高只是白白跳过几个号,而低估就是跨客户串账。
@@ -787,7 +785,7 @@ fn innermost_json_objects(text: &str) -> Vec<&str> {
             b'"' => in_string = true,
             b'{' => stack.push((i, false)),
             b'}' => {
-                // 多出来的右括号(残文件里常见)无处配对,直接忽略。
+                // 多出来的右括号无处配对,直接忽略。
                 if let Some((start, has_child)) = stack.pop() {
                     if !has_child {
                         // `{` 与 `}` 都是 ASCII,切片两端必落在字符边界上。
@@ -929,8 +927,8 @@ fn ct_eq_key(a: &str, b: &str) -> bool {
     a.ct_eq(b).into()
 }
 
-/// 生成 "sk-" 前缀 + 128-bit 随机(hex)明文 key。getrandom 失败极罕见,回退时
-/// panic 优于产出弱随机 key。
+/// 生成 "sk-" 前缀 + 128-bit 随机(hex)明文 key。getrandom 失败时直接 panic,
+/// 优于产出弱随机 key。
 fn generate_api_key() -> String {
     let mut buf = [0u8; 16];
     getrandom::getrandom(&mut buf).expect("getrandom failed generating api key");
@@ -1452,11 +1450,8 @@ mod tests {
         v
     }
 
-    /// 回归:一条 key 写坏不得让整份 api_keys.json 被静默当成空 store。
-    ///
-    /// 修复前 `read_json(..).ok().flatten()` 把解析错误和"文件不存在"折叠成同一个 None:
-    /// 全部客户当场 401、日志里一个字都没有,管理员随手新建一个 key 就会让 5s 刷盘把这份
-    /// 仍可人工挽救的文件整份覆写掉。
+    /// 回归:一条 key 写坏不得让整份 api_keys.json 被静默当成空 store
+    /// (后果见 [`load_keys_resilient`])。
     #[test]
     fn corrupt_entry_is_salvaged_backed_up_and_does_not_recycle_ids() {
         let dir = unique_temp_dir("salvage");
@@ -1511,8 +1506,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 回归:被截断/手工写坏语法的文件同样要备份 + 报错,而不是静默空载入。
-    /// 此时逐条抢救无能为力(连 JSON 都不是),备份档就是唯一的挽救手段。
+    /// 回归:被截断的文件同样要备份 + 报错,而不是静默空载入。本例唯一的条目没写完,
+    /// 按原始字节也抢救不出 key,只能靠原文件与备份档人工修复。
     #[test]
     fn truncated_file_is_backed_up_and_left_in_place() {
         let dir = unique_temp_dir("truncated");
@@ -1752,7 +1747,7 @@ mod tests {
 
     /// 回归:离谱的 `durationDays` 不得让惰性激活 panic。
     ///
-    /// 修复前 `now + Duration::milliseconds((days*86_400_000.0).round() as i64)` 在
+    /// 不收敛的话,`now + Duration::milliseconds((days*86_400_000.0).round() as i64)` 在
     /// `|days| > ~9.5e7` 时溢出,chrono 的 Add 实现内部 expect 直接 panic;而该路径是
     /// `auth::require_api_key` 每个 key 首次使用都会走的鉴权热路径
     /// (→ `ApiKeyStore::activate_key` → `ApiKey::activate`),panic 即 500/断连。

@@ -1,6 +1,6 @@
 //! sso_token 登录:用一个已有 SSO bearer,程序化走完设备批准链换取 CodeWhisperer 凭据。
 //! 注册/设备授权/换 token 复用 AWS SSO-OIDC 公开流程(见 `builderid`);中间的 portal 批准
-//! 四步端点系照观测 portal.sso 流量自行设计的最小实现(非公开 API)。
+//! 分四步,这里只做最小实现。
 use super::{LoginError, MintedCredential, builderid};
 
 /// 批量导入上限(自设)。
@@ -24,7 +24,7 @@ pub async fn redeem(
     // 1) 注册 + 发起设备授权(公开 SSO-OIDC 流程,复用 builderid::start)。
     let pending = builderid::start(client, oidc).await?;
 
-    // 2) 携带 bearer 程序化批准(自设四步,见 approve_with_bearer)。
+    // 2) 携带 bearer 程序化批准(四步,见 approve_with_bearer)。
     approve_with_bearer(client, portal, bearer, &pending.user_code).await?;
 
     // 3) 批准后换 token(设备码授权,公开流程,复用 builderid::poll)。
@@ -32,8 +32,8 @@ pub async fn redeem(
 }
 
 /// 批准落地到设备码可换 token 之间有传播延迟:`authorization_pending`/`slow_down` 与瞬态
-/// 故障都要退避重试,只有终态(过期/拒绝/明确上游错误)才立刻返回。只轮询一次会让批量
-/// 导入随机少掉几个账号(重导一次又能成功)。
+/// 故障都要退避重试,只有终态(过期/拒绝/明确上游错误)才立刻返回。只轮询一次会把
+/// 还没就绪的账号误判成失败。
 async fn poll_until_minted(
     client: &reqwest::Client,
     oidc: &str,
@@ -66,7 +66,7 @@ async fn poll_until_minted(
     Err(last)
 }
 
-/// 携带 bearer 走完 portal 的四步设备批准(照观测自行设计):
+/// 携带 bearer 走完 portal 的四步设备批准:
 /// 确认身份 → 建设备会话 → 接受 userCode → 关联 token。
 async fn approve_with_bearer(
     client: &reqwest::Client,
@@ -74,9 +74,7 @@ async fn approve_with_bearer(
     bearer: &str,
     user_code: &str,
 ) -> Result<(), LoginError> {
-    // 四步共用**同一份**浏览器形态的头(含 Referer/Origin/UA)。portal 只见得到浏览器,
-    // 而且同一个页面里的连续同源 XHR 不会时有时无地带 Referer —— 此前四步里只有第三步带,
-    // 其余三步连 User-Agent 都没有。
+    // 四步共用**同一份**浏览器形态的头(含 Referer/Origin/UA),每一步都要带齐。
     let mut headers = reqwest::header::HeaderMap::new();
     super::apply_portal_headers(&mut headers, &super::login_impersonation(), portal);
     let auth = |req: reqwest::RequestBuilder| req.headers(headers.clone()).bearer_auth(bearer);
@@ -198,7 +196,7 @@ mod tests {
             .await;
     }
 
-    /// portal 自动批准链(端点为观测所得):`failing` 命中的那一步回 `status`,其余回 200。
+    /// portal 自动批准链:`failing` 命中的那一步回 `status`,其余回 200。
     async fn mount_portal_approval(s: &MockServer, failing: Option<(&str, u16)>) {
         for (m, p) in APPROVE_STEPS {
             let code = match failing {
@@ -248,11 +246,8 @@ mod tests {
 
     /// portal 批准链的四步必须**头一致、且都带 User-Agent**。
     ///
-    /// 回归:这条链是我们自有的功能(登录/刷新那两条已在 v0.16.0 补齐,portal 是**第三条
-    /// 路径**,当时漏了)。它此前一个 header 都不设 —— reqwest 不配就连 `User-Agent` 都
-    /// 不发。四个打向 AWS portal 主机的请求,零 UA,而且四步里只有第三步带 `Referer`:
-    /// 浏览器对同一个页面发出的同源 XHR 不会时有时无地带 Referer。这两件事都是自动化的
-    /// 形状,不是浏览器的形状,而且发生在账号刚被创建、上游最会看指纹的时刻。
+    /// reqwest 不显式配置就不发 `User-Agent`,而 `Origin`、`Referer` 也要每一步都带,
+    /// 故四步共用一份头,在这里逐步核对。
     #[tokio::test]
     async fn portal_approval_steps_share_one_browser_shaped_header_set() {
         let s = mock_full_chain().await;
@@ -279,14 +274,14 @@ mod tests {
             let ua = r
                 .headers
                 .get("user-agent")
-                .unwrap_or_else(|| panic!("{p}: 一个打向 portal 的请求不能不带 User-Agent"))
+                .unwrap_or_else(|| panic!("{p}: 缺 User-Agent"))
                 .to_str()
                 .unwrap();
             assert!(
                 ua.contains("Mozilla/5.0"),
-                "{p}: portal 只见得到浏览器: {ua}"
+                "{p}: portal 请求的 UA 应为浏览器形态: {ua}"
             );
-            // 同源 XHR:Origin 与 Referer 每一步都在,不能时有时无。
+            // Origin 与 Referer 每一步都必须在。
             assert!(r.headers.contains_key("referer"), "{p}: 缺 Referer");
             assert!(r.headers.contains_key("origin"), "{p}: 缺 Origin");
             assert!(r.headers.contains_key("accept"), "{p}: 缺 Accept");
@@ -299,7 +294,7 @@ mod tests {
             );
         }
 
-        // 四步的 UA 必须**是同一个**(同一个页面里的连续 XHR)。
+        // 四步的 UA 必须**是同一个**。
         let uas: std::collections::BTreeSet<_> = portal
             .iter()
             .map(|r| r.headers["user-agent"].to_str().unwrap())
@@ -309,9 +304,8 @@ mod tests {
 
     /// portal 那四步的浏览器 UA 必须跟着**进程级**配置的操作系统走。
     ///
-    /// 回归:登录流的伪装身份曾经取编译期默认值。于是把 `systemVersion` 配成 macOS 的部署,
-    /// sso-oidc 那条链照配置报 macOS,portal 这条链却仍按编译期默认的 Windows 报 —— 同一次
-    /// 登录里两台主机看到同一个人来自两个操作系统,这比整条链都用默认值更显眼。
+    /// 取编译期默认值的话,把 `systemVersion` 配成 macOS 的部署会在 portal 这条链上仍报 Windows,
+    /// 与照配置报 macOS 的 sso-oidc 那条链不一致。
     #[tokio::test]
     async fn portal_browser_ua_follows_the_process_level_os() {
         let effective = crate::kiro::login::install_test_process_config();
@@ -379,7 +373,7 @@ mod tests {
 
     #[tokio::test]
     async fn redeem_retries_pending_until_token_ready() {
-        // 批准落地到设备码可换 token 有传播延迟:只轮询一次会让批量导入随机少几个账号。
+        // 批准落地到设备码可换 token 有传播延迟:只轮询一次会把还没就绪的账号误判成失败。
         let s = MockServer::start().await;
         mount_oidc_start(&s, 0).await;
         mount_portal_approval(&s, None).await;

@@ -1,9 +1,8 @@
-//! Anthropic ⇄ Kiro 转换器(转换逻辑自写;Kiro 形状照观测的数据面契约)。
+//! Anthropic ⇄ Kiro 转换器(Kiro 形状照数据面契约)。
 //!
 //! 覆盖范围:`/v1/messages` 请求体 → Kiro `KiroRequest`(含 `tool_result` /
 //! `tool_use`(历史)/ `image` 内容块,以及工具规格 `tools`→`spectask`);
-//! Kiro 事件流帧(已解码为 [`Message`])→ Anthropic `MessagesResponse`(响应侧
-//! `tool_use` 块见后续任务)。
+//! Kiro 事件流帧(已解码为 [`Message`])→ Anthropic `MessagesResponse`。
 //!
 //! 上游在 200 事件流里下发的错误(非截断类 exception 帧)不进响应体,而是经
 //! [`extract_exception`] / [`exception_status`] 交给协议层转成对外错误状态码。
@@ -47,11 +46,10 @@ impl fmt::Display for ConvertError {
 
 impl std::error::Error for ConvertError {}
 
-/// 生成一个随机十六进制 id(16 字节 CSPRNG),用于 conversationId / 响应 id。
 /// 由 `thinking` 配置生成上游认的指令前缀。
 ///
-/// 上游不认 Anthropic 的 `thinking` 字段,它认的是**写在 system 文本最前面的标签**
-/// (照观测)。`enabled` 带预算上限,`adaptive` 让模型自行决定深浅。
+/// 上游不认 Anthropic 的 `thinking` 字段,它认的是**写在 system 文本最前面的标签**。
+/// `enabled` 带预算上限,`adaptive` 让模型自行决定深浅。
 /// 未开启 thinking 时返回 None —— 绝不无故给 system 加东西。
 fn thinking_directive(req: &MessagesRequest) -> Option<String> {
     let t = req.thinking.as_ref()?;
@@ -67,12 +65,8 @@ fn thinking_directive(req: &MessagesRequest) -> Option<String> {
 
 /// 定出本次请求的 `conversationId`。
 ///
-/// 优先从客户端 `metadata.user_id` 里提取 session UUID —— 真实客户端(Claude Code)会把
-/// 会话标识放在那里,于是**同一次会话的多个请求共用同一个 conversationId**,这正是真实
-/// 客户端的形态。取不到才新生成一个 UUID。
-///
-/// 此前这里是 `random_hex_id()`:每请求一个新的 32 位无连字符十六进制。两处都不对——
-/// 形状不是 UUID,而且每个请求在上游看来都是一段全新的对话。
+/// 优先从客户端 `metadata.user_id` 里提取 session UUID —— Claude Code 会把会话标识放在
+/// 那里,于是**同一次会话的多个请求共用同一个 conversationId**。取不到才新生成一个 UUID。
 fn conversation_id_for(req: &MessagesRequest) -> String {
     req.metadata
         .as_ref()
@@ -83,7 +77,7 @@ fn conversation_id_for(req: &MessagesRequest) -> String {
 
 /// 从 `metadata.user_id` 里抠出 session UUID。
 ///
-/// 两种形态都认(照真实客户端观测):
+/// 两种形态都认:
 /// - JSON 串,含 `session_id` 键;
 /// - 任意串里出现 `session_<uuid>` 片段。
 ///
@@ -198,8 +192,7 @@ fn non_empty_content(text: String) -> String {
 /// 协议里的内置工具(`web_search` / `local_shell` …)由 OpenAI 服务端自己执行、中枢没有
 /// 等价物,故转换时丢弃;若客户端这一轮**只带了内置工具**,`tools` 就成了空数组。
 ///
-/// 于是请求变成「有工具调用、没有工具定义」—— 一个我们自己造出来的畸形请求,上游必拒。
-/// 实测就是 codex 的 502:带工具历史 + 仅内置工具 → 502,同样历史带一个函数工具 → 200。
+/// 于是请求变成「有工具调用、没有工具定义」的畸形请求,会被上游拒掉。
 fn tool_names_in_history(messages: &[InMsg]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
@@ -220,8 +213,7 @@ fn tool_names_in_history(messages: &[InMsg]) -> Vec<String> {
 /// 为历史里出现过、但当前 `tools` 里没有的工具补一份最小规格。
 ///
 /// 补的是**模型自己调用过**的工具,补上定义只是让请求自洽;不补则整个请求被上游拒掉、
-/// 那一轮对话彻底失败。schema 给空对象:我们无从知道原始定义(客户端这轮没送),
-/// 而上游只要求 `toolConfig` 存在且形状合法,不校验它与历史调用的参数是否吻合。
+/// 那一轮对话彻底失败。schema 给空对象:客户端这轮没送原始定义,无从得知。
 fn tool_specs_with_history_fallback(
     tools: &[ToolDef],
     messages: &[InMsg],
@@ -247,12 +239,12 @@ fn tool_specs_with_history_fallback(
 
 /// 按字符类别加权估算 token 数。
 ///
-/// 全局 `字符数 / 4` 对中文严重低估:CJK 大约 **1.5 字/token**,而英文才 4 字符/token ——
-/// 一段纯中文按 /4 算,估出来只有真实值的三分之一强。这个偏差直接落到用量统计与按 USD
-/// 设的限额上:同样的钱,中文用户能超支两三倍而限额毫无察觉。
+/// 权重:CJK 字符(见 [`is_cjk_char`])按 2/3 token 每字,其余字符按 1/4。全局 `字符数 / 4`
+/// 会低估中文,偏差会落到用量统计与按 USD 设的限额上。
 ///
-/// 权重:CJK 统一表意文字按 2/3 token 每字,其余按 1/4。全项目**只有这一处**口径,
-/// 输入估算、输出估算、`/v1/messages/count_tokens` 三条路都走它 —— 各写一套必然各说各话。
+/// 用在记账上:四个协议的输入估算、非流式响应与 Anthropic 流式的输出估算。两处不走它:
+/// `/v1/messages/count_tokens` 对外保持 `字符数 / 4` 口径;OpenAI / Gemini / Responses 的
+/// 流式输出估算用各自 handler 里的 `CHARS_PER_TOKEN`。
 pub fn estimate_tokens(text: &str) -> usize {
     let (cjk, other) = text.chars().fold((0usize, 0usize), |(c, o), ch| {
         if is_cjk_char(ch) {
@@ -267,8 +259,7 @@ pub fn estimate_tokens(text: &str) -> usize {
 
 /// 是否 CJK 字符(统一表意文字 + 扩展 A + 兼容表意 + 假名 + 谚文)。
 ///
-/// 这些书写系统的分词密度都远高于拉丁文,按同一档加权即可 —— 再细分收益很小,
-/// 而估算本来就只是估算。
+/// 这些书写系统按同一档加权,不再细分:这里本来就只是估算。
 pub fn is_cjk_char(c: char) -> bool {
     matches!(c as u32,
         0x3040..=0x30FF   // 平假名 / 片假名
@@ -279,13 +270,13 @@ pub fn is_cjk_char(c: char) -> bool {
     )
 }
 
-/// 工具名长度上限(照观测的上游约束)。
+/// 工具名长度上限(上游约束)。
 const TOOL_NAME_MAX_LEN: usize = 63;
 
 /// 工具描述长度上限。超长描述会把请求体撑大,且上游有自己的上限;这里先行安全截断。
 const TOOL_DESC_MAX_CHARS: usize = 10_000;
 
-/// 超长工具名 → 确定性短名:`前缀 + "_" + 8 位 sha256`,总长恰好 63。
+/// 超长工具名 → 确定性短名:`前缀 + "_" + 8 位 sha256`,总长不超过 63 个字符。
 ///
 /// 必须**确定性**:同一个工具名在每次请求里都要缩成同一个短名,否则模型在多轮之间看到的
 /// 工具会变来变去。按字符边界截前缀,避免把多字节字符切一半。
@@ -398,7 +389,7 @@ fn normalize_schema_dialect(schema: &serde_json::Value) -> serde_json::Value {
     Value::Object(out)
 }
 
-/// 上游一定收得下的最小合法 schema(客户端压根没给出对象时的兜底)。
+/// 最小合法 schema(客户端压根没给出对象时的兜底)。
 fn fallback_object_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
@@ -408,7 +399,7 @@ fn fallback_object_schema() -> serde_json::Value {
     })
 }
 
-/// 把工具的 JSON Schema 规范成上游一定收得下的形状。
+/// 把工具的 JSON Schema 规范成上游能接受的形状。
 ///
 /// 客户端给的 schema 千奇百怪:`type` 缺失或不是字符串、`properties` 是 null、
 /// `required` 是 null 或混进了非字符串、`additionalProperties` 给了个数字、类型写成
@@ -463,9 +454,8 @@ fn map_tools(
         .iter()
         .map(|t| {
             // 描述**不能是空串**:上游对空描述回 `Invalid tool use format` /
-            // `REQUEST_BODY_INVALID`,拒掉的是整条请求(线上实测:同一个工具带描述 200、
-            // 去掉描述 400)。客户端没给时用工具名兜底 —— 非空、且是此处能给出的最有信息量
-            // 的值,不会误导模型。
+            // `REQUEST_BODY_INVALID`,拒掉的是整条请求。客户端没给时用工具名兜底 —— 非空、
+            // 且是此处能给出的最有信息量的值,不会误导模型。
             let desc = t.description.clone().unwrap_or_default();
             let desc = if desc.trim().is_empty() {
                 t.name.clone()
@@ -489,7 +479,7 @@ fn map_tools(
         .collect()
 }
 
-/// 把 `tool_result` 块的 `content`(字符串或内容块数组)拍平成纯文本(照观测)。
+/// 把 `tool_result` 块的 `content`(字符串或内容块数组)拍平成纯文本。
 ///
 /// 数组元素的处理:带 `text` 的块取其文本;裸字符串取自身;图片块在此跳过——
 /// 图片另走 [`message_images`] 提到消息级 `images`(Kiro 的 `toolResults.content`
@@ -571,9 +561,8 @@ fn message_tool_uses(
                 tool_use_id: id.clone(),
                 // **历史里的工具名也要走同一套缩短**。
                 //
-                // 此前只有 `tools` 列表里的名字被缩短,history 里的 `toolUses` 发的还是原名 ——
-                // 于是上游看到"声明的工具叫短名、历史里调用的却是另一个名字",两者对不上。
-                // 缩短是确定性的,所以同一个名字在两处必然缩成同一个短名。
+                // 只缩短 `tools` 列表的话,上游会看到"声明的工具叫短名、历史里调用的却是另一个
+                // 名字",两者对不上。缩短是确定性的,同一个名字在两处会缩成同一个短名。
                 name: map_tool_name(name, map),
                 input: input.clone(),
             }),
@@ -697,22 +686,6 @@ fn is_remote_url(s: &str) -> bool {
 /// 只能落在 `history` 里;为了让上游接着预填往下写,当前轮补一条最小指令。
 const PREFILL_CONTINUATION: &str = "Continue.";
 
-/// 把 Anthropic `/v1/messages` 请求转换为 Kiro 数据面请求体。
-///
-/// - 模型映射失败 → `Err(ConvertError::UnknownModel)`。
-/// - `system`(若存在)前置到首条消息的文本前面。
-/// - 末条消息作为 `currentMessage.userInputMessage`,其余进入 `history`
-///   (`assistant` 角色 → `AssistantResponseMessage`,否则 → `UserInputMessage`)。
-/// - 末条消息若是 `assistant`(预填/prefill):整条进 `history` 的
-///   `assistantResponseMessage`(连同其 `tool_use` 块),`currentMessage` 用
-///   `PREFILL_CONTINUATION` 续写指令占位——助手文本不能冒充用户输入。
-/// - 切分之前先做一遍消息整型(见 [`normalize_hub_messages`]):剔掉配不上对的工具块、
-///   把相邻同角色消息并成一轮。两件事都放在这里做,四个协议入口才都能吃到。
-/// - 有 `tools` → `agentTaskType="spectask"` 且当前消息上下文带映射后的工具规格;无 tools → `"vibe"`。
-/// - `tool_result` / `tool_use` / `image` 内容块(照契约/观测)分别映射进对应消息的
-///   `toolResults` / `toolUses` / `images`。
-/// - `max_tokens` / `tool_choice`:Kiro 数据面 wire(见 `kiro::wire`)没有任何对应字段,
-///   故意不转发;上游只在自己命中预算时用 `ContentLengthExceededException` 帧回报截断。
 /// 一次转换的产物:上行请求体 + 工具名还原表。
 ///
 /// 之所以要把表带出来:超长工具名在发给上游前会被缩短,上游回来的 `tool_use` 用的就是
@@ -737,7 +710,25 @@ pub fn anthropic_to_kiro_full(
     })
 }
 
-/// 只要请求体、不关心工具名还原表时用它(测试与不涉工具的路径)。
+/// 把 Anthropic `/v1/messages` 请求转换为 Kiro 数据面请求体。
+///
+/// - 模型映射失败 → `Err(ConvertError::UnknownModel)`。
+/// - `system`(若存在)前置到首条消息的文本前面。
+/// - 末条消息作为 `currentMessage.userInputMessage`,其余进入 `history`
+///   (`assistant` 角色 → `AssistantResponseMessage`,否则 → `UserInputMessage`)。
+/// - 末条消息若是 `assistant`(预填/prefill):整条进 `history` 的
+///   `assistantResponseMessage`(没有结果的 `tool_use` 已在整型时剔掉),`currentMessage` 用
+///   `PREFILL_CONTINUATION` 续写指令占位——助手文本不能冒充用户输入。
+/// - 切分之前先做一遍消息整型(见 [`normalize_hub_messages`]):剔掉配不上对的工具块、
+///   把相邻同角色消息并成一轮。两件事都放在这里做,四个协议入口才都能吃到。
+/// - 有工具规格(声明的 `tools`,或历史里用过的工具)→ `agentTaskType="spectask"` 且当前消息
+///   上下文带映射后的工具规格;否则 → `"vibe"`。
+/// - `tool_result` / `tool_use` / `image` 内容块(照契约)分别映射进对应消息的
+///   `toolResults` / `toolUses` / `images`。
+/// - `max_tokens` / `tool_choice`:Kiro 数据面 wire(见 `kiro::wire`)没有任何对应字段,
+///   故意不转发;上游只在自己命中预算时用 `ContentLengthExceededException` 帧回报截断。
+///
+/// 只返回请求体;需要工具名还原表时用 [`anthropic_to_kiro_full`]。
 pub fn anthropic_to_kiro(
     req: &MessagesRequest,
     profile_arn: Option<&str>,
@@ -803,7 +794,7 @@ fn merge_into_previous_turn(prev: &mut InMsg, next: InMsg) {
 /// 应答",拒掉整条请求。
 ///
 /// **幂等**:一趟之后不再有相邻同角色,再过一遍逐条原样入列,产物一模一样;没有相邻同角色
-/// 的输入(绝大多数请求)连块化都不做,形状与不经此步完全一致。
+/// 的输入连块化都不做,形状与不经此步完全一致。
 fn merge_adjacent_same_role(messages: Vec<InMsg>) -> Vec<InMsg> {
     let mut out: Vec<InMsg> = Vec::with_capacity(messages.len());
     for msg in messages {
@@ -831,9 +822,8 @@ fn same_turn_side(a: &str, b: &str) -> bool {
 /// 剔除配不上对的工具块:没有 `tool_result` 应答的 `tool_use`,以及反过来找不到
 /// `tool_use` 的孤立 `tool_result`。
 ///
-/// 悬空的工具调用在真实会话里很常见 —— 用户中途打断、上一轮超时、客户端自己裁剪了历史,
-/// 留下的都是"调了工具但没有结果"的一轮。这种历史原样发上去,上游 400 掉的是**整条请求**,
-/// 客户端只看到一次莫名其妙的失败,而这一轮本来完全可以正常作答。
+/// 用户中途打断、上一轮超时、客户端自己裁剪了历史,都会留下"调了工具但没有结果"的一轮。
+/// 这种历史原样发上去,上游 400 掉的是**整条请求**,而这一轮本来可以正常作答。
 ///
 /// 剔到整条消息只剩空壳时把该消息一并删掉(留着只会变成一轮无意义的占位文本);末条不删 ——
 /// 它决定 currentMessage 的角色与历史切分,删了会改变整个请求的语义。
@@ -918,7 +908,7 @@ fn anthropic_to_kiro_inner(
         .map(|(i, msg)| {
             let text = msg.text();
             if i == 0 {
-                // thinking 指令必须排在 system 最前面(照观测:上游按前缀识别)。
+                // thinking 指令必须排在 system 最前面(上游按前缀识别)。
                 // 未开 thinking 时 `directive` 为 None,一个字符都不加。
                 let sys = req.system.as_ref().map(|s| s.text()).unwrap_or_default();
                 match (thinking_directive(req), sys.is_empty()) {
@@ -960,9 +950,7 @@ fn anthropic_to_kiro_inner(
                         // 助手轮的内容**不能是空串**。
                         //
                         // 纯工具调用的那一轮(只有 tool_use、没有文本)在这里就是空,而上游
-                        // 对空的 assistantResponseMessage.content 会拒掉整条请求。用户轮早有
-                        // `non_empty_content` 兜底,助手轮一直漏着 —— 于是"上一轮只调了工具、
-                        // 没说话"的对话再发一次就必挂,而那恰恰是工具链里最常见的形态。
+                        // 对空的 assistantResponseMessage.content 会拒掉整条请求。
                         // 占位用单个空格:既非空,又不给模型塞进任何它没说过的内容。
                         content: if text.trim().is_empty() {
                             " ".to_string()
@@ -1122,7 +1110,7 @@ pub fn log_refusal(refusal: &Refusal, account_id: u32, model: &str) {
         recommended_model = ?refusal.recommended_model, "上游拒答");
 }
 
-/// 上游截断信号(照 §5 观测的数据面契约)。
+/// 上游截断信号(照数据面契约 §5)。
 ///
 /// Kiro 事件流用两种帧表达"这轮不是正常结束":
 /// - **exception 帧**:`:message-type == "exception"` 且 `:exception-type` header
@@ -1172,8 +1160,8 @@ const TRUNCATION_EXCEPTION_TYPES: [&str; 1] = ["ContentLengthExceededException"]
 /// 响应之前先查这个契约,按 [`exception_status`] 映射出对外状态码,而不是回 200 + `end_turn`。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamException {
-    /// 错误事件的 `:event-type` 或异常帧的 `:exception-type`;异常帧缺头时取
-    /// `__type` / `code`,再取不到则为 `"UnknownException"`。
+    /// 错误事件取 `:event-type`,异常帧取 `:exception-type`,框架级 `error` 帧取 `:error-code`;
+    /// 头里没有就取帧体的 `__type` / `code`,再取不到则为 `"UnknownException"`。
     pub kind: String,
     /// 帧体里的人类可读消息(`message` / `Message` 字段),取不到则为空串。
     pub message: String,
@@ -1208,12 +1196,11 @@ fn exception_reason(payload: &[u8]) -> Option<String> {
 /// `ContentLengthExceededException` 与 contextUsage 判出的窗口耗尽)都在这里放行,
 /// 由既有 Truncation 路径处理。payload 非法 JSON 不影响判定(仅消息取空串)。
 pub fn frame_exception(frame: &Message) -> Option<StreamException> {
-    // `exception`、框架级 `error` 及官方客户端识别的八种错误事件都要认。
+    // `exception`、框架级 `error` 及下面列出的八种错误事件都要认。
     //
     // event-stream 协议里 `:message-type` 除了 `event` / `exception`,还有 `error` ——
     // 那是**框架级**错误(类型在 `:error-code` 头里),与业务异常走的不是同一个头。
-    // 此前只认 `exception`,于是一个 error 帧会被整个流循环忽略,还原出"没有任何内容"
-    // 的成功响应:上游明明报了错,客户端却拿到 200 + 空消息,完全无从判断发生了什么。
+    // 漏认 error 帧的话,流循环会忽略它、还原出"没有任何内容"的成功响应。
     let mt = header_str(frame, ":message-type");
     if frame_truncation(frame).is_some() {
         return None;
@@ -1297,12 +1284,12 @@ pub fn frame_text_delta(frame: &Message) -> Option<String> {
 
 /// 新的 Anthropic 消息 id(`msg_` + 去连字符的 UUID)。
 ///
-/// 这是**回给客户端**的 id,不上 wire,故形状只需与 Anthropic 官方一致(32 位十六进制)。
+/// 这是**回给客户端**的 id,不发给上游。
 pub fn new_message_id() -> String {
     format!("msg_{}", crate::kiro::uuid_v4().replace('-', ""))
 }
 
-/// 从 `meteringEvent` 帧提取的真实计费数据(照观测的数据面契约)。
+/// 从 `meteringEvent` 帧提取的真实计费数据(照数据面契约)。
 ///
 /// 字段:`credits` = 上游 payload 的 `usage`(真实积分消耗,f64);
 /// `input_tokens` / `output_tokens` = 上游真实 token 计量(带则透传,用于回填响应 usage);
@@ -1359,8 +1346,8 @@ pub fn metering_frame(frame: &Message) -> Option<MeteringUsage> {
 
 /// 遍历一批帧,取出最后一个(或唯一)`meteringEvent` 的真实计费数据。
 ///
-/// 上游在一次响应里通常只发一个 meteringEvent;若发多个,取末次(累计后的终值)。
-/// 无 meteringEvent → `None`,调用方回退到字符估算(现状)。
+/// 有多个 meteringEvent 时取末次(按累计后的终值处理)。
+/// 无 meteringEvent → `None`,调用方回退到字符估算。
 pub fn extract_metering(frames: &[Message]) -> Option<MeteringUsage> {
     frames.iter().rev().find_map(metering_frame)
 }
@@ -1376,7 +1363,7 @@ pub fn tool_use_frame(frame: &Message) -> Option<serde_json::Value> {
     serde_json::from_slice(&frame.payload).ok()
 }
 
-/// 按真机观测的 `toolUseEvent` 帧序自写的拼接逻辑:
+/// 按 `toolUseEvent` 帧序拼接工具调用:
 /// open 帧(仅 name+toolUseId)建条目、input 帧把片段追加进该 id 的缓冲串、
 /// stop 帧无需特别处理(仅代表该 tool_use 收尾)。用 `order` 保留 toolUseId
 /// 首次出现的顺序,`name`/`frags` 用 id 索引到 `order` 里的下标做归并。
@@ -1437,21 +1424,20 @@ impl ToolUseAccum {
 
 /// 把 Kiro 事件流帧序列还原为 Anthropic `/v1/messages` 响应。
 ///
-/// 遍历所有帧:`assistantResponseEvent` 按序拼接 `content` 字段成全文(如前);
-/// `toolUseEvent` 按 `toolUseId` 归并(open 帧建条目、input 帧拼片段、stop 帧收尾),
-/// 按首次出现顺序还原成 `tool_use` 块。`content` 先文本(若非空)、再各 tool_use;
-/// 两者都空则保留一个空文本块。
+/// 遍历所有帧:`assistantResponseEvent` 按序拼接 `content` 字段成全文,再把其中的
+/// `<thinking>…</thinking>` 切成独立的 thinking 块;`toolUseEvent` 按 `toolUseId` 归并
+/// (open 帧建条目、input 帧拼片段、stop 帧收尾),按首次出现顺序还原成 `tool_use` 块。
+/// `content` 先文本 / 思考(若非空)、再各 tool_use;都空则保留一个空文本块。
 ///
-/// `stop_reason` 优先级(照 §5 契约):
-/// **tool_use 优先级最高**——只要有工具调用就无条件报 `"tool_use"`,即便同批帧里
-/// 带截断信号(截断是下一轮才该报告的状态,盖掉本轮 tool_use 会让客户端只渲染
-/// 工具块而不执行)。无工具时,若探测到上游截断([`extract_truncation`]):
-/// [`Truncation::MaxTokens`] → `"max_tokens"`、[`Truncation::ContextWindow`] →
-/// `"model_context_window_exceeded"`;否则 `"end_turn"`。
+/// `stop_reason` 优先级(照 §5 契约):上游拒答 → `"refusal"`(此时不下发工具块,也不补空文本块);
+/// 其次 tool_use——有工具调用就报 `"tool_use"`,即便同批帧里带截断信号(截断是下一轮才该
+/// 报告的状态,盖掉本轮 tool_use 会让客户端只渲染工具块而不执行)。无工具时,若探测到上游
+/// 截断([`extract_truncation`]):[`Truncation::MaxTokens`] → `"max_tokens"`、
+/// [`Truncation::ContextWindow`] → `"model_context_window_exceeded"`;否则 `"end_turn"`。
 ///
 /// `usage` 优先用 `meteringEvent` 的真实计量([`extract_metering`]);上游没发或没带
-/// token 字段时才回退到 `input_tokens=0`、`output_tokens=` 全文字符数 / 4 的估算
-/// (工具参数不计入)。
+/// token 字段时才回退:`input_tokens=0`(由调用方按请求补估算)、`output_tokens=` 对全文的
+/// [`estimate_tokens`] 加权估算(工具参数不计入)。
 ///
 /// **本函数不表达错误**:上游在 200 事件流里下发的非截断 exception 帧(限流/鉴权/参数)
 /// 会让帧序列既无文本也无工具,这里只会还原成空内容 + `end_turn`。协议层必须先查
@@ -1474,20 +1460,19 @@ pub fn kiro_events_to_anthropic(frames: &[Message], model: &str) -> MessagesResp
     let truncation = extract_truncation(frames);
 
     // usage:meteringEvent 的真实计量优先,缺哪项就单独回退该项的估算
-    // (input 无从估算 → 0;output → 全文字符数 / 4)。
+    // (这里看不到请求,input → 0;output → 对全文的加权估算,见 `estimate_tokens`)。
     let metering = extract_metering(frames);
     let input_tokens = metering.as_ref().and_then(|m| m.input_tokens).unwrap_or(0);
     let output_tokens = metering
         .as_ref()
         .and_then(|m| m.output_tokens)
-        // 按字符类别加权,而不是全局 /4:后者对中文低估约三倍(见 `estimate_tokens`)。
         .unwrap_or_else(|| estimate_tokens(&full_text) as u32);
 
     let has_tools = !tools.order.is_empty();
     let mut content: Vec<OutBlock> = Vec::new();
     if !full_text.is_empty() {
         // 把 `<thinking>…</thinking>` 切成独立的 thinking 块,其余按文本。
-        // 没有标签时 `split_thinking` 原样返回一段 Text,与此前行为一致。
+        // 没有标签时 `split_thinking` 原样返回一段 Text。
         for piece in split_thinking(&full_text) {
             match piece {
                 Piece::Thinking(t) if !t.is_empty() => {
@@ -1555,9 +1540,8 @@ mod tests {
 
     /// 一条"发起过 `id` 这次工具调用"的助手轮。
     ///
-    /// 真实会话里 `tool_result` 永远跟在自己那次 `tool_use` 后面;配不上对的工具块会被剔除
-    /// (悬空工具块的剔除本身另有专门用例),所以凡是构造 `tool_result` 的用例都要把发起
-    /// 调用的那一轮补齐 —— 断言才落在真实会话真正发出去的形状上。
+    /// 配不上对的工具块会被剔除(剔除本身另有专门用例),所以凡是构造 `tool_result` 的用例
+    /// 都要把发起调用的那一轮补齐。
     fn tool_call_msg(id: &str) -> InMsg {
         blocks_msg(
             "assistant",
@@ -1743,9 +1727,8 @@ mod tests {
 
     /// 历史里助手轮的 `content` **不能是空串**。
     ///
-    /// 回归:纯工具调用的那一轮(只有 tool_use、没有文本)在这里就是空,而上游对空的
-    /// `assistantResponseMessage.content` 会拒掉整条请求。用户轮早有兜底,助手轮一直漏着——
-    /// 于是"上一轮只调了工具、没说话"的对话再发一次就必挂,而那正是工具链里最常见的形态。
+    /// 纯工具调用的那一轮(只有 tool_use、没有文本)在这里就是空,而上游对空的
+    /// `assistantResponseMessage.content` 会拒掉整条请求。
     #[test]
     fn assistant_history_content_is_never_empty() {
         let req = base_req(vec![
@@ -1857,11 +1840,10 @@ mod tests {
 
     /// token 估算必须按字符类别加权:中文约 1.5 字/token,英文约 4 字符/token。
     ///
-    /// 回归:此前全局 `字符数 / 4`,一段纯中文估出来只有真实值的三分之一强。这个偏差直接
-    /// 落到用量统计和按 USD 设的限额上 —— 同样的钱,中文用户能超支两三倍而限额毫无察觉。
+    /// 全局 `字符数 / 4` 会低估中文,偏差直接落到用量统计和按 USD 设的限额上。
     #[test]
     fn token_estimation_is_weighted_by_script() {
-        // 30 个汉字:按 1.5 字/token 约 20;旧口径 30/4 = 7,差了近 3 倍
+        // 30 个汉字:按 1.5 字/token 为 20;按 字符数/4 只有 7
         let zh = "中".repeat(30);
         let t = estimate_tokens(&zh);
         assert!((18..=22).contains(&t), "30 个汉字应约 20 token,实得 {t}");
@@ -1880,15 +1862,14 @@ mod tests {
         assert_eq!(estimate_tokens("中"), 1);
         assert_eq!(estimate_tokens(""), 0);
 
-        // 日文假名 / 韩文同档加权(它们的分词密度同样远高于拉丁文)
+        // 日文假名 / 韩文同档加权
         assert!(estimate_tokens(&"あ".repeat(30)) > 10);
         assert!(estimate_tokens(&"한".repeat(30)) > 10);
     }
 
     /// `description` 恒为字符串,**绝不为 null**。
     ///
-    /// 回归:此前是 `Option<String>`,客户端没给描述时序列化成 `"description": null`,
-    /// 而真实客户端在这个位置永远是字符串(没有就是空串)。
+    /// 回归:此前是 `Option<String>`,客户端没给描述时序列化成 `"description": null`。
     #[test]
     fn tool_description_is_never_null_nor_empty() {
         let mut map = std::collections::HashMap::new();
@@ -1902,8 +1883,7 @@ mod tests {
             &mut map,
         );
         // 既不是 null,**也不能是空串**:上游对空描述回 `Invalid tool use format` /
-        // `REQUEST_BODY_INVALID`,拒的是整条请求(线上实测:同一个工具带描述 200、
-        // 去掉描述 400)。客户端没给时用工具名兜底。
+        // `REQUEST_BODY_INVALID`,拒的是整条请求。客户端没给时用工具名兜底。
         assert_eq!(specs[0].tool_specification.description, "t");
         let v = serde_json::to_value(&specs[0]).unwrap();
         assert!(
@@ -1925,7 +1905,7 @@ mod tests {
         assert_eq!(specs[0].tool_specification.description, "u");
     }
 
-    /// 客户端给的 schema 千奇百怪,规范化后必须一定是上游收得下的形状。
+    /// 客户端给的 schema 千奇百怪,规范化后必须是上游能接受的形状。
     ///
     /// 回归:此前原样透传,`properties: null` / `required: null` 这类会让上游拒掉**整条请求**,
     /// 而客户端只看到一个语焉不详的 400。
@@ -1962,7 +1942,7 @@ mod tests {
 
     /// 服务端内置工具(web_search 等)没有 `input_schema`,不得让整条请求失败。
     ///
-    /// 回归:`input_schema` 曾是必填字段,客户端一带官方内置工具,请求就在我们这层 400。
+    /// `input_schema` 必须可缺省,否则客户端一带内置工具,请求就在我们这层 400。
     #[test]
     fn server_side_tools_without_a_schema_do_not_fail_the_request() {
         let req: MessagesRequest = serde_json::from_str(
@@ -2115,8 +2095,8 @@ mod tests {
 
     /// 同一次会话的多个请求必须共用同一个 `conversationId`。
     ///
-    /// 回归:此前每请求生成一个新的 32 位无连字符十六进制 —— 上游看到的是"这个账号每发
-    /// 一句话就开一段全新对话",与真实客户端形态不符;形状也不是 UUID。
+    /// 回归:此前每请求生成一个新的 32 位无连字符十六进制 —— 同一次会话的每个请求都成了
+    /// 一段全新对话;形状也不是 UUID。
     #[test]
     fn conversation_id_is_stable_within_a_session_and_is_a_uuid() {
         let sid = "550e8400-e29b-41d4-a716-446655440000";
@@ -2177,7 +2157,7 @@ mod tests {
         assert_eq!(map_model("opus-4.5"), Some("claude-opus-4.5".to_string()));
         assert_eq!(map_model("opus-4.7"), Some("claude-opus-4.7".to_string()));
         assert_eq!(map_model("opus-4.8"), Some("claude-opus-4.8".to_string()));
-        // opus-5 曾被漏判,静默降级成 opus-4.6:请求方要的是 5,拿到的是 4.6 且毫无提示。
+        // 漏判 opus-5 会静默降级成 opus-4.6:请求方要的是 5,拿到的是 4.6 且毫无提示。
         assert_eq!(
             map_model("claude-opus-5"),
             Some("claude-opus-5".to_string())
@@ -2248,7 +2228,7 @@ mod tests {
             map_model("claude-opus-4-8"),
             Some("claude-opus-4.8".to_string())
         );
-        // Bedrock 风格常见形。
+        // Bedrock 风格写法。
         assert_eq!(
             map_model("anthropic.claude-opus-4-5-v1:0"),
             Some("claude-opus-4.5".to_string())
@@ -3208,9 +3188,8 @@ mod tests {
 
     /// 末条 assistant 预填整条进 history,`currentMessage` 只放续写指令。
     ///
-    /// 预填里那次 `tool_use` **永远配不到 tool_result**(它后面已经没有消息了),带着它发
-    /// 上去,上游按"工具调用没被应答"拒掉整条请求 —— 客户端只看到一次莫名其妙的失败,
-    /// 而这一轮本来可以照常续写。故只保留预填的文本,把配不上对的那次调用剔掉。
+    /// 预填里那次 `tool_use` 配不到 tool_result(它后面已经没有消息了),带着它发上去,上游按
+    /// "工具调用没被应答"拒掉整条请求。故只保留预填的文本,把配不上对的那次调用剔掉。
     #[test]
     fn trailing_assistant_prefill_goes_to_history_and_drops_its_dangling_tool_use() {
         let req = base_req(vec![
@@ -3638,7 +3617,6 @@ mod tests {
     /// 被拒(`TOOL_CONFIG_MISSING`)。而工具可能在到达这里前就被合法丢弃 —— Responses 的
     /// 内置工具(`web_search`/`local_shell`)中枢无等价物,客户端若这轮只带内置工具,
     /// `tools` 就成了空数组,于是我们自己造出「有工具调用、没有工具定义」的畸形请求。
-    /// 线上实测正是 codex 的 502。
     #[test]
     fn history_tool_calls_force_a_tool_config_even_when_tools_were_dropped() {
         let req = MessagesRequest {
@@ -3889,10 +3867,6 @@ mod tests {
         );
     }
 
-    /// 相邻同角色消息必须在**中枢**并成一轮 —— 中枢是四个入口(原生 Anthropic / OpenAI /
-    /// Gemini / Responses)的必经之路,只在某一个适配器里合并,另外三条路照样会构造出
-    /// 上游不接受的形状(history 角色不交替、工具调用与其应答被拆到两轮里)。
-    ///
     /// 合并的判据必须与下游的「assistant / 其余」二元折叠一致。
     ///
     /// 回归:此前按角色字符串精确相等判,于是 `system` 紧跟 `user` 不合并 —— 可它们到下游
@@ -3932,6 +3906,9 @@ mod tests {
         assert_eq!(again.len(), out.len());
     }
 
+    /// 相邻同角色消息必须在**中枢**并成一轮 —— 中枢是四个入口(原生 Anthropic / OpenAI /
+    /// Gemini / Responses)的必经之路,只在某一个适配器里合并,另外三条路照样会构造出
+    /// 上游不接受的形状(history 角色不交替、工具调用与其应答被拆到两轮里)。
     #[test]
     fn adjacent_same_role_messages_are_merged_into_one_turn() {
         let split = base_req(vec![
@@ -4119,16 +4096,16 @@ const THINK_CLOSE: &str = "</thinking>";
 
 /// 把上游下发的文本切成「普通文本」与「思考内容」两类。
 ///
-/// 上游把思考过程用 `<thinking>…</thinking>` 包在**普通文本里**下发。此前我们原样透传,
-/// 于是客户端把整段思考当成正文显示 —— Anthropic 协议里它本该是独立的 `thinking` 内容块。
+/// 上游把思考过程用 `<thinking>…</thinking>` 包在**普通文本里**下发,而 Anthropic 协议里它
+/// 应是独立的 `thinking` 内容块;不切开的话,客户端会把整段思考当成正文显示。
 ///
 /// **增量式**:流式逐块喂进来,非流式一次喂完整文本,两条路共用同一份实现,不会各切各的。
 ///
 /// 跨块的半截标签靠"尾部保留"处理:输出时最多留下 `</thinking>` 的长度不发,等下一块到齐
 /// 再判定。没有这一步,一个恰好被切成 `<think` + `ing>` 的标签就会被当成正文吐出去。
 ///
-/// 模型在思考里**提到**标签(通常写成 `` `</thinking>` ``)不算结束:被反引号或引号紧贴
-/// 包裹的一律跳过 —— 少了这一条,一段讨论标签本身的思考会被从中间截断,后半段当正文吐出去。
+/// 模型在思考里**提到**标签(如写成 `` `</thinking>` ``)不算结束:前后任一侧紧贴反引号或
+/// 引号的一律跳过 —— 少了这一条,一段讨论标签本身的思考会被从中间截断,后半段当正文吐出去。
 #[derive(Debug, Default)]
 pub struct ThinkingSplitter {
     buf: String,
@@ -4242,7 +4219,7 @@ pub fn split_thinking(text: &str) -> Vec<Piece> {
     merge_pieces(v)
 }
 
-/// 找到**真正的**标签位置:被反引号/引号紧贴包裹的当作正文里的引用,跳过。
+/// 找到**真正的**标签位置:前后任一侧紧贴反引号/引号的当作正文里的引用,跳过。
 fn find_tag(hay: &str, tag: &str) -> Option<usize> {
     let mut from = 0usize;
     while let Some(rel) = hay[from..].find(tag) {
@@ -4262,7 +4239,7 @@ fn find_tag(hay: &str, tag: &str) -> Option<usize> {
 /// 末尾需要压住多少字节,才不会把一个半截标签当正文吐出去。
 ///
 /// 关键是**别无脑压固定长度**:标签必以 `<` 开头,所以只有从最后一个 `<` 起算的那一小段
-/// 才可能是半截标签,其余可以立刻发走。一段不含 `<` 的普通文本因此**零延迟**透传 ——
+/// 才可能是半截标签,其余可以立刻发走。一段不含 `<` 的普通文本因此**立即**透传 ——
 /// 无脑压 `标签长度-1` 会让每一块下行文本都滞后近十个字节,客户端看着就是"字在卡"。
 fn holdback(buf: &str, tag: &str) -> usize {
     match buf.rfind('<') {

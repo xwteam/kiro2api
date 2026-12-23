@@ -34,7 +34,7 @@ pub struct BalanceSnapshot {
     /// 下次重置时刻(Unix 秒);无则 None。
     #[serde(default)]
     pub next_reset_at: Option<i64>,
-    /// 本快照抓取时刻(Unix 秒),用于 TTL 判定;不外泄给前端契约。
+    /// 本快照抓取时刻(Unix 秒),用于 TTL 判定,也供界面说明数据有多旧。
     pub fetched_at_unix: u64,
 }
 
@@ -101,9 +101,8 @@ impl BalanceCache {
     ///
     /// 停机/管理面重启前必须调用:`put`/`invalidate` 只改内存 + 置脏,真正写盘要等下一拍;
     /// 而进程退出(SIGTERM 或重启端点的 `std::process::exit`,后者连析构都不跑)时那一拍
-    /// 根本轮不到。丢这一拍里的 `invalidate` 尤其要命:被删凭据的残留条目会随旧文件一起
-    /// 复活,新增凭据复用同一个 id 时在 TTL 内(最长 5 分钟)显示已删账号的余额与订阅档位
-    /// ——正是 [`invalidate`](Self::invalidate) 文档里点名不许发生的那件事。
+    /// 根本轮不到。丢掉其中的 `invalidate`,被删凭据的残留条目就会随旧文件复活
+    /// (后果见 [`invalidate`](Self::invalidate))。
     /// 失败只记 error 日志,不阻断停机。
     pub async fn flush_now(&self) {
         let snapshot = {
@@ -118,7 +117,7 @@ impl BalanceCache {
             }
         };
         let path = self.path.clone();
-        // 同步写 + fsync 可达数十毫秒,不占 async 工作线程。
+        // 同步写 + fsync 会阻塞,不占 async 工作线程。
         let res =
             tokio::task::spawn_blocking(move || persist::write_bytes_atomic(&path, &snapshot))
                 .await;
@@ -150,8 +149,8 @@ impl BalanceCache {
 
     /// 失效某凭据的缓存条目;返回是否确有条目被移除。
     ///
-    /// 凭据被删除/替换时必须调用:凭据 id 会被后续新增的凭据复用,残留条目会让新账号
-    /// 在 TTL 内(最长 5 分钟)显示已删账号的余额与订阅档位。移除后置脏,落盘同步跟进。
+    /// 凭据被删除时必须调用:编号高水位丢失后,已删凭据的 id 可能被新增凭据复用,
+    /// 残留条目会让新账号显示已删账号的余额与订阅档位。移除后置脏,落盘同步跟进。
     pub async fn invalidate(&self, id: &str) -> bool {
         let removed = {
             let mut map = self.inner.write().await;
@@ -164,7 +163,7 @@ impl BalanceCache {
     }
 
     /// 只读读取某凭据缓存里的订阅标题(subscription tier),要求缓存条目仍新鲜。
-    /// 纯缓存读、绝不触发上游(语义与 [`get_fresh`] 一致):
+    /// 纯缓存读、绝不触发上游(语义与 [`get_fresh`](Self::get_fresh) 一致):
     /// - 条目缺失 / 已过期 → `None`;
     /// - 条目新鲜但 `subscription_title` 为空(上游未给标题)→ `None`;
     /// - 否则返回订阅标题字符串(如 "KIRO PRO+")。
@@ -180,13 +179,8 @@ impl BalanceCache {
 
     /// 对给定 id 列表读取缓存快照,**不按 TTL 过滤**(只读、绝不触发上游)。
     ///
-    /// `is_fresh` 回答的是「要不要去上游重查」,不是「要不要显示」。全局积分卡此前用
-    /// [`get_fresh_for_ids`],于是**只要超过 5 分钟没打开过账号页,首页就是空白** ——
-    /// 盘上明明有 253 个账号的余额,却因为"不新鲜"整个不显示,逼用户点一次刷新,
-    /// 反而**制造了一次本可避免的上游调用**,与这份缓存存在的理由正好相反。
-    ///
-    /// 陈旧值配上年龄照样有用(余额不会分钟级剧变),故展示走这个方法,并由调用方把
-    /// `fetched_at_unix` 的最小值一并回出去,让界面能说清"这数据来自多久以前"。
+    /// TTL 决定「要不要去上游重查」,不决定「要不要显示」,故展示(全局积分聚合)走这个方法;
+    /// 调用方把 `fetched_at_unix` 的最小值一并回出去,让界面说清数据有多旧。
     pub async fn get_any_for_ids(&self, ids: &[String]) -> Vec<(String, BalanceSnapshot)> {
         let map = self.inner.read().await;
         ids.iter()
@@ -195,8 +189,8 @@ impl BalanceCache {
     }
 
     /// 对给定 id 列表读取仍新鲜的缓存快照(只读、绝不触发上游)。
-    /// 返回 `(id, snapshot)` 对,过期/缺失的 id 直接跳过——供全局积分聚合按池内
-    /// 凭据集合读缓存求和用。TTL 判定用调用方传入的 `now_unix`(模块内不读系统时钟)。
+    /// 返回 `(id, snapshot)` 对,过期/缺失的 id 直接跳过。TTL 判定用调用方传入的 `now_unix`
+    /// (模块内不读系统时钟)。展示用途改用 [`get_any_for_ids`](Self::get_any_for_ids)。
     pub async fn get_fresh_for_ids(
         &self,
         ids: &[String],
@@ -400,10 +394,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 展示用读取**不得**按 TTL 过滤。`is_fresh` 回答的是「要不要去上游重查」,
-    /// 不是「要不要显示」。全局积分卡曾用只取新鲜条目的读法,于是超过 5 分钟没打开过
-    /// 账号页,首页就一片空白 —— 盘上明明有全部账号的余额,却因"不新鲜"整个不显示,
-    /// 逼用户点一次刷新,而那次刷新正是这份缓存本该避免的上游调用。
+    /// 展示用读取**不得**按 TTL 过滤:TTL 决定「要不要去上游重查」,不决定「要不要显示」。
     #[tokio::test]
     async fn display_read_returns_stale_entries_too() {
         let dir = crate::test_tmp::dir("balance-stale");

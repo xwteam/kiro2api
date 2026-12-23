@@ -3,12 +3,10 @@
 //!
 //! 分层:
 //! - [`model`]:上游 `ListAvailableModels` 响应的 serde 形状 + 归约成扁平的 [`model::ModelInfo`]。
-//! - [`client`]:上游 `ListAvailableModels` 客户端。请求形态(POST、amz-json-1.0、
-//!   `X-Amz-Target: AmazonCodeWhispererService.ListAvailableModels`、`origin=AI_EDITOR`、
-//!   可选 `profileArn`、Bearer + 与数据面一致的伪装头)为照观测的 wire 事实;URL 组装/
-//!   header 构造/响应解析/错误分类均为本项目自写。
+//! - [`client`]:上游 `ListAvailableModels` 客户端,附令牌保鲜与鉴权失败重试。
+//!   主机、方法和请求体随客户端身份不同,见该模块各分支处的说明。
 //! - [`cache`]:[`cache::ModelsCache`](按凭据 id 键控,TTL 判定用注入的 `now_unix`),
-//!   `get_union` 汇总所有账号缓存的并集(去重+排序),空时由调用方回落静态目录。
+//!   `get_union` 汇总所有账号仍新鲜缓存的并集(去重+排序),空时由调用方回落静态目录。
 //!
 //! 注入纪律:所有"当前时刻"由调用方以 `now_unix` 传入,模块内不直接读系统时钟(便于测试)。
 

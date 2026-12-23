@@ -3,20 +3,23 @@
 //! 上游除了数据面的 `generateAssistantResponse`,还有一个 `/mcp` 端点,走 JSON-RPC 2.0,
 //! 用来调用上游自带的服务端工具 —— 目前用到的是 `web_search`。
 //!
-//! 头的形态与数据面**不同**(照观测):这里带 `x-amzn-kiro-profile-arn`(数据面是把
-//! profileArn 放进请求体),且**不带** `x-amzn-codewhisperer-optout` / `x-amzn-kiro-agent-mode`。
-//! 两边各按各的来,不要图省事共用一套。
+//! IDE 两种身份(`ide` / `ide-runtime`)的头与数据面**不同**:这里带 `x-amzn-kiro-profile-arn`
+//! (数据面是把 profileArn 放进请求体),且**不带** `x-amzn-codewhisperer-optout` /
+//! `x-amzn-kiro-agent-mode`。两边各按各的来,不要图省事共用一套。
+//!
+//! CLI 身份另成一路(见 [`call_at`]):打根路径,头取自 [`crate::kiro::provider::cli_headers`],
+//! profileArn 放进请求体。
 use crate::kiro::credential::Credential;
 use crate::kiro::provider::Impersonation;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
-/// MCP 端点(region 化)。
+/// `ide` 身份的 MCP 端点(region 化)。
 pub fn endpoint(region: &str) -> String {
     format!("https://q.{region}.amazonaws.com/mcp")
 }
 
-/// 官方 IDE 1.4.x 默认的 MCP 地址:新服务 runtime 主机上的 `/mcp`(JSON-RPC,profileArn 走头)。
+/// IDE 新服务的 MCP 地址:runtime 主机上的 `/mcp`(JSON-RPC,profileArn 走头)。
 pub fn ide_runtime_endpoint(region: &str) -> String {
     format!("https://runtime.{region}.kiro.dev/mcp")
 }
@@ -68,13 +71,14 @@ pub fn tools_call(name: &'static str, arguments: serde_json::Value) -> McpReques
     }
 }
 
-/// MCP 请求头(照观测)。**插入顺序即线上顺序**,与数据面同一纪律。
+/// IDE 两种身份的 MCP 请求头。头次序由 `tests/upstream_snapshots.rs` 的字节快照锁定(`HeaderMap`
+/// 本身不保证按插入次序迭代),改动前先跑该测试。
 fn build_headers(cred: &Credential, imp: &Impersonation, base: &str) -> HeaderMap {
     let hv = |s: &str| HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static(""));
     let mut h = HeaderMap::new();
     h.insert("content-type", HeaderValue::from_static("application/json"));
     h.insert("connection", HeaderValue::from_static("close"));
-    // IDE 新服务身份:官方 agent 的 MCP 客户端(KiroRuntime 1.0.0,`m/N`,UA 尾部带 KAS)。
+    // IDE 新服务身份的 UA 取另一组值(KiroRuntime 1.0.0,`m/N`,UA 尾部带 KAS)。
     let ide_runtime = imp.endpoint == "ide-runtime";
     if let Ok(name) = HeaderName::from_bytes(b"x-amz-user-agent") {
         h.insert(
@@ -136,7 +140,7 @@ fn build_headers(cred: &Credential, imp: &Impersonation, base: &str) -> HeaderMa
     h
 }
 
-/// 向 `base` 发一次 MCP 调用。测试可注入 mock base;生产用 [`endpoint`]。
+/// 向 `base` 发一次 MCP 调用。测试可注入 mock base;生产地址按身份选(见 `websearch::search`)。
 pub async fn call_at(
     client: &reqwest::Client,
     base: &str,
@@ -258,7 +262,7 @@ mod tests {
         );
     }
 
-    /// MCP 的 profileArn 走**头**(数据面走请求体),两处形态不同不得互相套用。
+    /// IDE 身份下 MCP 的 profileArn 走**头**(数据面走请求体),两处形态不同不得互相套用。
     #[tokio::test]
     async fn profile_arn_goes_in_a_header_not_the_body() {
         let server = MockServer::start().await;

@@ -2,7 +2,7 @@
 use super::{LoginError, MintedCredential, SCOPES, read_upstream_json};
 use serde::Deserialize;
 
-/// AWS/Kiro 强制常量(照观测记录)。
+// 本模块固定使用的参数。
 const CLIENT_NAME: &str = "Kiro";
 const CLIENT_TYPE: &str = "public";
 const START_URL: &str = "https://view.awsapps.com/start";
@@ -55,8 +55,8 @@ struct TokenResp {
 struct ErrResp {
     #[serde(default)]
     error: String,
-    /// AWS SSO-OIDC 少数路径不回 `error`,只在 `__type` 里给异常名(可能带 `namespace#`
-    /// 前缀),同样要认,否则 `AuthorizationPendingException` 会被当成不可解析的错误体。
+    /// 错误体可能不带 `error`,只在 `__type` 里给异常名(可能带 `namespace#` 前缀),
+    /// 同样要认,否则 `AuthorizationPendingException` 会被当成不可解析的错误体。
     #[serde(rename = "__type", default)]
     kind: String,
 }
@@ -79,9 +79,8 @@ async fn post_json<T: serde::Serialize>(
     url: &str,
     body: &T,
 ) -> Result<reqwest::Response, LoginError> {
-    // 补齐 sso-oidc 伪装头:登录流与令牌刷新打的是**同一台主机**,理应长得一样。
-    // 此前这里一个头都不带、连 User-Agent 都没有,而登录恰恰是账号刚被创建、
-    // 上游最会看指纹的时刻(见 `apply_sso_oidc_headers` 的说明)。
+    // 补齐 sso-oidc 客户端身份头:登录流与令牌刷新打的是**同一台主机**,共用同一份头
+    // (见 `apply_sso_oidc_headers` 的说明)。
     let mut h = reqwest::header::HeaderMap::new();
     crate::kiro::login::apply_sso_oidc_headers(&mut h, &crate::kiro::login::login_impersonation());
     if let Some(host) = crate::kiro::provider::host_of(url) {
@@ -168,7 +167,7 @@ pub async fn poll(
             status,
             body: super::extract_upstream_message(&e.to_string()),
         })?;
-        // refreshToken 是这条凭据后续续期的唯一凭证:缺了就是一条永远不可用的死凭据;
+        // refreshToken 是这条凭据后续续期的唯一凭证:缺了它,accessToken 过期后就无法续期;
         // 且落库去重按 refresh_token 比对,空串会让去重失效,重复登录堆出多条死账号。
         // 设备码此刻已被上游消费,重试也换不回来,故按终态报错而不是铸出来。
         if t.refresh_token.trim().is_empty() {
@@ -178,7 +177,7 @@ pub async fn poll(
         }
         Ok(MintedCredential {
             provider: crate::kiro::credential::Provider::BuilderId,
-            // 官方客户端与参照实现均保存 accessToken。
+            // 保存 accessToken,响应同时带 idToken 时也不用后者。
             access_token: t.access_token,
             refresh_token: t.refresh_token,
             expires_in_secs: effective_expires_in(t.expires_in),
@@ -331,7 +330,7 @@ mod tests {
             poll_error(400, r#"{"error":"access_denied"}"#).await,
             LoginError::Denied
         );
-        // AWS 少数路径只在 __type 里给异常名(带 namespace# 前缀),同样要认作"继续等待"。
+        // 错误体只在 __type 里给异常名(带 namespace# 前缀),同样要认作"继续等待"。
         assert_eq!(
             poll_error(
                 400,
@@ -368,7 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn poll_requires_refresh_token() {
-        // 缺 refreshToken → 明确报错,而不是铸出一条永远刷不动的死凭据。
+        // 缺 refreshToken → 明确报错,而不是铸出一条无法续期的凭据。
         let err = poll_with_token_body(serde_json::json!({
             "accessToken": "atok", "expiresIn": 3600
         }))
@@ -392,7 +391,7 @@ mod tests {
 
     #[tokio::test]
     async fn poll_missing_expires_in_falls_back_to_short_ttl() {
-        // 缺 expiresIn 不能落 0:凭据一落盘即被判过期,会引发每请求刷新一次的风暴。
+        // 缺 expiresIn 不能落 0:那等于凭据一落盘就已过期。
         let cred = poll_with_token_body(serde_json::json!({
             "accessToken": "atok", "refreshToken": "rtok"
         }))
@@ -411,10 +410,8 @@ mod tests {
 
     /// 设备码登录**实际发出去**的请求头必须带进程级配置的版本号。
     ///
-    /// 回归:登录流的伪装身份曾经取编译期默认值,而同一台 `oidc.{region}.amazonaws.com`
-    /// 上的令牌刷新取的是进程级真值。于是配置里改过版本号的部署,注册时报一个操作系统
-    /// 和 node 版本、几分钟后同一个 clientId 刷新时报的是另一套 —— 一个客户端在几分钟内
-    /// 换了机器,这比两边都用默认值更容易被关联。
+    /// 登录流与令牌刷新打的是同一台 `oidc.{region}.amazonaws.com`,两边必须报同一套版本,
+    /// 不能取编译期默认值。
     #[tokio::test]
     async fn device_flow_requests_carry_the_process_level_versions() {
         let effective = crate::kiro::login::install_test_process_config();

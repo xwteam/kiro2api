@@ -1,5 +1,5 @@
 /* kiro2api Admin UI v2 — sections-manage.css
-   Styles for the management sections: Accounts, API Keys, Settings.
+   Styles for the management sections: Accounts, API Keys, Settings, Models.
    Uses only the CSS custom properties defined in base.css
    (--primary, --bg-*, --text-*, --border-color, --radius-*, --shadow-*,
     --success/-10, --danger/-10, --warning/-15, --info/-10, --transition).
@@ -72,7 +72,6 @@
 
 /* ============================================================
    Accounts — TOP SECTION: summary stat cards + toolbar
-   (clean-room port of the reference dashboard credentials view)
    ============================================================ */
 .accounts-stat-grid {
   display: grid;
@@ -284,7 +283,7 @@
   font-weight: 700;
 }
 
-/* right: action cluster — icon toggle switch + icon buttons (the reference panel card) */
+/* right: action cluster — icon toggle switch + icon buttons */
 .account-row-actions {
   display: flex;
   flex-wrap: wrap;
@@ -295,7 +294,7 @@
 }
 
 /* ---- CSS icon toggle switch (enable/disable) ----
-   Replicates the reference panel's Radix Switch: 44x24 track, 20px thumb,
+   44x24 track, 20px thumb,
    checked = blue, thumb slides +20px. */
 .acct-switch {
   position: relative;
@@ -573,7 +572,7 @@
 .meter.warm > span { background: var(--warning); }
 
 /* ============================================================
-   API keys — clean-room replica of the reference panel's ApiKeysPanel
+   API keys
    (service-info card, status stat cards, sort/search toolbar,
     bound/global grouped key cards, create/edit dialog, showcase)
    ============================================================ */
@@ -833,7 +832,7 @@
 
 /* ============================================================
    API-key create/edit dialog — segmented controls, chips,
-   quota inputs, credential multi-select (the reference panel replica)
+   quota inputs, credential multi-select
    ============================================================ */
 /* Modal header: title + subtitle grouped in a left column, above the
    header's bottom divider; close button aligns to the top-right. */
@@ -1211,7 +1210,7 @@
   margin-top: 1rem;
 }
 .usage-page-indicator { font-size: 0.82rem; color: var(--text-tertiary); }
-/* summary-card accent colors (mirror the reference detail page) */
+/* summary-card accent colors */
 .usage-strip .us-n.us-cost { color: var(--warning); }
 .usage-strip .us-n.us-credits { color: var(--info, var(--primary)); }
 .usage-strip .us-sub {
@@ -1267,7 +1266,7 @@
 .rec-tok-line.rec-tok-total { font-weight: 600; }
 
 /* ============================================================
-   Settings — stacked panels
+   Settings — card grid
    ============================================================ */
 /* 2-column responsive card grid: side-by-side on md+, single column below. */
 .settings-grid {
@@ -1362,7 +1361,7 @@
   color: var(--text-tertiary);
 }
 
-/* reference-style model tag */
+/* model tag */
 .model-tag {
   display: inline-block;
   padding: 0.15rem 0.6rem;
@@ -1413,7 +1412,7 @@
 }
 .icon-mini:hover { background: var(--bg-tertiary, #f1f5f9); color: var(--primary-color, #059669); }
 
-/* ---- Account form additions (parity with reference add/edit dialogs) ---- */
+/* ---- Account form additions (add/edit dialogs) ---- */
 /* required-field asterisk on form labels */
 .req-star { color: var(--danger, #ef4444); font-weight: 700; }
 
@@ -1463,8 +1462,7 @@
 }
 .int-code code { font-family: inherit; background: none; color: inherit; padding: 0; }
 
-/* 账号列表的新鲜度提示。超过两拍还没刷新成功即转为警示色 —— 陈旧快照不该冒充实时数据,
-   运维照着过时的徽章判断,比没有徽章更糟。 */
+/* 账号列表的新鲜度提示。超过两拍还没刷新成功即转为警示色 —— 陈旧快照不该冒充实时数据。 */
 #accountsFreshness.is-stale {
   color: var(--warning, #b45309);
 }

@@ -1,7 +1,6 @@
 //! OpenAI Chat Completions 请求/响应/流式 chunk/models DTO。
 //!
-//! 净室实现:形状照 OpenAI 公开 Chat Completions API 规范(线上 JSON 字段名/结构)
-//! 由本仓从公开文档重新推导实现,不含任何第三方专有代码。
+//! 形状照 OpenAI 公开 Chat Completions API 规范(线上 JSON 字段名/结构)。
 use serde::{Deserialize, Serialize};
 
 /// `/v1/chat/completions` 请求体。

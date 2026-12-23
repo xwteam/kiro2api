@@ -1,5 +1,5 @@
 //! Kiro 多账号池:健康账号选择 + 失败分级冷却 + 负载均衡。
-//! 冷却时长与错误分类均按可观测错误语义自行设计(非移植);时钟以 now_unix 注入。
+//! 错误按状态码与响应体的可观测语义分类,冷却时长为自设值;时钟以 now_unix 注入。
 use crate::kiro::credential::{AuthMethod, Credential};
 use crate::server::auth::BoundCredentialIds;
 use serde::Serialize;
@@ -26,10 +26,7 @@ pub struct CredentialUpdate {
 pub enum LbMode {
     /// 优先:**粘住当前账号**,直到它不可用才换下一个。
     ///
-    /// 这不是轮询。此前本档实现为"每请求 cursor+1 等权轮询",于是上游在同一个出口 IP 上
-    /// 看到几百个不同 machineId 在**秒级交替**出现 —— 那正是账号池最容易被识别的形状,
-    /// 而真实客户端永远是"一台机器、一个账号、连续干活"。粘滞让流量形态回到后者:
-    /// 一个账号一直用到它被判不可用,才切下一个。
+    /// 这不是轮询:不会每请求换一个账号,而是一个账号一直用到它被判不可用,才切下一个。
     Priority,
     /// 均衡(按权重轮询)。
     Balanced,
@@ -41,16 +38,20 @@ pub enum LbMode {
 /// - [`FailureKind::AuthInvalid`]:响应体带有真凭据失效信号(令牌无效/授权作废等),
 ///   才做**永久禁用**(仅 admin 手工可复活);
 /// - [`FailureKind::AuthAmbiguous`]:401/403 但响应体**没有**明确失效信号(瞬时/歧义,
-///   如上游偶发权限抖动、网关 403),按瞬时类**累计 strike 后冷却**,不永久禁用。
+///   如上游偶发权限抖动、网关 403),**累计 strike、达阈值后在本进程内停用**,不永久禁用。
 ///
-/// 数据面若无法拿到响应体,应保守落在 [`FailureKind::AuthAmbiguous`](冷却)而非永久禁用。
+/// 数据面若无法拿到响应体,应保守落在 [`FailureKind::AuthAmbiguous`] 而非永久禁用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailureKind {
+    /// 额度耗尽(402,或响应体带配额标记;429 不在此列)→ 本进程内停用,并落盘恢复时刻:
+    /// 重启后在该时刻之前仍不可选。本进程内的停用不随恢复时刻自动解除,靠「重置」、重启
+    /// 或选不出账号时的自愈。
     Quota,
     /// 真凭据失效(响应体确认)→ 永久禁用。
     AuthInvalid,
-    /// 401/403 但无明确失效信号 → 冷却(带 strike),不永久禁用。
+    /// 401/403 但无明确失效信号 → 累计 strike,达阈值后在本进程内停用,不永久禁用。
     AuthAmbiguous,
+    /// 瞬时错误(429 限流、5xx、传输层失败等)→ 累计 strike,达阈值后短冷却。
     Transient,
     /// 确定性**请求**错误(工具规格畸形 `REQUEST_BODY_INVALID`、缺工具定义
     /// `TOOL_CONFIG_MISSING`、上下文超长 `CONTENT_LENGTH_EXCEEDS_THRESHOLD`)。
@@ -60,18 +61,15 @@ pub enum FailureKind {
     /// 该模型**对这个账号**不可用(`INVALID_MODEL_ID`)。
     ///
     /// 与 [`InvalidRequest`](Self::InvalidRequest) 的关键区别:它是**账号级**的,不是请求级的。
-    /// 可用模型随订阅档位变化(FREE 与付费档、ksk 与 OAuth 各不相同),而我们对客户端暴露的
-    /// 是全池模型的**并集** —— 于是一个并集里的模型落到不支持它的账号上就必错。
-    ///
-    /// 此前它和请求级错误共用一档,后果是:池里混着不同档位的账号时,请求**不换号直接 400**。
-    /// 用户报的"ksk 和 FREE 账号同时启用就报错、只留一种就正常"正是这个。
+    /// 可用模型随订阅档位变化(FREE 与付费档、ksk 与 OAuth 各不相同),模型列表里有的模型,
+    /// 选中的账号不一定支持。
     ///
     /// 处置:不罚账号(它没坏),但把它排除出**本次请求**的候选,换个账号再试;
     /// 全池都不支持时才回 400。
     ModelUnavailable,
     /// **这个账号**的配置不被上游接受(缺 profileArn、profileArn 无效、查不到可用 profile)。
     ///
-    /// 与 [`InvalidRequest`](Self::InvalidRequest) 不同,它是账号级的:换个配置正确的账号就能成。
+    /// 与 [`InvalidRequest`](Self::InvalidRequest) 不同,它是账号级的:换个配置正确的账号可能成功。
     /// 与 [`ModelUnavailable`](Self::ModelUnavailable) 同样处置 —— 不罚账号、排除出本次候选、
     /// 换号再试,全池试尽才回 400 —— 但**不**写"该账号不支持某模型"的记忆。
     AccountConfig,
@@ -79,9 +77,8 @@ pub enum FailureKind {
 
 /// 下个自然月的 1 号 00:00 UTC(unix 秒)。
 ///
-/// 配额耗尽时若拿不到上游给的真实 `nextResetAt`,用它兜底 —— 上游的计费周期就是月度
-/// (实测 `nextResetAt` 正是月初零点)。估错方向也只会让账号早一点点回来试一次,
-/// 而不是被写死在池外。
+/// 额度耗尽时若没有上游给的真实 `nextResetAt`,用它兜底。这是按自然月的估计值,
+/// 拿到真值后由 [`Pool::set_quota_reset`] 覆盖。
 fn next_month_start(now_unix: u64) -> u64 {
     use chrono::Datelike;
     let now = chrono::DateTime::from_timestamp(now_unix as i64, 0)
@@ -96,51 +93,55 @@ fn next_month_start(now_unix: u64) -> u64 {
     chrono::NaiveDate::from_ymd_opt(y, m, 1)
         .and_then(|d| d.and_hms_opt(0, 0, 0))
         .map(|dt| dt.and_utc().timestamp() as u64)
-        // 极端情况(日期构造失败)回落"从现在起 30 天",绝不返回 0 —— 那会让账号立刻回池。
+        // 日期构造失败时回落"从现在起 30 天",不能返回 0 —— 那等于没有恢复门槛。
         .unwrap_or_else(|| now_unix.saturating_add(30 * 24 * 3600))
 }
 
 /// 自设冷却时长(秒)。
 const TRANSIENT_COOLDOWN: u64 = 90; // 瞬时类:90 秒
-/// 瞬时错误连续多少次才冷却(自设)。
+/// 瞬时错误处理时,strike 累计到多少才冷却(自设)。strike 由瞬时类与歧义鉴权类共用。
 const TRANSIENT_STRIKES: u32 = 3;
-/// 歧义鉴权类连续多少次才冷却(自设,比瞬时类更敏感:2 次即冷却)。
+/// 歧义鉴权失败处理时,同一个 strike 计数到多少就停用(自设,比瞬时类更敏感;仅本进程内有效)。
 const AUTH_AMBIGUOUS_STRIKES: u32 = 2;
-/// RPM 滑动窗口宽度(秒,自设):按分钟粒度限流,窗口内选择次数超过
-/// max_rpm 即视为该账号本分钟已耗尽,跳过等窗口滑出。
+/// RPM 滑动窗口宽度(秒,自设):按分钟粒度限流,窗口内选择次数达到
+/// max_rpm 即视为该账号本分钟已用满,跳过等窗口滑出。
 const RPM_WINDOW_SECS: u64 = 60;
 
 /// 仅凭 HTTP 状态码的保守分类(拿不到响应体时用)。
 ///
-/// 关键:401/403 落在 [`FailureKind::AuthAmbiguous`](冷却),**绝不**因裸状态码就永久禁用;
-/// 402/429 落在 [`FailureKind::Quota`](长冷却)。要区分"真凭据失效永久禁用"需拿到响应体,
-/// 见 [`classify_with_body`]。
+/// 401/403 落在 [`FailureKind::AuthAmbiguous`],**不**因裸状态码就永久禁用;402 落在
+/// [`FailureKind::Quota`];429 是临时限流,落在 [`FailureKind::Transient`]。要区分"真凭据失效
+/// 永久禁用"需拿到响应体,见 [`classify_with_body`]。
 pub fn classify(status: u16) -> FailureKind {
     classify_with_body(status, "")
 }
 
 /// 响应体感知的分类:在状态码基础上,用响应体的语义标记做升级判定。
 ///
-/// - 402/429 → [`FailureKind::Quota`](配额/额度耗尽,长冷却);其中 402 常为
-///   `MONTHLY_REQUEST_COUNT` 月度额度用尽。
+/// - 400 且体里指明客户端配置问题([`client_config_error`])→ profileArn 缺失/无效为
+///   [`FailureKind::AccountConfig`],客户端版本被停用为 [`FailureKind::InvalidRequest`]。
+/// - 402 → [`FailureKind::Quota`](额度耗尽,如 `MONTHLY_REQUEST_COUNT`)。
+/// - 429 → [`FailureKind::Transient`](临时限流,不看响应体)。
 /// - 401/403:
 ///     - **先**做防御性短路([`body_signals_recoverable`]):体里出现 expired /
 ///       ExpiredTokenException / suspend / throttl / too many requests / rate exceeded /
-///       quota / security precaution 等**可自愈**信号 → 一律 [`FailureKind::AuthAmbiguous`]
-///       (冷却,靠刷新自愈),**绝不**永久禁用;
+///       quota / security precaution 等**可自愈**信号 → 一律 [`FailureKind::AuthAmbiguous`],
+///       **不**永久禁用;
 ///     - 否则,响应体含**真凭据失效信号**([`body_signals_auth_invalid`]) →
 ///       [`FailureKind::AuthInvalid`](永久禁用);
-///     - 再否则 → [`FailureKind::AuthAmbiguous`](冷却,不永久禁用)。
-/// - 其它 → 若响应体带配额标记则 [`FailureKind::Quota`],否则 [`FailureKind::Transient`]。
+///     - 再否则 → [`FailureKind::AuthAmbiguous`]。
+/// - 其它 → 依次看响应体:模型不可用为 [`FailureKind::ModelUnavailable`],确定性请求错误为
+///   [`FailureKind::InvalidRequest`],带配额标记为 [`FailureKind::Quota`],都不命中为
+///   [`FailureKind::Transient`]。
 ///
-/// `body` 传空串等价于"无响应体信息":401/403 保守落在 `AuthAmbiguous`(冷却)。
+/// `body` 传空串等价于"无响应体信息":401/403 保守落在 `AuthAmbiguous`。
 ///
 /// 关键:`body` 应传**完整原始响应体**(而非只含 `message` 字段的有损摘要),否则活在
 /// `__type` 里的机器稳定异常名(ExpiredTokenException/InvalidGrantException/…)会被漏看,
 /// 分类退化(见 provider 的 `#6`)。本函数同时匹配 `__type` 与 `message` 措辞。
 pub fn classify_with_body(status: u16, body: &str) -> FailureKind {
     if status == 400 && client_config_error(body).is_some() {
-        // 账号级:profileArn 缺失/无效只说明这个账号没配好,换号就能成。
+        // 账号级:profileArn 缺失/无效只说明这个账号没配好,换号可能成功。
         if body_signals_profile_error(body) {
             return FailureKind::AccountConfig;
         }
@@ -162,14 +163,13 @@ pub fn classify_with_body(status: u16, body: &str) -> FailureKind {
         return FailureKind::InvalidRequest;
     }
     match status {
-        // 402 = 额度真的用尽(月度请求数),按配额处置。
-        // 429 **不是**配额:它是上游临时限流,退避后重试即可恢复。此前把 429 也判成配额,
-        // 于是一次限流就让账号进 30 分钟长冷却,而限流恰恰是高峰期最常见的响应。
+        // 402 = 额度耗尽,按配额处置。
+        // 429 **不是**配额:它是上游临时限流,按瞬时错误累计 strike,由上层退避重试。
         402 => FailureKind::Quota,
         429 => FailureKind::Transient,
         401 | 403 => {
-            // 防御性短路(defense-in-depth):任何"可自愈"信号(过期/暂停/限流/配额/风控)
-            // 一律降级为 AuthAmbiguous(冷却),永久禁用只保留给真正作废的凭据。
+            // 防御性短路(defense-in-depth):任何"可自愈"信号(过期/暂停/限流/配额/临时拦截)
+            // 一律降级为 AuthAmbiguous,永久禁用只保留给真正作废的凭据。
             // 必须**先于** invalid 判定,因为 "...is expired." 之类措辞可能与 invalid 标记
             // 在同一体里共存(如 ExpiredTokenException 的 message),优先按可恢复处置。
             if body_signals_recoverable(body) {
@@ -196,31 +196,15 @@ pub fn classify_with_body(status: u16, body: &str) -> FailureKind {
     }
 }
 
-/// 响应体是否为**确定性请求错误**(换账号重试也无用)。刻意只匹配机器稳定的 reason 码,
-/// 不泛化到任意 400,避免把可重试的瞬时错误误判为永久。
+/// 响应体是否表示"该模型对这个账号不可用"(`INVALID_MODEL_ID`)。
 ///
-/// 目前两种:
-/// - `INVALID_MODEL_ID` —— 该模型对当前账号档位不可用(FREE 档请求 opus/GPT 即命中)。
-/// - `CONTENT_LENGTH_EXCEEDS_THRESHOLD` —— 请求体超过上游长度上限。
-/// - `TOOL_CONFIG_MISSING` —— 消息里有 `toolUse`/`toolResult` 块却没有工具定义。
-///   正常情况下中枢不该造出这种请求(见 `convert::tool_specs_with_history_fallback`),
-///   留这一条是兜底:万一仍然发生,也必须**当场以 400 告知**,而不是当成瞬时错误
-///   跨账号重试一遍、把整池账号打伤。
-///
-/// 第二种此前没被认出来,落进 `Transient`(瞬时错误、值得重试),后果实测很重:
-/// 一个超长请求会被跨账号重试一遍,**每换一个账号就给它记一次失败、攒一次 strike**,
-/// 而换账号根本不可能成功(问题在请求本身)。线上一个下午就把 253 个健康账号打成
-/// 149 个带伤、26 个进冷却,可用池缩水后开始回 503「no available upstream account」。
-/// 客户端那头看到的则是 502 `upstream request failed` —— 完全看不出是上下文超长。
-/// 响应体是否表示"该模型对这个账号不可用"。
-///
-/// 与 [`body_signals_invalid_request`] 分开:可用模型随订阅档位变化,而我们对客户端暴露的
-/// 是全池的**并集** —— 这类失败换个账号就可能成功,不该像请求级错误那样直接回 400。
+/// 与 [`body_signals_invalid_request`] 分开:可用模型随订阅档位变化,
+/// 这类失败换个账号就可能成功,不该像请求级错误那样直接回 400。
 pub fn body_signals_model_unavailable(body: &str) -> bool {
     body.to_ascii_lowercase().contains("invalid_model_id")
 }
 
-/// 上游明确指出版本或 profile 配置错误,不得误当成账号暂时故障。
+/// 最近一次收到"客户端版本已停用"的时刻(unix 秒);0 = 没有。
 static LAST_UNSUPPORTED_VERSION: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
@@ -235,6 +219,7 @@ pub fn last_unsupported_version() -> Option<String> {
     })
 }
 
+/// 上游明确指出客户端版本或 profile 配置错误时给出说明;不得误当成账号暂时故障。
 pub fn client_config_error(body: &str) -> Option<&'static str> {
     let text = body.to_ascii_lowercase();
     if text.contains("this version of kiro is no longer supported") {
@@ -254,13 +239,20 @@ pub fn body_signals_profile_error(body: &str) -> bool {
     text.contains("profilearn is required") || text.contains("invalid profilearn")
 }
 
+/// 响应体是否为**确定性请求错误**(问题在请求本身,换账号重试也无用)。刻意只匹配机器稳定的
+/// reason 码,不泛化到任意 400,避免把可重试的瞬时错误误判为永久。
+///
+/// - `CONTENT_LENGTH_EXCEEDS_THRESHOLD` —— 请求超过上游长度上限。
+/// - `TOOL_CONFIG_MISSING` —— 消息里有 `toolUse`/`toolResult` 块却没有工具定义。转换层会从
+///   历史补齐工具规格(见 `convert::tool_specs_with_history_fallback`),这一条是兜底。
+/// - `REQUEST_BODY_INVALID` —— 请求体形状不合法(如工具规格畸形)。
+///
+/// 命中须当场以 400 告知,不能当成瞬时错误跨账号重试:那样每换一个账号就记一次 strike,
+/// 可能让健康账号进冷却,而请求仍不会成功。
 pub fn body_signals_invalid_request(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("content_length_exceeds_threshold")
         || lower.contains("tool_config_missing")
-        // 上游对请求体本身不合法(工具规格形状不对等)回这个 reason。它是**确定性**的:
-        // 换任何账号都会同样失败。此前落在可重试档,于是一条畸形请求会连烧几个账号的
-        // 重试配额,最后还回一个语焉不详的 502 —— 而真正该做的是立刻回 400 说清哪里不对。
         || lower.contains("request_body_invalid")
 }
 
@@ -285,8 +277,8 @@ pub fn invalid_request_message(body: &str, model: &str) -> String {
             .to_string();
     }
     if lower.contains("content_length_exceeds_threshold") {
-        // 讲清"为什么"和"怎么办":这个错误不会自愈 —— 客户端每轮重发完整历史,
-        // 下一轮只会更长,该会话从此必然失败,唯一出路是缩短上下文或新开会话。
+        // 讲清"为什么"和"怎么办":客户端每轮重发完整历史,下一轮只会更长,重试不会自愈,
+        // 要缩短上下文或新开会话。
         "Input is too long: the request exceeds the upstream context limit. \
          This will not recover on its own -- each turn resends the whole conversation, \
          so the next one is larger still. Start a new conversation or trim the context."
@@ -301,9 +293,8 @@ pub fn invalid_request_message(body: &str, model: &str) -> String {
 
 /// 账号最近一次失败的**具体原因**,用于把笼统的"异常"拆成运维真正关心的几档。
 ///
-/// 分类只影响**展示与筛选**,不改变选号纪律:`suspend` 命中的账号照旧按可自愈处理(冷却后
-/// 重新参选),因为被暂停的账号确实可能恢复;但运维需要一眼看出"这批是被上游封了",而不是
-/// 和限流、令牌过期混在同一个"异常"里查不出所以然。
+/// 只有 [`Banned`](Self::Banned) 影响选号:命中 `suspend` 的账号不再被选中,也不计入可用数,
+/// 直到「重置」清掉该结论(见 `Pool::is_active`)。其余取值只用于展示与筛选。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StatusReason {
     /// 无最近失败,或失败原因不属于下列任何一类。
@@ -311,25 +302,25 @@ pub enum StatusReason {
     None,
     /// 上游响应体含 suspend/suspended:账号被上游暂停(封禁)。
     Banned,
-    /// 配额/额度耗尽(429,或响应体含 quota)。
+    /// 配额/额度耗尽(响应体含 quota)。
     QuotaExhausted,
-    /// 令牌过期类(ExpiredTokenException 等)。刷新即可自愈,不是账号问题。
+    /// 令牌过期类(ExpiredTokenException 等)。可由刷新自愈。
     TokenExpired,
-    /// 限流 / 上游风控临时拦截。
+    /// 限流 / 上游临时拦截。
     Throttled,
     /// **续期被上游拒绝**(如 `access_denied`):refreshToken 本身在,格式也对,是上游不给续。
     ///
-    /// 与 [`StatusReason::TokenExpired`] 的区别很要紧:后者刷一下就好,前者刷多少次都没用,
-    /// 通常意味着这批账号在上游被整体处置(权限收回 / 组织侧禁用 / 密钥轮换)。运维看到这一
-    /// 档就该去找账号来源,而不是继续等它自愈。
+    /// 与 [`StatusReason::TokenExpired`] 的区别:后者可由刷新自愈,这一档是上游不给续,
+    /// 可能是授权在上游已经失效(权限收回 / 组织侧禁用 / 密钥轮换)。运维看到这一档
+    /// 就该去核查账号本身,而不是继续等它自愈。
     RefreshDenied,
 }
 
 impl Entry {
     /// 设置结论,并同步到落盘那份。
     ///
-    /// 两者必须一起改,理由与 `disabled`/`cred.disabled` 完全相同:只改内存,重启即丢
-    /// (封禁账号会悄悄回到可用池);只改落盘,本轮判定不生效。
+    /// 两者必须一起改:只改内存,重启即丢(封禁账号会重新参与选号);只改落盘那份,
+    /// 本轮判定不生效。
     fn set_status_reason(&mut self, r: StatusReason) {
         self.status_reason = r;
         self.cred.status_reason = match r {
@@ -371,8 +362,8 @@ impl StatusReason {
 
 /// 从上游原始响应体判定失败原因。
 ///
-/// 顺序有讲究:`suspend` 优先于 `throttl`/`quota` —— 上游把账号停用时,响应体里常常同时
-/// 带着限流措辞,先匹配限流会把封禁误报成一次普通限流,运维就永远等不到那批号"自己恢复"。
+/// 顺序有讲究:`suspend` 优先于 `throttl`/`quota` —— 上游把账号停用时,响应体里可能同时
+/// 带着限流措辞,先匹配限流会把封禁记成普通限流,账号就不会被挡在选号之外。
 pub fn status_reason_from_body(body: &str) -> StatusReason {
     let lower = body.to_ascii_lowercase();
     if lower.contains("suspend") {
@@ -401,7 +392,7 @@ pub fn refresh_reason_from(status: u16, detail: &str) -> StatusReason {
     if lower.contains("access_denied") || lower.contains("access denied") {
         StatusReason::RefreshDenied
     } else if lower.contains("invalid_grant") {
-        // 授权已作废 —— 同样是"刷多少次都没用",归入同一档,运维的处置动作一致。
+        // 授权已作废:与拒绝续期的处置动作一致,归入同一档。
         StatusReason::RefreshDenied
     } else if lower.contains("expired") {
         StatusReason::TokenExpired
@@ -414,15 +405,16 @@ pub fn refresh_reason_from(status: u16, detail: &str) -> StatusReason {
     }
 }
 
-/// 响应体是否带有**可自愈**信号:过期/暂停/限流/配额/风控。命中 → 一律冷却(AuthAmbiguous),
-/// **绝不**永久禁用。作为 [`classify_with_body`] 401/403 分支的防御性短路(先于 invalid 判定)。
+/// 响应体是否带有**可自愈**信号:过期/暂停/限流/配额/临时拦截。命中 → 一律 `AuthAmbiguous`,
+/// **不**永久禁用。作为 [`classify_with_body`] 401/403 分支的防御性短路(先于 invalid 判定)。
 ///
-/// - `expired` / `expiredtokenexception`:令牌过期是**可刷新**的,绝不能因此永久禁用
+/// - `expired` / `expiredtokenexception`:令牌过期是**可刷新**的,不能因此永久禁用
 ///   (AWS `ExpiredTokenException` = "The security token included in the request is expired.")。
-/// - `suspend`:被暂停账号仍可能恢复,非凭据作废。
+/// - `suspend`:被暂停账号仍可能恢复,非凭据作废;封禁结论另由 [`status_reason_from_body`]
+///   判出,账号据此被挡在选号之外。
 /// - `throttl` / `too many requests` / `rate exceeded`:限流,瞬时。
 /// - `quota`:配额耗尽,靠时间/额度恢复。
-/// - `security precaution`:上游风控临时拦截,非凭据失效。
+/// - `security precaution`:上游临时拦截,非凭据失效。
 ///
 /// 同时匹配 `__type`(机器稳定异常名)与 `message`(自然语措辞),故传**完整原始体**最稳。
 pub fn body_signals_recoverable(body: &str) -> bool {
@@ -445,7 +437,7 @@ pub fn body_signals_recoverable(body: &str) -> bool {
 /// 命中即认为该账号的 refresh/凭据已作废,单纯冷却无意义,应永久禁用等 admin 处置。
 /// 标记刻意**精确**:只认无歧义的"凭据/授权已作废"信号,不认 expired(可刷新,已在
 /// [`body_signals_recoverable`] 短路)、不认单纯 forbidden/unauthorized/AccessDenied
-/// (可能只是上游抖动/临时权限/被暂停,归 `AuthAmbiguous` 冷却)。
+/// (可能只是上游抖动/临时权限/被暂停,归 `AuthAmbiguous`)。
 ///
 /// 同时匹配 `__type`(机器稳定异常名,如 `InvalidGrantException`/`UnauthorizedException`)
 /// 与 `message`(如 "...is invalid.");故调用方应传**完整原始响应体**(见 provider `#6`)。
@@ -472,15 +464,16 @@ pub fn body_signals_auth_invalid(body: &str) -> bool {
 ///
 /// 不能直接复用 [`classify_with_body`]:OAuth/OIDC token 端点用 **400 + `error=invalid_grant`**
 /// 表达"该授权已作废",而数据面的 400 是请求错误;若按数据面口径分类,refresh_token 被吊销的
-/// 账号只会被记成一次瞬时失败,继续以健康态被选中、每次都白打一枪注定失败的刷新。
+/// 账号只会被记成一次瞬时失败,不会被禁用。
 ///
 /// 判定顺序与 [`classify_with_body`] 一致地保守:
-/// 1. 体带**可自愈**信号([`body_signals_recoverable`]:过期/暂停/限流/配额/风控)→ `AuthAmbiguous`;
+/// 1. 体带**可自愈**信号([`body_signals_recoverable`]:过期/暂停/限流/配额/临时拦截)→ `AuthAmbiguous`;
 /// 2. **仅在 400/401/403** 上,体带**真凭据失效**信号([`body_signals_auth_invalid`]:invalid_grant
 ///    等)→ `AuthInvalid`(永久禁用);
-/// 3. 402/429 → `Quota`;401/403 但无确证 → `AuthAmbiguous`(冷却,不禁用);
+/// 3. 402 → `Quota`(额度耗尽);429 → `Transient`(临时限流);401/403 但无确证 →
+///    `AuthAmbiguous`(不永久禁用);
 /// 4. 其余(5xx/网关错误/无体)→ `Transient`(记 strike);其中若体里恰好带失效字样,
-///    降级为 `AuthAmbiguous`(冷却,可自愈)而非禁用。
+///    归 `AuthAmbiguous` 而非永久禁用。
 pub fn classify_refresh_failure(status: u16, body: &str) -> FailureKind {
     if body_signals_recoverable(body) {
         return FailureKind::AuthAmbiguous;
@@ -496,19 +489,18 @@ pub fn classify_refresh_failure(status: u16, body: &str) -> FailureKind {
         return FailureKind::AuthInvalid;
     }
     match status {
-        // 402 = 额度真的用尽(月度请求数),按配额处置。
-        // 429 **不是**配额:它是上游临时限流,退避后重试即可恢复。此前把 429 也判成配额,
-        // 于是一次限流就让账号进 30 分钟长冷却,而限流恰恰是高峰期最常见的响应。
+        // 402 = 额度耗尽,按配额处置。
+        // 429 **不是**配额:它是上游临时限流,按瞬时错误累计 strike。
         402 => FailureKind::Quota,
         429 => FailureKind::Transient,
         401 | 403 => FailureKind::AuthAmbiguous,
-        // 命中失效标记但状态码不构成确证 → 落 AuthAmbiguous(自愈冷却),绝不永久禁用。
+        // 命中失效标记但状态码不构成确证 → 落 AuthAmbiguous,不永久禁用。
         _ if signals_auth_invalid => FailureKind::AuthAmbiguous,
         _ => FailureKind::Transient,
     }
 }
 
-/// 响应体是否带有**配额/额度耗尽**标记(用于非 402/429 状态码上仍能识别配额)。
+/// 响应体是否带有**配额/额度耗尽**标记(供 401/402/403/429 以外的状态码识别配额)。
 pub fn body_signals_quota(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("monthly_request_count")
@@ -519,15 +511,15 @@ pub fn body_signals_quota(body: &str) -> bool {
 
 struct Entry {
     cred: Credential,
-    /// 运行时禁用态。与 `cred.disabled`(待落盘的那份)**始终同步**:两者任一被单独改写,
-    /// 都会让"手工启停/永久禁用"在下一次落盘或下一次重启时静默丢失。
+    /// 运行时停用态。手工启停与确证的凭据失效**同时**写 `cred.disabled`(落盘的那份),否则
+    /// 重启即丢;额度耗尽与鉴权失败达阈值只写这一份,不落盘。
     disabled: bool,
     cooldown_until: u64,
     strikes: u32,
     last_fault: Option<std::time::Instant>,
     /// 最近一次"换新令牌"的尝试因**传输层错误**(连接超时/DNS 失败,无 HTTP 应答)未成行。
     /// 此时账号从未真的用新令牌重试过,紧随其后的 [`FailureKind::AuthInvalid`] 判定缺乏确证,
-    /// 按本模块"拿不到确证就保守冷却"的纪律降级为 [`FailureKind::AuthAmbiguous`]。
+    /// 按本模块"拿不到确证就不永久禁用"的纪律降级为 [`FailureKind::AuthAmbiguous`]。
     /// 一次性:被降级消费、或换新令牌成功写回、或调用成功后清除。
     unconfirmed_refresh: bool,
     /// 近 RPM_WINDOW_SECS 秒内被 select 选中的时刻集合。
@@ -540,32 +532,32 @@ struct Entry {
     failures: u64,
     /// 最近一次被选中的时刻(用量统计)。
     last_used_unix: u64,
-    /// 最近一次失败的具体原因(仅用于展示/筛选,见 [`StatusReason`])。成功即清空。
+    /// 最近一次失败的具体原因(`Banned` 会挡住选号,其余仅用于展示/筛选,见 [`StatusReason`])。
+    /// 「重置」或有效的成功会清空(何为有效见 [`Pool::report_success_started`])。
     status_reason: StatusReason,
     /// 已知**这个账号不支持**的模型(上游回过 `INVALID_MODEL_ID` 的那些)。
     ///
     /// 可用模型由订阅档位决定,是这个账号的稳定属性,不是一次抖动。记下来之后,后续请求
-    /// 直接跳过它,不必再花一次上游 400 去重新发现 —— 混着 FREE 与付费档时,不记的话
-    /// 每个 opus 请求都要把所有 FREE 账号挨个撞一遍(实测 13 次)才轮到支持它的那个。
+    /// 直接跳过它,不必再花一次上游 400 去重新发现。
     ///
     /// 只存在内存里:档位会变(升级订阅、换周期),重启后重新学一遍即可,落盘反而会把
     /// 一个已经升级的账号长期错判。
     unsupported_models: std::collections::HashSet<String>,
 }
 
-/// 单账号用量快照(供后续 admin 只读展示用,内部观测,无需改名)。
+/// 单账号用量快照(供管理面只读展示)。
 /// 仅含非密元数据 + 计数;绝不携带 access_token/refresh_token/client_secret/client_id。
 #[derive(Debug, Clone, Serialize)]
 pub struct AccountStat {
     pub id: String,
     /// 选号优先级(数字越小越优先)。
     pub priority: u32,
-    /// 该账号是否配了出站代理(凭据级或经全局兜底)。此前管理接口硬编码 `false`。
+    /// 该账号是否配了出站代理(凭据级或经全局兜底)。
     pub has_proxy: bool,
     /// 是否是 Priority 档当前粘住的那个账号。
     ///
     /// 粘滞选号之后"现在在用哪个号"是个真实存在、且运营者需要看见的状态:面板据它能一眼
-    /// 看出流量集中在谁身上。此前管理接口把这个字段硬编码成 `false` —— 它一直在骗人。
+    /// 看出流量集中在谁身上。
     pub is_current: bool,
     pub requests: u64,
     pub successes: u64,
@@ -574,7 +566,7 @@ pub struct AccountStat {
     pub disabled: bool,
     pub cooldown_until: u64,
     pub in_cooldown: bool,
-    /// 鉴权方式("social"/"idc"),由 `Credential.auth` 转小写串。
+    /// 鉴权方式("social"/"idc"/"apikey"),由 `Credential.auth` 转小写串。
     pub auth_method: String,
     /// 数据面 region。
     pub region: String,
@@ -588,7 +580,7 @@ pub struct AccountStat {
     pub expires_at_unix: u64,
     /// 是否携带 profile_arn(仅出布尔,绝不泄露 arn 明文)。
     pub has_profile_arn: bool,
-    /// 连续失败计数(瞬时类 strike 累计;展示"failureCount"用)。
+    /// 当前累计的 strike(有效的成功、重置或达阈值处置后清零),不是累计失败数。
     pub strikes: u32,
     /// 最近一次失败的具体原因(见 [`StatusReason::as_str`]);无则 `"none"`。
     pub status_reason: &'static str,
@@ -619,7 +611,7 @@ impl Pool {
     /// (见 [`crate::kiro::credential::load_next_id`]);无该记录时传 0。
     ///
     /// 实际起点取 `max(persisted_next_id, max(现有数值 id) + 1)`——旧数据没有高水位记录时
-    /// 平滑退化为原来的 `max+1` 语义,有记录时则连"末号账号已被删除"也不会再复用其编号。
+    /// 平滑退化为 `max+1`,有记录时则连"末号账号已被删除"也不会再复用其编号。
     pub fn with_next_id(creds: Vec<Credential>, mode: LbMode, persisted_next_id: u64) -> Self {
         let max_existing = creds
             .iter()
@@ -631,10 +623,9 @@ impl Pool {
             .map(|c| Entry {
                 // 配置自相矛盾的凭据(声明 api_key 却没给 key)入池即禁用:它取不到 bearer,
                 // 又被判定为 API Key 凭据(故不刷新),留在池里只会在跨账号重试中反复空转。
-                // 与其让运行时每次选中都失败一次,不如在这一刻就判死。
                 disabled: c.disabled || c.is_invalid_api_key_config(),
                 // 结论从盘上还原。strike 与冷却**故意不还原**:那两个是计时器,重启后从零
-                // 开始无非让账号早重试一次;结论不还原则会让封禁账号在每次重启后悄悄回池。
+                // 开始无非让账号早重试一次;结论不还原则会让封禁账号重启后重新参与选号。
                 status_reason: StatusReason::from_wire(c.status_reason.as_deref().unwrap_or("")),
                 cooldown_until: 0,
                 strikes: 0,
@@ -677,21 +668,16 @@ impl Pool {
         self.mode = mode;
     }
 
-    /// 可用 = 未禁用 && 不在冷却 && 上一次的结论不是"被上游封禁"。
+    /// 可用 = 未停用 && 不在冷却 && 上一次的结论不是"被上游封禁" && 不在配额耗尽期内。
     ///
-    /// 前两项是**计时器**,一到点账号就回池;而封禁是个**结论**——上游原话是"账号已锁定,
-    /// 请联系客服验证身份",不会因为等了五分钟或半小时就解除。只看计时器的后果是:冷却一过
-    /// 账号重新入选、再失败、再冷却,循环烧真实请求,而面板同时挂着"封禁"标签、可用数却把它
-    /// 算在内——两个数字互相矛盾,运维无从判断哪个可信。
-    ///
-    /// 封禁账号因此不再被选中,也不计入可用数;它不会自己恢复,出口是面板的「重置」
-    /// ([`reset_failures`](Self::reset_failures),会一并清掉该结论)。
+    /// 冷却与配额耗尽期有截止时刻,到点后这两项不再拦截;封禁是个**结论**,没有恢复时刻。
+    /// 只看计时器的话,冷却一过封禁账号就会重新入选、再失败。故封禁账号不再被选中,也不计入
+    /// 可用数,出口是面板的「重置」([`reset_failures`](Self::reset_failures),会一并清掉该结论)。
     fn is_active(e: &Entry, now_unix: u64) -> bool {
         !e.disabled
             && e.cooldown_until <= now_unix
             && e.status_reason != StatusReason::Banned
-            // 配额未到恢复时刻 → 不可选。这条**落盘**,故重启后不必重新学一遍
-            // (学的代价是用户的前几次请求连续失败);到点自动回池,不用手工重置。
+            // 配额未到恢复时刻 → 不可选。恢复时刻会**落盘**,故这一条重启后仍有效。
             && !Self::quota_still_exhausted(e, now_unix)
     }
 
@@ -760,24 +746,13 @@ impl Pool {
             .count()
     }
 
-    /// 选一个健康账号(跳过禁用/冷却/RPM 超限),按 LB 轮转;无则 None。
+    /// 选一个健康账号(跳过禁用/冷却/RPM 超限),按当前 LB 模式选取;无则 None。
     pub fn select(&mut self, now_unix: u64) -> Option<Credential> {
         self.select_excluding(now_unix, |_| false)
     }
 
-    /// 选一个健康账号,但跳过 `exclude_ids` 中已试过的凭据 id(跨账号重试用),并在
-    /// `allowed` 在场时只从它放行的凭据里选。除这两层过滤外,选择纪律与
-    /// [`select`](Self::select) 完全一致(disabled/冷却/RPM 均跳过、沿用当前 LB 模式与
-    /// cursor)。无满足条件的账号时返回 None(中转层据此回 503)。
-    ///
-    /// 供中转层跨账号重试:某账号数据面失败后,以已试过的 id 集合再选下一个不同的健康账号。
-    ///
-    /// `allowed` 为本次请求的 store-key 绑定白名单(鉴权闸从命中的那条 key 上解析,经请求
-    /// 扩展下传;`None` = 不受限)。**这是绑定唯一的执行点**:成员判定一律委托
-    /// [`BoundCredentialIds::allows`],不在此处另写一份 id 解析,以免两处口径漂移。
-    /// 记下上游给的**真实**配额恢复时刻(来自余额接口的 `nextResetAt`)。
-    ///
-    /// 比按月估的兜底准:上游怎么说就怎么记,到点自动回池。
+    /// 记下上游给的**真实**配额恢复时刻(来自余额接口的 `nextResetAt`),覆盖按月估的兜底值。
+    /// 只写恢复时刻,不改运行时停用态。
     pub fn set_quota_reset(&mut self, id: &str, reset_unix: u64) {
         if let Some(e) = self.find(id) {
             e.cred.quota_reset_unix = Some(reset_unix);
@@ -801,8 +776,7 @@ impl Pool {
 
     /// 同 [`select_with_exclude`](Self::select_with_exclude),但**跳过已知不支持该模型的账号**。
     ///
-    /// 混着不同订阅档位时,不跳的话每个 opus 请求都要把所有 FREE 账号挨个撞一遍
-    /// (实测 13 次上游 400)才轮到支持它的那个。
+    /// 混着不同订阅档位时,不跳的话请求可能先落到不支持该模型的账号上,失败后再换号。
     pub fn select_for_model(
         &mut self,
         now_unix: u64,
@@ -817,6 +791,14 @@ impl Pool {
         )
     }
 
+    /// 选一个健康账号,但跳过 `exclude_ids` 中已试过的凭据 id(跨账号重试用),并在
+    /// `allowed` 在场时只从它放行的凭据里选。除这两层过滤外,选择纪律与
+    /// [`select`](Self::select) 完全一致。无满足条件的账号时返回 None。
+    ///
+    /// `allowed` 为本次请求的 store-key 绑定白名单(鉴权闸从命中的那条 key 上解析,经请求
+    /// 扩展下传;`None` = 不受限)。绑定在选号层执行(本函数与
+    /// [`select_for_model`](Self::select_for_model)):成员判定一律委托
+    /// [`BoundCredentialIds::allows`],不在此处另写一份 id 解析,以免口径漂移。
     pub fn select_with_exclude(
         &mut self,
         now_unix: u64,
@@ -857,15 +839,13 @@ impl Pool {
         };
         // 收集可用下标:disabled/cooldown/RPM 过滤之外再叠加排除集过滤
         let mut active: Vec<usize> = (0..n).filter(|&i| eligible(&self.entries[i])).collect();
-        // **全池都被运行期判停时的自愈**。
+        // **选不出账号时的自愈**。
         //
-        // 运行期停用(连续鉴权失败 / 配额)只活在内存里,本意是"重启即复活"。但服务是常驻的:
-        // 若上游抖了一阵把所有账号都判停,池子就此彻底不可用,直到有人重启或逐个点重置——
-        // 而抖动本身可能早就过去了。这是"坏号不回池"那条纪律的反面代价,不能不管。
+        // 运行期停用(鉴权失败达阈值 / 额度耗尽)不会自行解除,而服务是常驻的:上游抖一阵把账号
+        // 都判停后,若没有这条出路,池子要等人重启或逐个点重置才能恢复。
         //
-        // 故:全池皆停时,把**仅因运行期判停**的账号放回来重试一轮(持久禁用、上游确证的
-        // 封禁、以及尚未到恢复时刻的配额**一律不放**——那三类不是抖动)。放回来的号若真坏,
-        // 下一次失败会立刻把它重新判停,不会来回震荡。
+        // 故:没有可选账号时,把**仅因运行期判停**的账号放回来重试一轮(持久禁用、上游确证的
+        // 封禁、以及尚未到恢复时刻的配额**一律不放**)。放回来的号若仍失败,按同样的阈值重新判停。
         if active.is_empty() {
             let revived: Vec<usize> = (0..n)
                 .filter(|&i| {
@@ -899,9 +879,8 @@ impl Pool {
             LbMode::Priority => {
                 // 粘滞:当前账号还能用就继续用它,**不换**。
                 //
-                // 只有它不可用了(禁用/冷却/超 RPM/被本次请求排除)才前进到下一个可用账号,
-                // 并把它记成新的当前账号。于是上游看到的是"一个账号连续干活、坏了才换人",
-                // 而不是几百个身份在同一个 IP 上交替刷屏。
+                // 只有它不再满足上面的 `eligible`(停用/冷却/封禁/超 RPM/被本次请求排除等)
+                // 才换到另一个可用账号,并把它记成新的当前账号。
                 let sticky = self
                     .current
                     .as_ref()
@@ -913,7 +892,7 @@ impl Pool {
                     // 下一个 —— 后者会让每次换人都往后漂,长期看又退化成轮询。
                     //
                     // 优先级让"先用哪些号"成为可运营的策略:把付费档/大额度的号调小即可
-                    // 让它优先顶上,导入的号一律 999(最低),要更高得手工改。
+                    // 让它优先顶上;没指定的取缺省值 999。
                     None => *active
                         .iter()
                         .min_by_key(|&&i| (self.entries[i].cred.priority, i))
@@ -960,26 +939,22 @@ impl Pool {
     ///
     /// **落盘的 `disabled` 只取 `cred` 里那份(持久结论),不取运行时那份。**
     ///
-    /// 两者是有意分开的:运行期的"停止使用"(额度耗尽、连续鉴权失败)只置内存态
-    /// `Entry::disabled`,重启或「重置」即复活 —— 这样上游一次权限抖动不会变成永久损失。
-    /// 而真正该持久化的两条路径(管理员手工停用 [`set_disabled`](Self::set_disabled)、
-    /// 响应体确证的凭据失效 [`FailureKind::AuthInvalid`])**都会同时写 `cred.disabled`**,
-    /// 所以这里照实写出即可,不会漏。
+    /// 两者是有意分开的:运行期的"停止使用"(额度耗尽、鉴权失败达阈值)只置内存态
+    /// `Entry::disabled`,不写死在磁盘上 —— 这样上游一次权限抖动不会变成永久损失。额度耗尽
+    /// 另有落盘的恢复时刻 `quota_reset_unix`,重启后在那之前仍不可选。
     ///
-    /// 曾经这里拿运行时那份覆写 `cred.disabled`,于是"只置内存态"被彻底架空:一次配额
-    /// 耗尽或两次 401/403 就把账号**永久**写死在磁盘上,重启也回不来 —— 比修复前的
-    /// 「冷却后回池」还糟。线上真的因此死掉过一个账号。
+    /// 真正该持久化的两条路径(管理员手工停用 [`set_disabled`](Self::set_disabled)、响应体确证的
+    /// 凭据失效 [`FailureKind::AuthInvalid`])**都会同时写 `cred.disabled`**,所以这里照实写出
+    /// 即可。不要拿运行时那份覆写 `cred.disabled`,那会把运行期停用变成永久禁用。
     pub fn snapshot_credentials(&self) -> Vec<Credential> {
         self.entries.iter().map(|e| e.cred.clone()).collect()
     }
 
-    /// 当前**可用**账号的凭据快照,口径与选号完全一致(见 [`is_active`](Self::is_active):
+    /// 当前**可用**账号的凭据快照,口径与选号的可用判定一致(见 [`is_active`](Self::is_active):
     /// 排除禁用、冷却中、上游确证的封禁、配额未到恢复时刻)。
     ///
-    /// 给"要拿账号去打上游"的旁路用(模型清单刷新之类)。它们此前各自只看持久 `disabled`,
-    /// 于是运行期已经判停的账号照样被拿去实拉:给一个刚被封禁 / 没额度 / 正在冷却的账号
-    /// 继续发请求,注定白打,还把"这批凭据在被轮着试"这个形状送到上游眼前。
-    /// 判"谁还能用"只有池子说了算,旁路不许再自己拼一套。
+    /// 给"要拿账号去打上游"的旁路用(模型清单刷新、提前续期之类)。判"谁还能用"以池子为准,
+    /// 旁路不要自己拼一套:只看持久 `disabled` 会漏掉运行期已判停、冷却中或没额度的账号。
     pub fn snapshot_active_credentials(&self, now_unix: u64) -> Vec<Credential> {
         self.entries
             .iter()
@@ -1006,8 +981,8 @@ impl Pool {
     }
 
     /// 池中是否已存在相同 `refresh_token` 的凭据(导入去重用);命中返回其 id。
-    /// refresh_token 是账号的唯一稳定标识——同一 token 重复导入会产生两条抢同一轮换令牌的
-    /// 凭据(刷新时互相作废、浪费配额、增加上游风控),故导入前据此跳过已存在账号。
+    /// 同一 token 重复导入会产生两条共用同一令牌的凭据,其中一条刷新换出新令牌后,另一条
+    /// 手里的旧值就可能作废,故导入前据此跳过已存在账号。
     pub fn find_id_by_refresh_token(&self, refresh_token: &str) -> Option<String> {
         if refresh_token.is_empty() {
             return None;
@@ -1026,15 +1001,15 @@ impl Pool {
         // 新账号入池即冻结机器 ID。
         //
         // 启动时的那一遍冻结只覆盖**已在文件里**的凭据;从管理面加进来的账号走的是这条路,
-        // 不在这里补的话它们照旧每请求现算 —— 而派生材料 refreshToken 会被刷新轮换,
-        // 于是这些新号又回到"每刷新一次换一台机器"的老毛病上。
+        // 不在这里补的话它们只能按当前 refreshToken 现算,刷新响应带回新的 refreshToken 时
+        // 机器 ID 会随之改变。配置了全局 machineId 时不冻结(见 `credential::freeze_machine_ids`)。
         crate::kiro::credential::freeze_machine_id(&mut cred);
         crate::kiro::credential::fill_social_profile(&mut cred);
         // **必须解除粘滞**,理由与 [`set_priority`](Self::set_priority) 完全相同。
         //
         // Priority 档只有当前账号不可用才换人。新导入一个更高优先级的账号后不松开粘滞,
         // 它得一直等到在用的那个坏掉才轮得到——运营者刚把号加进来、面板上也列着,流量却
-        // 纹丝不动。"优先级即时生效"此前只落在 set_priority 一个入口,新增这条路漏了。
+        // 纹丝不动。
         self.current = None;
         let email = cred.email.clone();
         self.entries.push(Entry {
@@ -1055,9 +1030,8 @@ impl Pool {
         (id, email)
     }
 
-    /// 局部更新一个凭据的可变字段(仅 `Some` 的字段生效;绝不动 access_token/
-    /// refresh_token 之外的健康态计数)。`refresh_token` 若提供则更新(轮换凭据)。
-    /// 返回是否命中该 id。
+    /// 局部更新一个凭据的可变字段(仅 `Some` 的字段生效;不动 access_token 与健康态计数)。
+    /// `refresh_token` 若提供则更新(更换凭据)。返回是否命中该 id。
     pub fn update_credential(&mut self, id: &str, upd: CredentialUpdate) -> bool {
         let Some(e) = self.find(id) else {
             return false;
@@ -1109,7 +1083,6 @@ impl Pool {
             .map(|e| e.cred.clone())
     }
 
-    /// 查询期间不覆盖管理员写入的 profile 或已更换的账号身份。
     /// 该账号的**身份**是否仍与快照一致(令牌链、登录来源、区域、端点)。异步查询期间管理员
     /// 可能改了这个账号;旧查询的结论(成功或失败)只能落在发起时的那份身份上。
     pub(crate) fn identity_matches(c: &Credential, expected: &Credential) -> bool {
@@ -1138,6 +1111,8 @@ impl Pool {
         unchanged
     }
 
+    /// 写回查询到的 profile;查询期间管理员已写入 profile 或已更换账号身份时不覆盖。
+    /// 返回身份是否仍与快照一致。
     pub(crate) fn set_profile_if_unchanged(&mut self, expected: &Credential, arn: String) -> bool {
         let Some(e) = self.find(&expected.id) else {
             return false;
@@ -1152,11 +1127,11 @@ impl Pool {
         true
     }
 
-    /// 刷新后写回:就地更新一个已存凭据的 access_token / refresh_token / 过期时刻
-    /// (令牌轮换)。仅改这三项,不动健康态计数或其它元数据。返回是否命中该 id。
+    /// 就地更新一个已存凭据的 access_token / refresh_token / 过期时刻。不动健康态计数或其它
+    /// 元数据,仅清掉"换新令牌未成行"标记。返回是否命中该 id。
     ///
-    /// 供集中刷新助手(`kiro::ensure_fresh`)在网络刷新完成后把新令牌回灌活池,
-    /// 使 relay/balance/models 共享同一份最新令牌、避免各自反复轮换互相作废。
+    /// 本函数**不校验身份**;集中刷新助手(`kiro::ensure_fresh`)写回走
+    /// [`update_credential_tokens_checked`](Self::update_credential_tokens_checked)。
     pub fn update_credential_tokens(
         &mut self,
         id: &str,
@@ -1180,8 +1155,8 @@ impl Pool {
     ///
     /// 动机:刷新期间该 id 上的账号可能已被删除、并由新导入的账号占用同一编号。此时按 id 盲写
     /// 会把旧账号刷来的令牌盖到新账号头上并随后落盘,新账号的 refresh_token 就此静默丢失。
-    /// `refresh_token` 是账号的稳定标识(导入侧已按它去重,见 [`Self::find_id_by_refresh_token`]),
-    /// 故用它比对身份。
+    /// 导入侧已按 `refresh_token` 去重(见 [`Self::find_id_by_refresh_token`]),故用发起刷新时
+    /// 持有的那枚比对身份。
     pub fn update_credential_tokens_checked(
         &mut self,
         id: &str,
@@ -1210,11 +1185,9 @@ impl Pool {
         self.entries.len() != before
     }
 
-    /// 设置凭据优先级(映射到负载均衡 weight;下限 1)。返回是否命中。
-    /// 设置选号优先级(数字越小越优先)。
+    /// 设置选号优先级(数字越小越优先,负数按 0 计)。返回是否命中。
     ///
-    /// 此前这里改的是 `weight` —— 而 `weight` 只在 `balanced` 档起作用,Priority 档根本不看它。
-    /// 于是"设置优先级"这个按钮在默认档位下是个空操作。
+    /// 只写 `priority`,不动 `weight`(后者只在 `balanced` 档起作用)。
     pub fn set_priority(&mut self, id: &str, priority: i64) -> bool {
         if let Some(e) = self.find(id) {
             e.cred.priority = priority.clamp(0, u32::MAX as i64) as u32;
@@ -1230,27 +1203,28 @@ impl Pool {
         }
     }
 
-    /// 清零连续失败计数(strikes)并解除冷却,使凭据即时可重新参与选择。
-    /// 纯瞬态,不落盘。返回是否命中。
+    /// 「重置」:清零 strike、解除冷却与运行期停用,并清掉配额恢复时刻与失败结论,使凭据
+    /// 可重新参与选择;持久化的 `disabled` 不动。只改内存池,由调用方落盘。
+    /// 未知 id 或配置无效的 API Key 凭据返回 false。
     pub fn reset_failures(&mut self, id: &str) -> bool {
         if let Some(e) = self.find(id) {
             // 配置自相矛盾的凭据不得被"重置"救活:重置只清 strike/冷却/结论,
             // 改不了"声明了 api_key 却没有 key"这件事,复活后立刻重新走回同一条错误路径。
-            // 出路是先把配置改对再重启,而不是反复点重置。(照观测,结论同上。)
+            // 出路是先把配置改对再重启,而不是反复点重置。
             if e.cred.is_invalid_api_key_config() {
                 return false;
             }
             e.strikes = 0;
             e.cooldown_until = 0;
-            // 运行期判下的"停止使用"(额度耗尽 / 连续鉴权失败)必须一并解除 —— 那是本进程
+            // 运行期判下的"停止使用"(额度耗尽 / 鉴权失败达阈值)必须一并解除 —— 那是本进程
             // 的判断,重置就是推翻它。但**不**动持久化的 disabled:那是管理员或配置文件明确
             // 关掉的账号,重置按钮不该把它偷偷打开。回落到盘上的值,两者各归各位。
             e.disabled = e.cred.disabled;
             // 配额标记也要清:「重置」就是运营者在说"再试试这个号"。留着的话按钮对
             // 配额耗尽的账号是个空操作(它会被 `is_active` 一直挡在池外)。
             e.cred.quota_reset_unix = None;
-            // 结论也要清。封禁账号被 `is_active` 挡在池外、永远轮不到成功来清标签,
-            // 「重置」是它唯一的出口;只清计时器不清结论,这个按钮对封禁号就是个空操作。
+            // 结论也要清。封禁账号被 `is_active` 挡在选号之外,等不到一次成功来清标签;
+            // 只清计时器不清结论,这个按钮对封禁号就是个空操作。
             e.set_status_reason(StatusReason::None);
             true
         } else {
@@ -1261,8 +1235,8 @@ impl Pool {
     /// 手动启停:按 id 找账号设置 disabled;不动 cooldown/strikes。
     /// 返回是否找到该账号。
     ///
-    /// 运行时禁用态与待落盘凭据里的那份**一并**改写:只改其中一处,状态要么落不了盘
-    /// (重启即复活),要么被下一次落盘用旧值覆写。
+    /// 运行时停用态与待落盘凭据里的那份**一并**改写:只改运行时那份落不了盘(重启即复活),
+    /// 只改凭据那份则本进程内不生效。
     pub fn set_disabled(&mut self, id: &str, disabled: bool) -> bool {
         if let Some(e) = self.find(id) {
             e.disabled = disabled;
@@ -1276,7 +1250,7 @@ impl Pool {
     /// 记录一次因**传输层错误**(连接超时/DNS 失败,无 HTTP 应答)而未成行的换新令牌尝试。
     ///
     /// 该标记会让**紧随其后**的一次 [`FailureKind::AuthInvalid`] 反馈降级为
-    /// [`FailureKind::AuthAmbiguous`](冷却):账号从未真的用新令牌重试过,那次失效判定
+    /// [`FailureKind::AuthAmbiguous`]:账号从未真的用新令牌重试过,那次失效判定
     /// 没有确证。返回是否命中该账号。
     pub fn note_refresh_transport_failure(&mut self, id: &str) -> bool {
         if let Some(e) = self.find(id) {
@@ -1288,11 +1262,14 @@ impl Pool {
         }
     }
 
-    /// 成功:清零连续失败计数,累加成功用量统计。
+    /// 上报成功:以当前时刻调用 [`report_success_started`](Self::report_success_started)。
+    /// 本入口没有请求实际开始的时刻,辨别不出迟到的成功。
     pub fn report_success(&mut self, id: &str) {
         self.report_success_started(id, std::time::Instant::now());
     }
 
+    /// 上报成功,`started` 为请求开始时刻。累加成功次数;账号已停用,或 `started` 不晚于最近
+    /// 一次故障时到此为止,不清除故障状态;否则清掉 strike、配额恢复时刻与失败原因。
     pub fn report_success_started(&mut self, id: &str, started: std::time::Instant) {
         if let Some(e) = self.find(id) {
             e.successes += 1;
@@ -1314,14 +1291,16 @@ impl Pool {
     ///
     /// 处置分级:
     /// - [`FailureKind::AuthInvalid`]:真凭据失效 → **永久禁用**(仅 admin 手工复活)。
-    /// - [`FailureKind::Quota`]:额度耗尽 → **停止使用**(内存态,重置/重启可复活)。
+    /// - [`FailureKind::Quota`]:额度耗尽 → **停止使用**(内存态),并把恢复时刻写进凭据供落盘:
+    ///   重启后在该时刻之前仍不可选,「重置」可提前解除。
     /// - [`FailureKind::AuthAmbiguous`]:401/403 无失效信号 → 累计 strike,达
     ///   [`AUTH_AMBIGUOUS_STRIKES`] 次后**停止使用**(内存态,非持久化禁用)。
-    /// - [`FailureKind::Transient`]:瞬时错误 → 累计 strike,达 [`TRANSIENT_STRIKES`] 次后
-    ///   进入 [`TRANSIENT_COOLDOWN`] 冷却。
+    /// - [`FailureKind::Transient`]:瞬时错误(含 429 限流)→ 累计 strike,达
+    ///   [`TRANSIENT_STRIKES`] 次后进入 [`TRANSIENT_COOLDOWN`] 冷却。
+    /// - 其余(请求错误 / 模型不可用 / 账号配置):不罚账号。
     ///
     /// 注意:调用方应尽量用 [`classify_with_body`] 依响应体分类,让"永久禁用"只在真凭据失效时发生;
-    /// 拿不到响应体时用 [`classify`],401/403 会保守落在 `AuthAmbiguous`(冷却)而非永久禁用。
+    /// 拿不到响应体时用 [`classify`],401/403 会保守落在 `AuthAmbiguous` 而非永久禁用。
     pub fn report_failure(&mut self, id: &str, kind: FailureKind, now_unix: u64) {
         self.report_failure_with_reason(id, kind, StatusReason::None, now_unix);
     }
@@ -1330,8 +1309,8 @@ impl Pool {
     /// (由上游响应体判定,见 [`status_reason_from_body`]),供管理面把"异常"拆成
     /// 封禁 / 额度耗尽 / 令牌过期 / 限流几档展示。
     ///
-    /// 原因只进展示层:选号纪律、冷却时长、禁用判定一律不受它影响 —— 分类错了最多让面板
-    /// 上的标签不准,绝不能让一个健康账号因为措辞匹配被判死。
+    /// 冷却时长与禁用判定只看 `kind`,不看原因;但 [`StatusReason::Banned`] 会把账号挡在选号
+    /// 之外(见 `is_active`),直到「重置」。其余原因只用于展示与筛选。
     pub fn report_failure_with_reason(
         &mut self,
         id: &str,
@@ -1346,8 +1325,8 @@ impl Pool {
                 e.set_status_reason(reason);
             }
             // 上一次换新令牌的尝试刚因传输层错误未成行 → 这次 AuthInvalid 背后并没有"用新令牌
-            // 重试过"的确证(403 的失效措辞对被服务端轮换掉的 access_token 同样成立,那类账号
-            // 强制刷新即自愈)。按保守纪律降级为冷却,标记一次性消费。
+            // 重试过"的确证(access_token 提前失效时也可能回失效措辞,换新令牌即可恢复)。
+            // 降级为 AuthAmbiguous,标记一次性消费。
             let kind = if kind == FailureKind::AuthInvalid && e.unconfirmed_refresh {
                 e.unconfirmed_refresh = false;
                 FailureKind::AuthAmbiguous
@@ -1359,28 +1338,24 @@ impl Pool {
                     e.disabled = true;
                     e.cred.disabled = true;
                 }
-                // 额度真的用尽 → **本进程内不再选它**,而不是冷却后回池。
+                // 额度耗尽 → **本进程内停用**,而不是冷却后回池。
                 //
-                // 月度额度不会在 30 分钟后长回来:旧的"长冷却"等于让这个号每 30 分钟去
-                // 撞一次必然失败的墙,一天 48 次,几百个号叠起来就是一条持续不断的 402
-                // 背景流 —— 那正是"批量凭据校验"的形状。这里只置内存态 disabled,**不**写
-                // `cred.disabled`:重启或管理员重置即复活,下个计费周期不必手工捞回来。
+                // 只置内存态 disabled,**不**写 `cred.disabled`(那是永久禁用);跨重启靠下面
+                // 落盘的恢复时刻挡住。
                 FailureKind::Quota => {
-                    // 内存态停用照旧(本进程内立刻不再选它)。
                     e.disabled = true;
                     e.strikes = 0;
-                    // 再记一个**落盘**的恢复时刻:重启后不必重新学"谁没额度",
-                    // 到点自动回池。恢复时刻优先用上游给的真值(见 `set_quota_reset`),
-                    // 这里没有真值可用时按"下月一号 00:00 UTC"估 —— 上游的计费周期就是月度,
-                    // 估错方向也只会让账号早一点点回来试,而不是被写死。
+                    // 再记一个**落盘**的恢复时刻:重启后在此之前仍不可选。已有未到期的时刻
+                    // (如上游给的真值,见 `set_quota_reset`)就保留,否则按"下月一号
+                    // 00:00 UTC"估一个。
                     if e.cred.quota_reset_unix.is_none_or(|t| t <= now_unix) {
                         e.cred.quota_reset_unix = Some(next_month_start(now_unix));
                     }
                 }
-                // 401/403 但响应体没有明确失效信号(上游的封停响应正落在这一档)→
-                // 连续 AUTH_AMBIGUOUS_STRIKES 次后同样停止使用,不再"冷却 5 分钟又回池"。
+                // 401/403 但响应体没有明确失效信号 →
+                // strike 达到 AUTH_AMBIGUOUS_STRIKES 时同样停用,而不是冷却后自动回池。
+                // 计数与瞬时类共用一份:先记过瞬时失败的,这里会更早到阈值。
                 //
-                // 旧行为是一个**已被上游封停**的账号每 5 分钟被重新拿去打一次、永不停止。
                 // 同样只置内存态,重启/重置可复活,避免把上游一次权限抖动变成永久损失。
                 FailureKind::AuthAmbiguous => {
                     e.strikes = e.strikes.saturating_add(1);
@@ -1397,7 +1372,7 @@ impl Pool {
                     }
                 }
                 // 确定性请求错误:非账号故障,不冷却、不禁用、不累计 strike。
-                // (上层其实会在反馈池前就短路,不会带此类走到这里;此 arm 仅为防御性穷尽。)
+                // (中转主路径在反馈池前就短路,不会带此类走到这里。)
                 FailureKind::InvalidRequest => {}
                 // 模型对该账号不可用:同样**不罚账号**——它没坏,只是档位不含这个模型。
                 // 排除出本次请求候选是调用方的事(见 handler 的跨账号重试)。
@@ -1442,7 +1417,7 @@ impl Pool {
     }
 }
 
-/// `AuthMethod` → 小写串("social"/"idc"),供 `AccountStat` 展示用。
+/// `AuthMethod` → 小写串("social"/"idc"/"apikey"),供 `AccountStat` 展示用。
 fn auth_method_str(auth: crate::kiro::credential::AuthMethod) -> &'static str {
     use crate::kiro::credential::AuthMethod;
     match auth {
@@ -1488,9 +1463,8 @@ mod tests {
 
     #[test]
     fn classify_by_status() {
-        // 无响应体:401/403 保守落在 AuthAmbiguous(冷却),绝不因裸状态码永久禁用。
-        // 429 = 上游临时限流,退避重试即可恢复,**不是**配额耗尽。此前把它判成配额,
-        // 于是一次限流就让账号进长冷却,而限流恰恰是高峰期最常见的响应。
+        // 无响应体:401/403 保守落在 AuthAmbiguous,不因裸状态码永久禁用。
+        // 429 = 上游临时限流,**不是**额度耗尽。
         assert_eq!(classify(429), FailureKind::Transient);
         assert_eq!(classify(402), FailureKind::Quota); // 402 = 额度真的耗尽
         assert_eq!(classify(401), FailureKind::AuthAmbiguous);
@@ -1502,10 +1476,8 @@ mod tests {
     fn invalid_model_id_is_account_level_not_request_level() {
         // `INVALID_MODEL_ID` 说的是"**这个账号**的档位不含该模型",不是"这条请求有问题"。
         //
-        // 回归:它此前和请求级错误共用 `InvalidRequest` 一档,而那一档在上层是**不换账号
-        // 直接回 400** 的。于是池里混着不同档位的账号时(用户的场景:ksk + FREE),
-        // 客户端看到的是全池模型的**并集**,并集里的模型一旦落到不支持它的账号上就报错 ——
-        // 现象正是"两种账号同时启用就出 API 错误,只留一种反而正常"。
+        // 归进 `InvalidRequest` 的话上层会**不换账号直接回 400**:池里混着不同档位的账号时,
+        // 请求一旦落到不支持该模型的账号上就报错,哪怕别的账号支持。
         let body = r#"{"message":"Invalid model. Please select a different model to continue.","reason":"INVALID_MODEL_ID"}"#;
         assert_eq!(classify_with_body(400, body), FailureKind::ModelUnavailable);
         assert!(body_signals_model_unavailable(body));
@@ -1514,7 +1486,7 @@ mod tests {
             classify_with_body(400, r#"{"reason":"invalid_model_id"}"#),
             FailureKind::ModelUnavailable
         );
-        // 且**不得**被误判成请求级错误——那会让它退回"不换账号直接 400"的老路。
+        // 且**不得**被误判成请求级错误——那会变成不换账号直接 400。
         assert!(!body_signals_invalid_request(body));
 
         // 其它 400(无该 reason 码)仍保守落 Transient(可重试),不误伤。
@@ -1578,7 +1550,7 @@ mod tests {
             classify_with_body(401, "The refresh token is invalid."),
             FailureKind::AuthInvalid
         );
-        // 401/403 无失效信号(纯 forbidden / 空体)→ AuthAmbiguous(冷却)。
+        // 401/403 无失效信号(纯 forbidden / 空体)→ AuthAmbiguous。
         assert_eq!(
             classify_with_body(403, "Forbidden"),
             FailureKind::AuthAmbiguous
@@ -1599,8 +1571,8 @@ mod tests {
             r#"{"__type":"InvalidGrantException"}"#
         ));
         assert!(body_signals_auth_invalid("The refresh token is invalid."));
-        // 非命中集(可恢复/非凭据失效)——绝不能永久禁用:
-        // AccessDeniedException 单独出现≠失效(被暂停账号也用它);throttl/quota/suspended 同理。
+        // 非命中集(可恢复/非凭据失效)——不得永久禁用:
+        // AccessDeniedException 单独出现≠失效(账号被暂停时也可能回它);throttl/quota/suspended 同理。
         assert!(!body_signals_auth_invalid(
             r#"{"__type":"AccessDeniedException","message":"forbidden"}"#
         ));
@@ -1623,7 +1595,7 @@ mod tests {
 
     #[test]
     fn classify_with_body_does_not_permanent_disable_suspended_or_throttle() {
-        // #5:403 + AccessDeniedException/suspended/throttle 落 AuthAmbiguous(冷却),不永久禁用。
+        // #5:403 + AccessDeniedException/suspended/throttle 落 AuthAmbiguous,不永久禁用。
         assert_eq!(
             classify_with_body(403, r#"{"__type":"AccessDeniedException"}"#),
             FailureKind::AuthAmbiguous
@@ -1640,9 +1612,9 @@ mod tests {
 
     #[test]
     fn expired_token_exception_is_ambiguous_not_invalid() {
-        // #1 回归:AWS ExpiredTokenException 的真实响应体(__type + message 都在)。
+        // #1 回归:AWS ExpiredTokenException 的响应体(__type + message 都在)。
         // "The security token included in the request is expired." —— 过期是**可刷新**的,
-        // 绝不能因它永久禁用一个 refreshable 令牌。必须落 AuthAmbiguous(冷却,自愈)。
+        // 不得因它永久禁用。必须落 AuthAmbiguous。
         let raw = r#"{"__type":"ExpiredTokenException","message":"The security token included in the request is expired."}"#;
         assert!(body_signals_recoverable(raw));
         assert!(!body_signals_auth_invalid(raw));
@@ -1652,8 +1624,8 @@ mod tests {
 
     #[test]
     fn suspended_access_denied_is_ambiguous_not_invalid() {
-        // #2 回归:被暂停账号常见 403 + AccessDeniedException/suspended 措辞。
-        // 这类**可恢复**,绝不能永久禁用 → AuthAmbiguous。
+        // #2 回归:账号被暂停时的 403 + AccessDeniedException/suspended 措辞。
+        // 这类**可恢复**,不得永久禁用 → AuthAmbiguous。
         let raw = r#"{"__type":"AccessDeniedException","message":"Your account has been suspended as a security precaution."}"#;
         assert!(body_signals_recoverable(raw)); // "suspend" + "security precaution"
         assert!(!body_signals_auth_invalid(raw));
@@ -1662,11 +1634,11 @@ mod tests {
 
     #[test]
     fn throttling_403_is_ambiguous_not_invalid() {
-        // #2 回归:ThrottlingException / 429-语义出现在 403 体里 → AuthAmbiguous(冷却),不永久禁用。
+        // #2 回归:ThrottlingException / 429-语义出现在 403 体里 → AuthAmbiguous,不永久禁用。
         let raw = r#"{"__type":"ThrottlingException","message":"Rate exceeded"}"#;
         assert!(body_signals_recoverable(raw));
         assert_eq!(classify_with_body(403, raw), FailureKind::AuthAmbiguous);
-        // 429 状态码本身归 Transient(与体无关):限流是"这次不走运",不是账号坏了。
+        // 429 状态码本身归 Transient(与体无关):限流不等于账号坏了。
         assert_eq!(classify_with_body(429, raw), FailureKind::Transient);
     }
 
@@ -1709,23 +1681,23 @@ mod tests {
             classify_with_body(402, r#"{"reason":"MONTHLY_REQUEST_COUNT"}"#),
             FailureKind::Quota
         );
-        // 非 402/429 状态码但体里带配额标记 → 仍归 Quota。
+        // 其它状态码(如 400)但体里带配额标记 → 仍归 Quota。
         assert_eq!(
             classify_with_body(400, r#"{"reason":"MONTHLY_REQUEST_COUNT"}"#),
             FailureKind::Quota
         );
-        // 非 402/429 且无配额标记 → Transient。
+        // 其它状态码且无配额标记 → Transient。
         assert_eq!(
             classify_with_body(500, "internal error"),
             FailureKind::Transient
         );
     }
 
-    /// 封禁必须能从"异常"里被单独识别出来 —— 否则运维在 1000 个账号里分不清哪些是被上游
+    /// 封禁必须能从"异常"里被单独识别出来 —— 否则账号多时运维分不清哪些是被上游
     /// 停用、哪些只是限流,而两者的处置完全不同(前者要换号,后者等一会儿就好)。
     #[test]
     fn status_reason_separates_ban_from_the_other_recoverable_failures() {
-        // 优先级:上游停用账号时响应体常常同时带限流措辞,先匹配限流会把封禁误报成限流。
+        // 优先级:上游停用账号时响应体可能同时带限流措辞,先匹配限流会把封禁误报成限流。
         assert_eq!(
             status_reason_from_body(
                 r#"{"__type":"AccessDeniedException","message":"Your User ID is suspended. Too many requests"}"#
@@ -1749,12 +1721,11 @@ mod tests {
 
     /// 刷新失败的原因必须能和"过期了刷一下就好"区分开。
     ///
-    /// 今天线上就栽在这:上游对整批账号回 `access_denied`,而失败原因既没落日志也没进状态,
-    /// 面板上只看到"账号全过期了" —— 运维无从判断是账号被上游处置了、还是中转自己坏了,
-    /// 只能手工拿凭据去 curl 上游才问得出来。
+    /// 上游拒绝续期时回 `access_denied`。不单列的话,运维无从判断是续期被上游拒绝、
+    /// 还是中转自己出了问题。
     #[test]
     fn refresh_denial_is_distinguishable_from_a_merely_expired_token() {
-        // 上游明确拒绝续期:刷多少次都没用,必须单列。
+        // 上游明确拒绝续期,必须单列。
         assert_eq!(
             refresh_reason_from(
                 400,
@@ -1767,7 +1738,7 @@ mod tests {
             refresh_reason_from(400, r#"{"error":"invalid_grant"}"#),
             StatusReason::RefreshDenied
         );
-        // 令牌过期是可自愈的,绝不能和上面混为一档。
+        // 令牌过期是可自愈的,不能和上面混为一档。
         assert_eq!(
             refresh_reason_from(400, r#"{"error":"expired_token"}"#),
             StatusReason::TokenExpired
@@ -1789,7 +1760,7 @@ mod tests {
         p.report_failure_with_reason("a", FailureKind::AuthAmbiguous, StatusReason::Banned, 0);
         assert_eq!(p.stats(0)[0].status_reason, "banned");
 
-        // 分类只影响展示:AuthAmbiguous 单次不禁用,账号仍可选。
+        // 原因不改禁用判定:AuthAmbiguous 单次不置 disabled(选号由 Banned 结论另行挡住)。
         assert!(!p.stats(0)[0].disabled);
 
         p.report_success("a");
@@ -1802,8 +1773,7 @@ mod tests {
 
     /// `REQUEST_BODY_INVALID` 是**确定性**请求错误:不重试、不罚账号,直接把话说清。
     ///
-    /// 回归:此前它落在可重试档,于是一条畸形请求(最常见是空的工具描述)会连烧几个账号的
-    /// 重试配额,最后还回一个语焉不详的 502 —— 线上实测一次打了 4 个账号。
+    /// 归进可重试档的话,一条畸形请求会跨账号重试一遍,最后只回一个看不出原因的 502。
     #[test]
     fn request_body_invalid_is_deterministic_not_retryable() {
         let body = r#"{"message":"Invalid tool use format.","reason":"REQUEST_BODY_INVALID"}"#;
@@ -1850,8 +1820,7 @@ mod tests {
 
     /// Priority 档换号时取**优先级最小**的账号(数字越小越优先)。
     ///
-    /// 回归:`priority` 此前只是 `weight` 的别名,而 `weight` 只在 balanced 档起作用 ——
-    /// 于是"设置优先级"这个按钮在默认档位下是个空操作,运营者无法决定先用哪些号。
+    /// `priority` 与 `weight` 互不影响:后者只在 balanced 档起作用。
     #[test]
     fn priority_decides_who_takes_over() {
         // 池内顺序故意与优先级相反,确保测的是优先级而不是顺序
@@ -1871,7 +1840,7 @@ mod tests {
         assert_eq!(p.select_for_model(0, &none, None, None).unwrap().id, "low");
     }
 
-    /// 缺省优先级是 999(最低):导入的账号一律如此,要更高得手工改。
+    /// 缺省优先级是 999:凭据没带 `priority` 时取这个值。
     #[test]
     fn imported_credentials_default_to_the_lowest_priority() {
         let json = r#"[{"id":1,"accessToken":"a","refreshToken":"r","authMethod":"social"}]"#;
@@ -1883,8 +1852,7 @@ mod tests {
     /// 记下"某账号不支持某模型"后,后续选号直接跳过它。
     ///
     /// 动机:可用模型由订阅档位决定,是账号的稳定属性。不记的话,池里混着 FREE 与付费档时,
-    /// **每个** opus 请求都要把所有 FREE 账号挨个撞一遍才轮到支持它的那个 —— 线上实测
-    /// 一次请求白打了 13 次上游 400。
+    /// opus 请求可能先落到不支持它的账号上,失败后再换号。
     #[test]
     fn accounts_known_not_to_support_a_model_are_skipped() {
         let mut p = Pool::new(vec![cred("free", 1), cred("power", 1)], LbMode::Priority);
@@ -1921,13 +1889,9 @@ mod tests {
         assert!(p.select_for_model(0, &none, None, Some("opus")).is_none());
     }
 
-    /// 配额耗尽要**按恢复时刻落盘**,重启后不必重新学一遍;到点自动回池。
+    /// 额度耗尽要**按恢复时刻落盘**:重启后在该时刻之前仍不可选,过了该时刻恢复可选。
     ///
-    /// 回归:此前只置内存态 `disabled`,于是每次重启/部署都把"谁没额度"忘光。而"学"的代价
-    /// 是用户的**前几次请求连续失败** —— 线上实测 13 个耗尽号要连烧 2 次 502 才收敛,
-    /// 发版频繁时几乎每次都要重来一遍。
-    ///
-    /// 与封禁的区别在于**它会自愈**:配额有明确的恢复时刻,故落盘也不怕把账号写死。
+    /// 与封禁的区别:配额有恢复时刻,故落盘不会把账号写死。
     #[test]
     fn quota_exhaustion_persists_with_a_reset_time_and_self_heals() {
         let now = 1_700_000_000u64;
@@ -1939,14 +1903,14 @@ mod tests {
         let reset = snap[0].quota_reset_unix.expect("必须记下恢复时刻");
         assert!(reset > now, "恢复时刻应在将来");
 
-        // 用这份快照重建池(等价于重启)——账号仍不可选,不必重新学
+        // 用这份快照重建池(等价于重启)——账号仍不可选
         let mut restarted = Pool::new(snap.clone(), LbMode::Priority);
         assert!(
             restarted.select(now + 60).is_none(),
             "重启后仍应记得它没额度"
         );
 
-        // 到点自动回池,不用手工重置
+        // 重启后的池里到点即可选,不用手工重置
         assert!(
             restarted.select(reset + 1).is_some(),
             "过了恢复时刻应自动可用"
@@ -1969,10 +1933,8 @@ mod tests {
         );
     }
 
-    /// 运行期的"停止使用"**绝不能**落盘,否则"重启即复活"是句空话。
-    ///
-    /// 回归:`snapshot_credentials` 曾把运行时的 `Entry::disabled` 覆写进 `cred.disabled`,
-    /// 于是一次配额耗尽或两次 401/403 就把账号永久写死在磁盘上。线上真的死过账号。
+    /// 运行期的停用(`Entry::disabled`)**不得**写进落盘的 `cred.disabled`:否则一次额度耗尽
+    /// 或两次 401/403 就把账号永久写死在磁盘上。
     #[test]
     fn runtime_stop_does_not_leak_into_the_persisted_snapshot() {
         let mut p = Pool::new(vec![cred("a", 1), cred("b", 1)], LbMode::Priority);
@@ -1984,7 +1946,7 @@ mod tests {
         let a = snap.iter().find(|c| c.id == "a").unwrap();
         assert!(!a.disabled, "运行期停用不得落盘");
 
-        // 连续鉴权失败 → 同样只在内存
+        // 鉴权失败达阈值 → 同样只在内存
         p.report_failure("b", FailureKind::AuthAmbiguous, 100);
         p.report_failure("b", FailureKind::AuthAmbiguous, 100);
         let snap = p.snapshot_credentials();
@@ -2010,8 +1972,8 @@ mod tests {
 
     /// 从管理面加进来的账号也必须在入池那一刻冻结机器 ID。
     ///
-    /// 回归:启动时的那一遍冻结只覆盖已在文件里的凭据。新增路径不补的话,后加的每个号
-    /// 都回到"每刷新一次换一台机器"的老毛病上 —— 而运营者恰恰是靠管理面加号的。
+    /// 启动时的那一遍冻结只覆盖已在文件里的凭据。新增路径不补的话,后加账号的机器 ID 会随
+    /// refreshToken 轮换而变。
     #[test]
     fn newly_added_credentials_get_a_frozen_machine_id() {
         let mut p = Pool::new(vec![], LbMode::Priority);
@@ -2030,9 +1992,9 @@ mod tests {
 
     /// 新加进来的账号必须**当场**参与选号,而不是等在用的那个坏掉才轮到。
     ///
-    /// Priority 档是粘滞的:不解除粘滞的话,运营者新导入一个更高优先级的号(比如刚买的
+    /// Priority 档是粘滞的:不解除粘滞的话,运营者新导入一个更高优先级的号(比如
     /// 大额度账号),池子仍旧粘在旧号上,要等旧号坏了才切——面板上号已经在了,流量却
-    /// 纹丝不动。这与"改优先级必须当场生效"是同一条纪律,此前只落在 `set_priority` 一个入口。
+    /// 纹丝不动。这与"改优先级必须当场生效"是同一条纪律。
     #[test]
     fn adding_a_higher_priority_account_takes_effect_immediately() {
         let mut p = Pool::new(vec![cred("old", 1)], LbMode::Priority);
@@ -2048,7 +2010,7 @@ mod tests {
         );
     }
 
-    /// `is_current` 必须如实反映粘住的那个账号(此前管理接口硬编码 false)。
+    /// `is_current` 必须如实反映粘住的那个账号。
     #[test]
     fn stats_report_which_account_is_current() {
         let mut p = Pool::new(vec![cred("a", 1), cred("b", 1)], LbMode::Priority);
@@ -2066,10 +2028,6 @@ mod tests {
     fn priority_sticks_to_one_account_instead_of_rotating() {
         let mut p = Pool::new(vec![cred("a", 1), cred("b", 1)], LbMode::Priority);
         // 粘滞:连续挑 50 次必须**始终是同一个账号**。
-        //
-        // 此前这里钉的是相反的行为(每次换一个),而那正是上游最容易识别的形状:
-        // 同一个出口 IP 上几百个不同 machineId 在秒级交替。真实客户端永远是
-        // "一台机器、一个账号、连续干活"。
         let first = p.select(0).unwrap().id;
         for _ in 0..50 {
             assert_eq!(
@@ -2112,8 +2070,7 @@ mod tests {
         assert!(p.select_with_exclude(0, &none, None).is_some());
     }
 
-    /// 绑定必须在**选号层**生效,而不是"值传到了就算数":上一轮的修复只把白名单塞进请求
-    /// 扩展、没人读,回归测试却只断言扩展在场,于是绑定形同虚设。这里直接断言选出来的账号。
+    /// 绑定必须在**选号层**生效,而不是"值传到了就算数",故这里直接断言选出来的账号。
     #[test]
     fn binding_restricts_selection_to_whitelisted_accounts() {
         use std::collections::HashSet;
@@ -2122,7 +2079,7 @@ mod tests {
             vec![cred("3", 1), cred("7", 1), cred("9", 1)],
             LbMode::Priority,
         );
-        // 只绑 7 号:轮询转多少圈都只能选到 7。
+        // 只绑 7 号:选多少次都只能选到 7。
         let only7 = BoundCredentialIds(vec![7]);
         for _ in 0..10 {
             assert_eq!(
@@ -2142,10 +2099,10 @@ mod tests {
                 "3"
             );
         }
-        // 白名单指向池里不存在的账号 → 选不出(fail-closed,绝不回落到未授权账号)。
+        // 白名单指向池里不存在的账号 → 选不出(fail-closed,不回落到未授权账号)。
         let ghost = BoundCredentialIds(vec![4242]);
         assert!(p.select_with_exclude(0, &none, Some(&ghost)).is_none());
-        // 白名单里唯一的账号进冷却 → 同样选不出,不会漏给别的健康账号。
+        // 白名单里唯一的账号因额度耗尽停用 → 同样选不出,不会漏给别的健康账号。
         p.report_failure("7", FailureKind::Quota, 100);
         assert!(p.select_with_exclude(200, &none, Some(&only7)).is_none());
         assert!(p.select_with_exclude(200, &none, None).is_some()); // 不受限时仍有健康账号
@@ -2168,13 +2125,13 @@ mod tests {
     fn select_with_exclude_still_skips_disabled_and_cooldown() {
         use std::collections::HashSet;
         let mut p = Pool::new(vec![cred("a", 1), cred("b", 1)], LbMode::Priority);
-        // b 进入配额冷却;排除集为空但 b 仍不可选 → 只剩 a。
+        // b 因额度耗尽停用;排除集为空但 b 仍不可选 → 只剩 a。
         p.report_failure("b", FailureKind::Quota, 100);
         let none: HashSet<String> = HashSet::new();
         for _ in 0..5 {
             assert_eq!(p.select_with_exclude(200, &none, None).unwrap().id, "a");
         }
-        // 再把 a 也排除 → 无可选(b 冷却中 + a 被排除)。
+        // 再把 a 也排除 → 无可选(b 已停用 + a 被排除)。
         let mut ex = HashSet::new();
         ex.insert("a".to_string());
         assert!(p.select_with_exclude(200, &ex, None).is_none());
@@ -2188,15 +2145,15 @@ mod tests {
         assert_eq!(kind, FailureKind::AuthInvalid);
         p.report_failure("a", kind, 100);
         assert_eq!(p.active_count(100), 0); // 已禁用
-        assert_eq!(p.active_count(1_000_000), 0); // 永不恢复
+        assert_eq!(p.active_count(1_000_000), 0); // 不随时间恢复
         assert!(p.select(1_000_000).is_none());
     }
 
     #[test]
     fn ambiguous_auth_stops_the_account_after_strikes_and_does_not_come_back() {
-        // 裸 403(无失效信号)——上游的封停响应正落在这一档。
+        // 裸 403(无失效信号)。
         //
-        // 池里放**两个**账号:只剩一个时会触发"全池皆停"的自愈(见
+        // 池里放**两个**账号:只有一个时,它停用后会触发"选不出账号"的自愈(见
         // `select_excluding_for_model`),那是另一条刻意的规则,会把这里要测的东西盖掉。
         let mut p = Pool::new(vec![cred("a", 1), cred("b", 1)], LbMode::Priority);
         let kind = classify(403);
@@ -2209,30 +2166,24 @@ mod tests {
             "b",
             "达阈值后停用,应换到另一个号"
         );
-        // 关键:**不再**"冷却 5 分钟又回池"。旧行为让一个已被上游封停的账号每 5 分钟
-        // 被重新拿去打一次,永不停止 —— 几百个号就是一条持续的 401/403 背景流。
-        //
-        // 注意这里要**再放一个健康账号进来**才测得准:池里只剩这一个号时会触发"全池皆停"
-        // 的自愈(见 `select_excluding_for_model`),那是另一条刻意的规则 —— 服务常驻,
-        // 上游抖一阵把所有号判停后总得有条出路。有别的号可选时,判停的这个就该一直靠边站。
+        // 关键:停用不随时间解除。有别的号可选时,判停的这个不会自行回池。
         assert_eq!(
             p.select(100 + 5 * 60 + 1).unwrap().id,
             "b",
             "被判不可用的账号不该在冷却后自行回池"
         );
         assert_eq!(p.select(100 + 86_400).unwrap().id, "b");
-        // 同样只是内存态:重启或管理员重置可复活,避免把上游一次权限抖动变成永久损失。
+        // 只是内存态:重启或管理员重置可复活,避免把上游一次权限抖动变成永久损失。
         p.reset_failures("a");
         assert!(p.select(100 + 86_400).is_some(), "重置后应可复活");
     }
 
     /// 全池都被**运行期**判停时要有自愈:放回来重试一轮,而不是就此彻底不可用。
     ///
-    /// 服务是常驻的。上游抖一阵把所有账号都判停后,若没有出路,池子会一直死到有人重启或
-    /// 逐个点重置 —— 而抖动本身可能早就过去了。这是"坏号不回池"那条纪律的反面代价。
+    /// 服务是常驻的。上游抖一阵把所有账号都判停后,若没有出路,池子要等人重启或逐个点重置
+    /// 才能恢复。
     ///
-    /// 但**三类不放**:持久禁用(管理员关的)、上游确证的封禁、尚未到恢复时刻的配额。
-    /// 那三类都不是抖动。
+    /// 但**三类不放**:持久禁用、上游确证的封禁、尚未到恢复时刻的配额。
     #[test]
     fn a_fully_stopped_pool_heals_itself_but_not_for_the_three_hard_verdicts() {
         let now = 1_000u64;
@@ -2263,15 +2214,13 @@ mod tests {
         let mut p = Pool::new(vec![cred("a", 1)], LbMode::Priority);
         p.report_failure("a", FailureKind::Quota, 100);
         assert!(p.select(200).is_none());
-        // 关键:**不会**在 30 分钟后自己回来。月度额度不会在半小时后长回来,旧行为等于
-        // 让这个号每 30 分钟去撞一次必然失败的墙(一天 48 次),几百个号叠成一条持续的
-        // 402 背景流。
+        // 关键:恢复时刻之前**不会**像冷却那样过一会儿就自己回来。
         assert!(
             p.select(100 + 30 * 60 + 1).is_none(),
             "配额耗尽的账号不该自行回池"
         );
         assert!(p.select(100 + 86_400).is_none(), "一天后同样不该自行回池");
-        // 只是内存态:管理员重置即复活(不必等下个计费周期手工捞)。
+        // 管理员重置会同时清掉内存停用与恢复时刻,账号随即可选。
         p.reset_failures("a");
         assert!(p.select(100 + 86_400).is_some(), "重置后应可复活");
     }
@@ -2310,7 +2259,7 @@ mod tests {
         assert!(count_a >= 2 * count_b);
     }
 
-    /// set_mode 运行期切换即时改变选择行为:priority 下等权轮转两账号各半;
+    /// set_mode 运行期切换即时改变选择行为:priority 下粘住同一个账号;
     /// 切到 balanced 后高权(a:3)明显多于低权(b:1)。证明 admin PUT load-balancing
     /// 调 pool.set_mode 后无需重建池即生效。
     #[test]
@@ -2364,7 +2313,7 @@ mod tests {
         assert_eq!(p.rpm_of("nope", 1000), None);
         // 初始 0
         assert_eq!(p.rpm_of("a", 1000), Some(0));
-        // 选 3 次(a、b、a):a 计 2、b 计 1(Priority 轮转)
+        // 选 3 次:两账号的窗口计数之和为 3
         p.select(1000);
         p.select(1000);
         p.select(1000);
@@ -2442,8 +2391,7 @@ mod tests {
         p.report_failure("a", FailureKind::Quota, 100);
         let stats = p.stats(100);
         assert_eq!(stats[0].failures, 1);
-        // 配额耗尽现在是"停用"而不是"冷却中":面板要如实显示这个号本周期不会再被用,
-        // 而不是显示一个 30 分钟后会自己好的倒计时。
+        // 额度耗尽是"停用"而不是"冷却中",面板不该显示冷却倒计时。
         assert!(stats[0].disabled);
         assert!(!stats[0].in_cooldown);
     }
@@ -2645,25 +2593,25 @@ mod tests {
             FailureKind::Transient
         );
         assert_eq!(classify_refresh_failure(0, ""), FailureKind::Transient);
-        // 可自愈信号优先短路 → 冷却,绝不永久禁用。
+        // 可自愈信号优先短路 → AuthAmbiguous,不永久禁用。
         assert_eq!(
             classify_refresh_failure(400, r#"{"__type":"ThrottlingException"}"#),
             FailureKind::AuthAmbiguous
         );
-        // 401/403 但无确证(上游只说 "Bad credentials")→ 冷却,不禁用。
+        // 401/403 但无确证(上游只说 "Bad credentials")→ AuthAmbiguous,不永久禁用。
         assert_eq!(
             classify_refresh_failure(401, r#"{"message":"Bad credentials"}"#),
             FailureKind::AuthAmbiguous
         );
-        // 刷新被限流同样是"这次不走运",退避重试即可 —— 不是账号额度耗尽。
+        // 刷新被限流是瞬时错误,不是账号额度耗尽。
         assert_eq!(classify_refresh_failure(429, ""), FailureKind::Transient);
     }
 
     /// 永久禁用只允许发生在上游"真的在报授权作废"的状态码(400/401/403)上;其余状态码
-    /// 哪怕体里恰好带 invalid 字样(网关 HTML 错误页/代理文案),也只能冷却。
+    /// 哪怕体里恰好带 invalid 字样(网关 HTML 错误页/代理文案),也不得永久禁用。
     #[test]
     fn classify_refresh_failure_confines_permanent_disable_to_auth_statuses() {
-        // (a) 5xx + 看着像 invalid_grant 的体 → 冷却,**不**永久禁用。
+        // (a) 5xx + 看着像 invalid_grant 的体 → AuthAmbiguous,**不**永久禁用。
         for status in [500u16, 502, 503, 504] {
             assert_eq!(
                 classify_refresh_failure(status, r#"{"error":"invalid_grant"}"#),
@@ -2671,7 +2619,7 @@ mod tests {
                 "status {status} 不得因体里带 invalid_grant 就永久禁用"
             );
         }
-        // 网关/代理返回的 HTML 错误页里出现 "...is invalid." 之类措辞,同样只冷却。
+        // 网关/代理返回的 HTML 错误页里出现 "...is invalid." 之类措辞,同样不永久禁用。
         assert_eq!(
             classify_refresh_failure(
                 502,
@@ -2745,7 +2693,7 @@ mod tests {
 
     #[test]
     fn unconfirmed_refresh_downgrades_auth_invalid_to_cooldown() {
-        // 换新令牌因传输层错误未成行 → 紧随其后的 AuthInvalid 缺乏确证,降级为冷却而非永久禁用。
+        // 换新令牌因传输层错误未成行 → 紧随其后的 AuthInvalid 缺乏确证,降级为 AuthAmbiguous。
         let mut p = Pool::new(vec![cred("a", 1)], LbMode::Priority);
         assert!(p.note_refresh_transport_failure("a"));
         p.report_failure("a", FailureKind::AuthInvalid, 100);
@@ -2774,7 +2722,7 @@ mod tests {
         let mut p = Pool::new(vec![cred("1", 1), cred("2", 1)], LbMode::Priority);
         let (id3, _) = p.add_credential(cred("ignored", 1));
         assert_eq!(id3, "3");
-        // 删掉末号账号后再新增:**不得**复用 3(旧的 max+1 会复用)。
+        // 删掉末号账号后再新增:**不得**复用 3(按 max+1 分配就会复用)。
         assert!(p.remove_credential("3"));
         let (id4, _) = p.add_credential(cred("ignored", 1));
         assert_eq!(id4, "4", "已删除的编号不得被复用");
@@ -2845,9 +2793,7 @@ mod tests {
         assert!(!serialized.contains("refreshToken"));
     }
 
-    /// 封禁不是计时器能解除的:上游原话是「账号已锁定,请联系客服验证身份」。
-    /// 此前 `is_active` 只看 disabled+冷却,冷却一过封禁号就回到可用池——面板挂着
-    /// 「封禁」标签、`available` 却把它算在内,两个数字互相矛盾。
+    /// 封禁不是计时器能解除的:无论过多久,封禁号都不得被选中,也不得计入可用数。
     #[test]
     fn banned_account_is_neither_active_nor_counted_nor_selected() {
         let mut p = Pool::new(vec![cred("a", 1), cred("b", 1)], LbMode::Priority);
@@ -2868,7 +2814,7 @@ mod tests {
         }
     }
 
-    /// 封禁号被挡在池外后永远轮不到一次成功来清标签,「重置」是它唯一的出口。
+    /// 封禁号被挡在选号之外,等不到一次成功来清标签,要靠「重置」放回。
     /// 只清计时器不清结论的话,这个按钮对封禁号就是空操作。
     #[test]
     fn reset_clears_the_banned_verdict_so_the_account_can_come_back() {
@@ -2883,9 +2829,8 @@ mod tests {
         assert!(p.select(0).is_some());
     }
 
-    /// 封禁结论必须跨重启活下来。只活在内存里的话,每次重启/发版都会把它抹掉,
-    /// 账号悄悄回到可用池,直到再失败一次才重新被挡——「253 个账号 1 个封禁、
-    /// 可用数却是 253」这件事就会在每次重启后重现。
+    /// 封禁结论必须跨重启活下来。只活在内存里的话,重启就会把它抹掉,账号重新变成可选,
+    /// 直到再失败一次才又被挡住。
     #[test]
     fn banned_verdict_survives_a_restart() {
         let mut p = Pool::new(vec![cred("a", 1), cred("b", 1)], LbMode::Priority);
@@ -2922,9 +2867,8 @@ mod tests {
     /// 上游对超长请求回 `400 CONTENT_LENGTH_EXCEEDS_THRESHOLD`。这是**请求本身**的问题,
     /// 换任何账号都同样失败,故必须判成 `InvalidRequest`(不重试/不冷却/不累计 strike)。
     ///
-    /// 此前只认 `INVALID_MODEL_ID`,这个码落进了 `Transient`,于是一个超长请求被跨账号重试
-    /// 一遍、**每换一个账号就记一次失败**。线上实测:一个下午把 253 个健康账号打成 149 个
-    /// 带伤、26 个进冷却,可用池缩水后开始回 503「no available upstream account」。
+    /// 落进 `Transient` 的话,一个超长请求会跨账号重试一遍,**每换一个账号就记一次 strike**,
+    /// 可能让健康账号进冷却。
     #[test]
     fn oversized_request_is_a_request_error_not_an_account_failure() {
         let body =
@@ -2948,7 +2892,7 @@ mod tests {
         assert_eq!(p.active_count(0), 1, "账号必须仍然可用");
     }
 
-    /// 两种 `InvalidRequest` 的文案必须分开:笼统套一句"模型不可用"会把"上下文超长"
+    /// 不同 reason 的文案必须分开:笼统套一句"模型不可用"会把"上下文超长"
     /// 讲成完全无关的另一回事,使用者照着去换模型,换多少次都没用。
     #[test]
     fn message_names_the_actual_reason() {
@@ -2965,8 +2909,8 @@ mod tests {
     }
 
     /// `TOOL_CONFIG_MISSING` 是兜底档:正常情况下中枢不该造出这种请求(转换层会从历史补齐
-    /// 工具规格),但万一仍然发生,必须当场以 400 告知,而**不是**当成瞬时错误跨账号重试
-    /// 一遍——线上实测那样会在半小时里波及 25 个账号。
+    /// 工具规格),但万一仍然发生,必须当场以 400 告知,而**不是**当成瞬时错误跨账号重试,
+    /// 给健康账号记 strike。
     #[test]
     fn missing_tool_config_is_a_request_error_not_an_account_failure() {
         let body = r#"{"message":"Bedrock error message: The toolConfig field must be defined when using toolUse and toolResult content blocks.","reason":"TOOL_CONFIG_MISSING"}"#;
@@ -2986,7 +2930,6 @@ mod tests {
     ///
     /// 它取不到 bearer,又因为 `is_api_key()` 取并集而被判定为 API Key 凭据(故不刷新),
     /// 留在池里只会在跨账号重试里反复空转 —— 每次选中都在同一处失败。
-    /// (照观测补齐。)
     #[test]
     fn a_credential_claiming_api_key_without_one_is_disabled_on_load() {
         let mut c = cred("bad", 1);

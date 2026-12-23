@@ -1,8 +1,8 @@
 //! Kiro 账号凭据模型与磁盘读写(credentials.json)。
-//! 字段与真机 credentials.json 格式对齐(照观测,见 §7 校准清单),代码为本项目自写:
+//! 字段与 credentials.json 格式对齐(见契约 §7):
 //! - `auth` 的 wire 名是 `authMethod`(非 `auth`)。
 //! - `expiresAt` 在磁盘上是 RFC3339 字符串,内部仍存 unix 秒(`expires_at_unix`)。
-//! - `id` 在磁盘上是整数,内部统一存 String 以兼容旧数据/其它来源的字符串 id。
+//! - `id` 读取时兼容整数和字符串,内部及保存时都是字符串;管理接口按前端字段需要转换为数值。
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
@@ -31,7 +31,7 @@ pub enum Provider {
     ApiKey,
 }
 
-/// 优先级缺省值:所有导入的账号都是它。数字越小越优先,故 999 = 最低。
+/// 优先级缺省值:凭据没有指定优先级时用它。数字越小越优先。
 pub const DEFAULT_PRIORITY: u32 = 999;
 
 fn default_priority() -> u32 {
@@ -93,7 +93,7 @@ pub struct Credential {
     ///
     /// API Key 凭据没有这个概念,导入时通常也不带该键;缺省落 0,并由
     /// [`is_expired`](Self::is_expired) / [`expires_soon`](Self::expires_soon) 对这类凭据
-    /// 恒答"未过期"——否则 0 会被读成"1970 年就过期了",账号一进池就被判死。
+    /// 恒答"未过期"——否则 0 会被读成早已过期。
     #[serde(
         default,
         rename = "expiresAt",
@@ -101,8 +101,8 @@ pub struct Credential {
         serialize_with = "se_expires_at_rfc3339"
     )]
     pub expires_at_unix: u64,
-    /// 数据面 region;磁盘上多数账号无此键(见契约 §7),缺省回落 `us-east-1`。
-    /// (真机 credentials.json 携带的 `authRegion`/`subscriptionTitle` 等额外键由 serde 忽略,
+    /// 数据面 region;缺该键时回落 `us-east-1`(见契约 §7)。
+    /// (credentials.json 携带的 `authRegion`/`subscriptionTitle` 等额外键由 serde 忽略,
     ///  不做别名映射。)
     #[serde(default = "default_region")]
     pub region: String,
@@ -127,11 +127,10 @@ pub struct Credential {
     /// 选号优先级:**数字越小越优先**。缺省 999。
     ///
     /// Priority 档换号时取**优先级最小**的可用账号(同级则按池内顺序)。这让"哪些号先用"
-    /// 成为可运营的策略:比如把付费档/大额度的号设成 100,让它优先顶上;而**所有导入进来的
-    /// 号一律 999**,需要更高就手工改 —— 默认不猜、由运营者显式决定。
+    /// 成为可运营的策略:比如把付费档/大额度的号设成 100,让它优先顶上。没指定的一律取缺省值
+    /// —— 默认不猜、由运营者显式决定。
     ///
-    /// 与 `weight` 无关:后者只在 `balanced` 档按权重铺开时起作用。此前二者被混成一个字段,
-    /// 于是"设置优先级"实际改的是权重,而 Priority 档根本不看它。
+    /// 与 `weight` 无关:后者只在 `balanced` 档按权重铺开时起作用。
     #[serde(default = "default_priority")]
     pub priority: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,18 +146,14 @@ pub struct Credential {
     /// 最近一次失败的结论,落盘那份(取值见 `pool::StatusReason::as_str`)。
     ///
     /// 只有**结论**落盘,strike 计数与冷却截止时刻不落——后两者是计时器,重启后从零开始
-    /// 无非是让账号早点重试一次,无害。结论不同:`banned` 会把账号挡在池外,若只活在内存里,
-    /// 每次重启/发版都会把它抹掉,账号悄悄回到可用池,直到再失败一次才重新被挡——于是
-    /// 「253 个账号有 1 个封禁,可用数却是 253」这件事会在每次重启后重现。
+    /// 无非是让账号早点重试一次,无害。结论不同:`banned` 会把账号挡在选号之外,若只活在内存里,
+    /// 重启就会把它抹掉,账号重新变成可选,直到再失败一次才又被挡住。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_reason: Option<String>,
     /// 该账号出站走的代理(`http://` / `https://` / `socks5://`)。
     ///
     /// 优先级:**凭据级 > 全局 `proxyUrl` > 直连**。特殊值 `"direct"`(不分大小写)表示
     /// 这个账号**显式不走代理**,即便全局配了也不走。
-    ///
-    /// 为什么按账号分:数据面已经做到"一条连接一个账号",但整池仍从同一个出口 IP 发出。
-    /// 真实用户是一人一机一 IP,几十个账号共用一个 IP 是这条链上最后一处对不上的地方。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,15 +162,14 @@ pub struct Credential {
     pub proxy_password: Option<String>,
     /// 配额恢复时刻(unix 秒)。**落盘**。
     ///
-    /// 配额耗尽此前只置内存态 `disabled`,于是**每次重启/部署都把"谁没额度"忘光**、
-    /// 重新学一遍 —— 而学的代价是用户的前几次请求连续失败(实测 13 个耗尽号要连烧 2 次
-    /// 502 才收敛)。发版频繁时这几乎每次都要重来一遍。
+    /// 在此时刻之前账号不参与选号,重启后依然有效,不必拿用户的请求重新试出"谁没额度"。
+    /// 取值优先用上游的 `nextResetAt`,拿不到时按下个自然月初估。
     ///
-    /// 配额和封禁不同:它有**明确的恢复时刻**(上游 `nextResetAt`)。既然知道什么时候好,
-    /// 就该按时间记下来 —— 到点自动回池,不必手工重置,也不怕落盘把一个会自愈的账号写死。
+    /// 到点后这道门槛自动放行,故落盘不会把账号写死;它不负责解除本进程内的运行时停用,
+    /// 见 `pool::FailureKind::Quota`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_reset_unix: Option<u64>,
-    /// 凭据级上游身份覆盖。
+    /// 凭据级上游客户端身份覆盖。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
 }
@@ -259,7 +253,7 @@ impl Credential {
     /// 这类凭据取不到 bearer,又因为 [`is_api_key`](Self::is_api_key) 取并集而通过了
     /// "是 API Key 凭据"的判定,于是每次被选中都在同一处失败 —— 不刷新(API Key 本就不刷)、
     /// 也没有可用的 token,只能在跨账号重试里空转。故必须在**入池那一刻**就判出来并禁用,
-    /// 而不是留给运行时反复触发。(照观测补齐。)
+    /// 而不是留给运行时反复触发。
     pub fn is_invalid_api_key_config(&self) -> bool {
         self.auth == AuthMethod::ApiKey && self.kiro_api_key.is_none()
     }
@@ -284,10 +278,10 @@ impl Credential {
     }
 }
 
-/// 官方社交登录的默认 profile;已有值不得覆盖。
+/// 社交登录的默认 profile;已有值不得覆盖。
 pub const SOCIAL_DEFAULT_PROFILE: &str =
     "arn:aws:codewhisperer:us-east-1:699475941385:profile/EHGA3GRVQMUK";
-/// 官方 Builder ID 默认 profile。
+/// Builder ID 默认 profile。
 pub const BUILDER_ID_DEFAULT_PROFILE: &str =
     "arn:aws:codewhisperer:us-east-1:638616132270:profile/AAAACCCCXXXX";
 
@@ -327,7 +321,7 @@ pub fn load(path: &str) -> anyhow::Result<Vec<Credential>> {
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// 生成本次写盘专用的唯一临时路径:`{path}.tmp.{pid}.{counter}`。
-/// pid 隔离多进程、进程内单调计数器隔离并发写,故两个写者绝不会共享同一 tmp 文件
+/// pid 隔离多进程、进程内单调计数器隔离并发写,使两个写者不共享同一 tmp 文件
 /// (避免 fixed `{path}.tmp` 的交错写/rename 竞态损坏 credentials.json)。
 fn unique_tmp_path(path: &str) -> String {
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -335,7 +329,7 @@ fn unique_tmp_path(path: &str) -> String {
 }
 
 /// 陈旧 tmp 判定阈值:比这更久没被动过的 `{path}.tmp.*` 视为进程崩溃遗留的孤儿,可清。
-/// 取 5 分钟,远大于一次正常 save(写+fsync+rename,亚秒级),故绝不会误删并发写者正在写的 tmp。
+/// 取 5 分钟,远大于一次正常 save(写+fsync+rename)的预期耗时,避免误删并发写者正在写的 tmp。
 const STALE_TMP_AGE_SECS: u64 = 300;
 
 /// #11:清理同目录下遗留的孤儿 `{path}.tmp.*` 文件(进程在 tmp 写完与 rename 之间崩溃留下的)。
@@ -380,33 +374,26 @@ fn sweep_stale_tmp(path: &str) {
     }
 }
 
-/// 原子写 credentials.json:写唯一临时文件 → fsync(落数据到盘)→ rename 覆盖。
-///
-/// 持久性:rename 前对 tmp 文件 `sync_all`,确保进程/系统崩溃后要么是完整旧文件、
-/// 要么是完整新文件,绝不会半写或丢失已提交内容。tmp 路径按 pid+计数器唯一化,
-/// 并发写彼此隔离,不会交错污染。
-///
-/// #11:每次 save 顺手清理同目录下遗留的**孤儿** `{path}.tmp.*`(此前进程在 tmp 写完与 rename
-/// 之间崩溃留下的),仅清足够旧的,不碰并发写者正在写的新 tmp。
-/// 给还没有 `machineId` 的凭据一次性派生并**写入**机器 ID,返回补了几条。
-///
-/// 为什么必须冻结:派生材料是 `refreshToken`,而刷新响应会回带新的 refreshToken(我们照收
-/// 并覆盖)。不冻结的话,同一个账号每刷新一次就换一个 machineId —— 上游看到的是"这台机器
-/// 换了身份"或"这个账号换了机器",两种解读都指向凭据被共享。真实设备的机器 ID 是装机时
-/// 定下、终生不变的。
-///
-/// `config_machine_id` 若已设定合法值,则**不冻结**:那是"整池共用一个身份"的全局开关,
-/// 把它固化进每条凭据会让日后改配置失效(凭据级优先级高于配置级)。
-///
-/// 派生材料都缺(ksk 为空、refreshToken 也为空)时用按凭据 id 的稳定兜底,
-/// 绝不落到"空串派生"那个所有部署都一样的常量上。
-/// 给**单条**凭据补冻结机器 ID(已有则不动)。配置级 machineId 的抑制规则同
-/// [`freeze_machine_ids`],取值从进程级默认值读(新增账号的路径拿不到 `Config`)。
+/// 给**单条**凭据补冻结机器 ID,返回是否写入(已有合法值则不动)。配置级 machineId 的抑制
+/// 规则同 [`freeze_machine_ids`],取值从进程级默认值读(新增账号的路径拿不到 `Config`)。
 pub fn freeze_machine_id(cred: &mut Credential) -> bool {
     let cfg_mid = crate::kiro::provider::config_machine_id();
     freeze_machine_ids(std::slice::from_mut(cred), cfg_mid.as_deref()) == 1
 }
 
+/// 给没有合法 `machineId` 的凭据一次性派生并**写入**机器 ID,返回补了几条。
+///
+/// 合法与否以 `machine_id::normalize` 能否归一为准(32/64 位十六进制):合法的既有值原样保留,
+/// 不合法的既有值换成派生值。
+///
+/// 为什么必须冻结:OAuth 凭据的派生材料是 `refreshToken`,刷新响应带回新的 refreshToken 时
+/// 会覆盖旧值。不冻结的话机器 ID 会跟着变,而它必须在账号的整个使用期内保持不变。
+///
+/// `config_machine_id` 为合法值时**不冻结**:没有合法自带值的凭据此时用配置值,而凭据级优先级
+/// 高于配置级,把派生值固化进凭据会让配置失效。
+///
+/// 派生材料为空(API Key 凭据缺 ksk、OAuth 凭据缺 refreshToken)时用按凭据 id 的稳定兜底,
+/// 不落到"空串派生"那个固定常量上。
 pub fn freeze_machine_ids(creds: &mut [Credential], config_machine_id: Option<&str>) -> usize {
     if config_machine_id
         .and_then(crate::kiro::machine_id::normalize)
@@ -416,11 +403,8 @@ pub fn freeze_machine_ids(creds: &mut [Credential], config_machine_id: Option<&s
     }
     let mut n = 0;
     for c in creds.iter_mut() {
-        // 只有**能用**的既有值才跳过。此前这里是"有值就跳过",于是一条不合法的 machineId
-        // (例如带连字符的 36 位 UUID —— 归一只认 32/64 位十六进制)一旦落库就再也纠不回来:
-        // 消费方对不合法的值只能回落到"按当前 refreshToken 现算",而 refreshToken 每刷新一次
-        // 就换一个,账号于是每刷新一次就对上游换一台机器 —— 正是冻结本要防住的那件事,
-        // 而冻结自己把它短路掉了。
+        // 只有**合法**的既有值才跳过;不合法的旧值(例如带连字符的 36 位 UUID)在下面换成派生值。
+        // 留着它的话,消费方只能按当前 refreshToken 现算,机器 ID 会随 refreshToken 轮换而变。
         if c.machine_id
             .as_deref()
             .and_then(crate::kiro::machine_id::normalize)
@@ -442,6 +426,13 @@ pub fn freeze_machine_ids(creds: &mut [Credential], config_machine_id: Option<&s
     n
 }
 
+/// 原子写 credentials.json:写唯一临时文件 → fsync(落数据到盘)→ rename 覆盖(见 [`atomic_write`])。
+///
+/// rename 前对 tmp 文件 `sync_all`,使目标文件要么是完整旧内容、要么是完整新内容,不会半写。
+/// tmp 路径按 pid+计数器唯一化,并发写彼此隔离,不会交错污染。
+///
+/// #11:每次 save 顺手清理同目录下遗留的**孤儿** `{path}.tmp.*`(此前进程在 tmp 写完与 rename
+/// 之间崩溃留下的),仅清足够旧的,不碰并发写者正在写的新 tmp。
 pub fn save(path: &str, creds: &[Credential]) -> anyhow::Result<()> {
     let data = serde_json::to_vec_pretty(creds)?;
     atomic_write(path, &data).map_err(Into::into)
@@ -511,12 +502,11 @@ pub fn load_next_id(path: &str) -> Option<u64> {
 /// 重启后可能复用已删除账号的编号,而凭据本身必须先写成功。
 ///
 /// **必须与 credentials.json 本体同规格走 [`atomic_write`]**(tmp + fsync + rename),不能用裸
-/// `std::fs::write`:后者先把目标文件截断到 0 再写,而本函数在每次令牌刷新时都会被调用
-/// (`ensure_fresh` 每刷一次就落一次盘,生产上约千个账号即高频重复),崩溃/掉电落在那个窗口
-/// 就留下 0 字节或半截文件。读回时 [`load_next_id`] 解析不出 → 回落 `None` → 池退化成
-/// `max(现有 id)+1`:若被删掉的恰是编号最大的账号,下一个新账号就拿回它的编号,继承其
-/// 用量记录、并可能被旧令牌写回覆盖。fsync 后 rename 则保证任何时刻读到的要么是旧值、
-/// 要么是新值,绝不会是半截。
+/// `std::fs::write`:后者先把目标文件截断到 0 再写,而本函数随每次凭据落盘一起调用
+/// (令牌刷新、管理面增删改都会触发),崩溃/掉电落在那个窗口就留下 0 字节或半截文件。
+/// 读回时 [`load_next_id`] 解析不出 → 回落 `None` → 池退化成 `max(现有 id)+1`:若被删掉的
+/// 恰是编号最大的账号,下一个新账号就拿回它的编号,继承其用量记录、并可能被旧令牌写回覆盖。
+/// fsync 后 rename 则读到的要么是旧值、要么是新值,不会是半截。
 pub fn save_next_id(path: &str, next_id: u64) {
     if let Err(e) = atomic_write(&next_id_path(path), next_id.to_string().as_bytes()) {
         tracing::warn!("持久化账号 id 高水位失败(重启后可能复用已删除的账号编号): {e}");
@@ -525,8 +515,8 @@ pub fn save_next_id(path: &str, next_id: u64) {
 
 /// 序列化持久化活池凭据:在 `persist_lock` 临界区内取池快照 + 原子落盘,单一序列化点。
 ///
-/// #13(lost update)修复:所有凭据落盘(admin 增删改 + 刷新路径写回)都经此函数、共用同一把
-/// `persist_lock`,把「取快照 → 序列化 → 原子写」收敛成唯一临界区。因此:
+/// #13(lost update):管理面增删改与停机刷盘都经此函数,并与刷新路径共用同一把
+/// `persist_lock`,把「取快照 → 序列化 → 原子写」收敛成同一个临界区。因此:
 /// - 两个并发落盘不会交错(save 已是唯一 tmp + fsync + rename 原子);
 /// - 快照在持锁时才取,晚到的写不会用过期快照覆盖新状态(先改池、后在锁内重新快照 → 落最新)。
 ///
@@ -547,8 +537,8 @@ pub async fn persist_pool_credentials_serialized(
         (pool_lock.snapshot_credentials(), pool_lock.next_id_hint())
     };
     let owned_path = path.to_string();
-    // 写盘 + fsync 是阻塞 IO,不能占着 async 运行时的工作线程做(fsync 可长达数十毫秒,
-    // 期间该线程上的所有任务都被卡住)。挪到 blocking 线程池执行。
+    // 写盘 + fsync 是阻塞 IO,不能占着 async 运行时的工作线程做(期间该线程上的其它任务
+    // 都被卡住)。挪到 blocking 线程池执行。
     tokio::task::spawn_blocking(move || {
         save(&owned_path, &snapshot)?;
         save_next_id(&owned_path, next_id);
@@ -597,9 +587,8 @@ mod tests {
 
     /// 机器 ID 一次冻结之后,**refreshToken 轮换也不再改变它**。
     ///
-    /// 回归:此前 machineId 每次请求现算 `sha256("KotlinNativeAPI/" + 当前 refreshToken)`,
-    /// 而刷新响应会回带新的 refreshToken(我们照收覆盖)——于是同一个账号每刷新一次就换
-    /// 一台机器。真实设备的机器 ID 是装机时定下、终生不变的。
+    /// 不冻结时 machineId 按 `sha256("KotlinNativeAPI/" + 当前 refreshToken)` 现算,刷新响应
+    /// 带回新的 refreshToken 后就会改变。
     #[test]
     fn frozen_machine_id_survives_refresh_token_rotation() {
         let mut c = super::tests_support_cred();
@@ -609,7 +598,7 @@ mod tests {
         let frozen = c.machine_id.clone().expect("应已冻结");
         assert_eq!(frozen.len(), 64);
 
-        // 模拟一次刷新:上游回带新的 refreshToken
+        // 模拟一次带回新 refreshToken 的刷新
         c.refresh_token = "rotated-refresh-token".into();
         // 再冻结一次不应改动已有值(幂等)
         assert_eq!(
@@ -619,16 +608,14 @@ mod tests {
         assert_eq!(
             c.machine_id.as_deref(),
             Some(frozen.as_str()),
-            "轮换后必须仍是同一台机器"
+            "轮换后机器 ID 必须不变"
         );
     }
 
     /// 冻结必须换掉**用不了**的既有 machineId,而不是见到"有值"就跳过。
     ///
-    /// 一个不合法的值(例如带连字符的 36 位 UUID,`normalize` 只认 32/64 位十六进制)
-    /// 一旦落库,消费方对它只能回落到"按当前 refreshToken 现算",而 refreshToken 每刷新
-    /// 一次就换一个——账号于是每刷新一次就对上游换一台机器,正是冻结要防的那件事;
-    /// 而冻结自己见到"已经有值"就短路,这个坑再也自愈不了。
+    /// 不合法的值(例如带连字符的 36 位 UUID,`normalize` 只认 32/64 位十六进制)若原样留着,
+    /// 消费方只能按当前 refreshToken 现算,机器 ID 会随 refreshToken 轮换而变。
     #[test]
     fn freezing_replaces_a_machine_id_that_cannot_be_used() {
         let mut c = super::tests_support_cred();
@@ -651,8 +638,8 @@ mod tests {
         assert_eq!(c.machine_id.as_deref(), Some(legal.as_str()));
     }
 
-    /// 配置里设了全局 machineId 时**不冻结**:那是"整池共用一个身份"的开关,
-    /// 固化进每条凭据会让日后改配置失效(凭据级优先级高于配置级)。
+    /// 配置里设了合法的全局 machineId 时**不冻结**:没有合法自带值的凭据此时用配置值,
+    /// 而凭据级优先级高于配置级,把派生值固化进凭据会让配置失效。
     #[test]
     fn config_level_machine_id_suppresses_freezing() {
         let mut c = super::tests_support_cred();
@@ -665,8 +652,8 @@ mod tests {
         assert!(c.machine_id.is_some());
     }
 
-    /// ksk 凭据没有 `expiresAt`,导入时通常也不带该键 → 缺省落 0。若过期判定照常按 0 比,
-    /// 账号一进池就被读成「1970 年就过期了」,立刻被判死;必须对这类凭据恒答"未过期"。
+    /// ksk 凭据没有 `expiresAt`,导入时通常也不带该键 → 缺省落 0。过期判定照常按 0 比的话
+    /// 会读成早已过期,故必须对这类凭据恒答"未过期"。
     #[test]
     fn api_key_credential_never_looks_expired() {
         let mut c = super::tests_support_cred();
@@ -794,8 +781,8 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
-    /// 真实 credentials.json 的最小样例(照 §7 观测):
-    /// `id` 为整数、`authMethod`(非 `auth`)、`expiresAt` 为 RFC3339 字符串、`machineId` 可带。
+    /// credentials.json 的最小样例(见契约 §7):
+    /// `id` 写成整数、`authMethod`(非 `auth`)、`expiresAt` 为 RFC3339 字符串、`machineId` 可带。
     const REAL_SAMPLE: &str = r#"{
         "id": 12345,
         "accessToken": "real-at",
@@ -1054,7 +1041,7 @@ mod tests {
     /// 关键回归:账号 id 高水位必须**原子**落盘(tmp + fsync + rename),不能用裸 `fs::write`。
     ///
     /// 判据取 inode:rename 顶替会换一个 inode,就地截断写(`fs::write`/`File::create`)则 inode 不变。
-    /// 就地写意味着"先截断到 0 再写"——本函数每次令牌刷新都跑,崩溃/掉电落在那个窗口就留下 0 字节
+    /// 就地写意味着"先截断到 0 再写"——本函数随每次凭据落盘都跑,崩溃/掉电落在那个窗口就留下 0 字节
     /// 文件,重启后高水位丢失、已删除账号的编号被复用(新账号继承旧账号的用量,并可能被旧令牌覆盖)。
     #[cfg(unix)]
     #[test]
@@ -1083,7 +1070,7 @@ mod tests {
         );
         assert_eq!(load_next_id(&p), Some(42), "内容仍须是最新高水位");
 
-        // 成功路径不得留下 tmp 残渣(否则数据盘上会随每次令牌刷新堆积)。
+        // 成功路径不得留下 tmp 残渣(否则会随每次落盘堆积)。
         let prefix = format!(
             "{}.tmp.",
             std::path::Path::new(&sidecar)
@@ -1100,8 +1087,8 @@ mod tests {
         let _ = std::fs::remove_file(&sidecar);
     }
 
-    /// 契约 §7:真机 credentials.json 里绝大多数账号没有 `region` 键(只带
-    /// `authRegion`/`subscriptionTitle` 等),缺省须回落到 us-east-1;额外键被忽略。
+    /// 契约 §7:缺 `region` 键时须回落到 us-east-1;`authRegion`/`subscriptionTitle` 等
+    /// 额外键被忽略。
     #[test]
     fn absent_region_defaults_to_us_east_1() {
         let no_region = r#"{

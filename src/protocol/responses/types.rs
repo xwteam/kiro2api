@@ -1,7 +1,6 @@
 //! OpenAI Responses 请求/响应/流事件 DTO。
 //!
-//! 净室实现:形状照 OpenAI 公开 Responses API 规范(线上 JSON 字段名/结构)
-//! 由本仓从公开文档重新推导实现,不含任何第三方专有代码。
+//! 形状照 OpenAI 公开 Responses API 规范(线上 JSON 字段名/结构)。
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 
@@ -30,8 +29,7 @@ pub struct ResponsesRequest {
     /// 故按 `Value` 收下,由转换层取值(见 `convert::session_ref`)。
     #[serde(default)]
     pub conversation: Option<serde_json::Value>,
-    /// 缓存分组键。官方定义就是"同一场会话/同一个前缀共用一个值",是仅次于 `conversation`
-    /// 的稳定会话标识。
+    /// 缓存分组键。没有 `conversation` 时用它作会话标识。
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
     /// 调用方给的终端用户标识(会话标识都缺失时的最后一档)。
@@ -78,8 +76,8 @@ pub enum InputItem {
     /// 认得出、但映射不到中枢协议的条目(`reasoning`、`local_shell_call`、`web_search_call` …)。
     ///
     /// 这些是 Responses 侧的产物,Anthropic 中枢没有对应槽位。客户端做多轮时会把上一轮的
-    /// **整个** output 原样回灌,里面必然带这类条目;若判成错误,第一轮能通、第二轮必炸,
-    /// 且错误信息只说"不支持的条目类型",排查要从头翻报文。故整条跳过而非拒绝整轮请求。
+    /// **整个** output 原样回灌,里面可能带这类条目;判成错误会让多轮对话第二轮就失败,
+    /// 故整条跳过而非拒绝整轮请求。
     /// 保留 `kind` 是为了转换阶段能记出到底跳过了什么。
     Unsupported { kind: String },
 }
@@ -160,8 +158,7 @@ pub enum InputContentPart {
 ///
 /// `name` **可缺省**:Responses 的工具数组里除了 `type:"function"`,还混着内置工具
 /// (`web_search` / `local_shell` / `file_search` …),它们照规范就没有 `name`。把 `name`
-/// 设成必填会让整个请求在反序列化阶段被拒——真实客户端(codex)一次就送十几个工具,其中一个
-/// 内置工具就足以让整轮对话打不通,且错误只报到 `tools[13]: missing field name`,看不出是哪类。
+/// 设成必填的话,带一个内置工具就会让整个请求在反序列化阶段被拒。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponsesTool {
     #[serde(rename = "type")]

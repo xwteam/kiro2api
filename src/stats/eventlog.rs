@@ -73,7 +73,7 @@ impl<E: Event> EventLog<E> {
             }
         };
         let path = self.path.clone();
-        // 同步写 + fsync 可达数十毫秒,不占 async 工作线程。
+        // 同步写 + fsync 会阻塞,不占 async 工作线程。
         let res = tokio::task::spawn_blocking(move || {
             crate::stats::persist::write_bytes_atomic(&path, &snapshot)
         })
@@ -91,8 +91,8 @@ impl<E: Event> EventLog<E> {
 
     /// 删除某凭据的全部事件;返回删除条数。有删除则置脏触发落盘。
     ///
-    /// 凭据被删除时调用:事件按数值 id 键控,而 id 会被后续新增的凭据复用,残留事件会让
-    /// 新账号的失败/限流弹窗里凭空出现上一位主人的报错明细(含上游响应体)。
+    /// 凭据被删除时调用:事件按数值 id 键控,编号高水位丢失后该 id 可能被新增的凭据复用,
+    /// 残留事件会让新账号的失败/限流弹窗里出现已删账号的报错明细(含上游响应体)。
     pub async fn remove_credential(&self, credential_id: u32) -> usize {
         let removed = {
             let mut guard = self.events.write().await;
@@ -136,8 +136,8 @@ impl<E: Event> EventLog<E> {
 
     /// 每个凭据各有多少条事件,一次遍历得出。
     ///
-    /// 面板列表要给 253 个账号各显示一个计数,逐个调
-    /// [`records_for_credential`](Self::records_for_credential) 就是把整份日志扫 253 遍;
+    /// 面板列表要给每个账号各显示一个计数,逐个调
+    /// [`records_for_credential`](Self::records_for_credential) 等于有多少账号就把整份日志扫多少遍;
     /// 这里只扫一遍。计数同样受 `EVENT_CAP_PER_CREDENTIAL` 的 LRU 上限约束,故是下界。
     pub async fn counts_by_credential(&self) -> std::collections::HashMap<u32, u64> {
         let guard = self.events.read().await;
@@ -150,8 +150,8 @@ impl<E: Event> EventLog<E> {
 
     /// 时间窗口 `[since_unix, until_unix]`(闭区间,unix 秒)内的事件条数。
     /// failure-log 用它数窗口内 401/403 数、throttle-log 数 429 数,供 usage-summary 算 errorRate。
-    /// 注意:事件按凭据有 `EVENT_CAP_PER_CREDENTIAL` LRU 上限,极高频失败的账号最旧事件可能已被
-    /// 淘汰,故长窗口下此计数是"未被淘汰事件"的下界(errorRate 因此偏保守,不会虚高)。
+    /// 注意:事件按凭据有 `EVENT_CAP_PER_CREDENTIAL` LRU 上限,最旧的事件可能已被淘汰,
+    /// 故此计数是下界。
     pub async fn count_in_window(&self, since_unix: i64, until_unix: i64) -> u64 {
         let guard = self.events.read().await;
         guard

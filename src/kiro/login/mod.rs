@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// CodeWhisperer 授权范围(AWS/Kiro 强制)。
+/// 登录流固定申请的 CodeWhisperer 授权范围。
 pub const SCOPES: [&str; 5] = [
     "codewhisperer:completions",
     "codewhisperer:analysis",
@@ -24,8 +24,8 @@ pub const SCOPES: [&str; 5] = [
 /// 登录成功产出的凭据。
 ///
 /// `client_id`/`client_secret` = 该 OIDC 流程 `/client/register` 得到的公开客户端凭据。
-/// 铸凭据时必须带出:这些账号 auth=Idc,首刷要走 AWS SSO-OIDC `/token`(refresh_token 授权)
-/// 端点、须重放 clientId+clientSecret;丢掉它们首刷会打错端点而失败。admin 层据此设 auth=Idc。
+/// 铸凭据时必须带出:这些账号由 admin 层以 auth=Idc 落库,首刷走 AWS SSO-OIDC `/token`
+/// (refresh_token 授权)端点,须重放 clientId+clientSecret,丢掉它们首刷就会失败。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintedCredential {
     pub provider: crate::kiro::credential::Provider,
@@ -44,7 +44,8 @@ pub enum LoginError {
     Http,
     /// 上游语义错误码(回调 error 参数、设备流 error 字段、数据面短标签等)。
     Upstream(String),
-    /// 上游返回了非 2xx HTTP 应答:携带状态码 + 应答体摘要(已提取 AWS 错误信息、截断)。
+    /// 上游回了 HTTP 应答但不可用:非 2xx,或 2xx 但应答体解析失败。`body` 在登录流里是提取并
+    /// 截断后的摘要,在数据面与令牌刷新里是有界截断的原始体(分类要靠它)。
     UpstreamHttp {
         status: u16,
         body: String,
@@ -80,8 +81,8 @@ impl LoginError {
 /// 应答体摘要上限(字符),防日志/对外串过长。
 const BODY_SNIPPET_MAX: usize = 200;
 
-/// 上游未回 `expiresIn` 时的保守回落有效期(秒)。不能取 0——0 会让凭据一落盘就被判为
-/// 已过期,每个请求都触发一次刷新,形成刷新风暴;短有效期只是让首次使用前多刷一次。
+/// 上游未回 `expiresIn` 时的保守回落有效期(秒)。不能取 0——那等于凭据一落盘就已过期;
+/// 短有效期只是让首次使用前多刷一次。
 pub(crate) const FALLBACK_EXPIRES_IN_SECS: u64 = 300;
 
 /// `expiresIn` 缺失时 serde 默认得到 0,回落到保守短有效期。
@@ -93,8 +94,8 @@ pub(crate) fn effective_expires_in(raw: u64) -> u64 {
     }
 }
 
-/// 从上游应答体提取简明错误信息:优先 JSON 的 `message`/`error`/`__type`/`error_description`
-/// 字段,否则取原文前若干字符;并做单行化 + 截断。
+/// 从上游应答体提取简明错误信息:依次取 JSON 的 `message` / `error_description` / `error` /
+/// `__type` / `Message` 字段,都没有则取原文前若干字符;并做单行化 + 截断。
 pub fn extract_upstream_message(body: &str) -> String {
     let picked = serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -287,15 +288,12 @@ mod tests {
     }
 }
 
-/// 给一个 AWS SSO-OIDC 请求补齐伪装头(照真实客户端形态)。
+/// 给一个 AWS SSO-OIDC 请求补齐客户端身份头。
 ///
 /// 登录流(`/client/register`、`/device_authorization`、`/token`)与令牌刷新打的是**同一台
-/// 主机** `oidc.{region}.amazonaws.com`,理应长得一样。此前只有刷新补齐了,登录流
-/// **一个头都不带、连 User-Agent 都没有** —— 而登录恰恰是账号刚被创建、上游最会看指纹的
-/// 时刻。更糟的是前后不一致:注册时裸奔,几分钟后同一个 clientId 又用完美的 aws-sdk-js 头
-/// 去刷新,这种矛盾比单纯的裸请求更容易被关联。
+/// 主机** `oidc.{region}.amazonaws.com`,必须共用这一份头。
 ///
-/// SDK 版本是 sso-oidc 自己的 3.980.0(不是数据面那个 1.0.34),尾部**不带** machineId。
+/// SDK 版本是 sso-oidc 自己的 3.980.0(不是数据面那个),尾部**不带** machineId。
 pub fn apply_sso_oidc_headers(
     h: &mut reqwest::header::HeaderMap,
     imp: &crate::kiro::provider::Impersonation,
@@ -319,14 +317,9 @@ pub fn apply_sso_oidc_headers(
 ///
 /// 这条链(`/token/whoAmI`、`/session/device`、`/device_authorization/accept_user_code`、
 /// `/device_authorization/associate_token`)打的不是 `oidc.{region}.amazonaws.com`,而是
-/// **portal 主机**;而 portal 只见得到浏览器 —— 那四个端点本就是 SSO 起始页里的 JS 发出的
-/// 同源 XHR。此前这四步一个 header 都不设:reqwest 不配 `user_agent` 就连 `User-Agent`
-/// 都不发,于是四个打向 AWS portal 的请求全部零 UA;而且只有第三步带 `Referer`,浏览器
-/// 对同一个页面发出的连续同源 XHR 不会时有时无地带它。这是 sso-oidc 那条路修好之后**剩下
-/// 的第三条路径**。
+/// **portal 主机**。四步共用这一份头,每一步都带 `User-Agent`、`Origin` 与 `Referer`。
 ///
-/// UA 里的操作系统跟着配置的 `system_version` 走 —— 同一次登录里 sso-oidc 的 UA 说
-/// `os/win32#10.0.22631`、portal 的 UA 却说 Macintosh,这种自相矛盾比裸奔更显眼。
+/// UA 里的操作系统跟着配置的 `system_version` 走,与同一次登录里 sso-oidc 的 UA 保持一致。
 pub fn apply_portal_headers(
     h: &mut reqwest::header::HeaderMap,
     imp: &crate::kiro::provider::Impersonation,
@@ -361,7 +354,7 @@ pub fn apply_portal_headers(
     }
 }
 
-/// 由伪装用的 `system_version`(如 `win32#10.0.22631` / `darwin#23.5.0`)推出配套的浏览器
+/// 由客户端身份的 `system_version`(如 `win32#10.0.22631` / `darwin#23.5.0`)推出配套的浏览器
 /// UA。两者必须指向同一个操作系统 —— 见 [`apply_portal_headers`]。
 pub fn browser_user_agent(system_version: &str) -> String {
     let platform = match system_version.split('#').next().unwrap_or("") {
@@ -375,14 +368,10 @@ pub fn browser_user_agent(system_version: &str) -> String {
     )
 }
 
-/// 登录流用的伪装身份。登录时还没有凭据,故 machineId 不参与(sso-oidc 的 UA 本就不带它)。
+/// 登录流用的客户端身份。登录时还没有凭据,故 machineId 不参与(sso-oidc 的 UA 本就不带它)。
 ///
-/// 版本三元组取**进程级**配置,与令牌刷新、数据面同源。这里曾经写的是
-/// `Config::default()`:用户在配置里改了 kiroVersion / systemVersion / nodeVersion 之后,
-/// 登录流仍报编译期默认值,而同一台 `oidc.{region}.amazonaws.com` 上的令牌刷新报的是配置
-/// 里的真值 —— 同一个 clientId,注册时说自己是一台 Windows 机器,几分钟后刷新时说自己是
-/// 另一台机器、另一个 node 版本。这种前后矛盾比两边都用默认值更容易被关联出来,而且它只
-/// 在"配置被改过"的部署上发作,默认部署跑测试是看不出来的。
+/// 版本三元组取**进程级**配置,与令牌刷新、数据面同源。不要用 `Config::default()`:用户在
+/// 配置里改了 kiroVersion / systemVersion / nodeVersion 时,登录流仍会报编译期默认值。
 pub fn login_impersonation() -> crate::kiro::provider::Impersonation {
     // 进程级配置只经 `for_credential_global` 一个口子对外(见 `placeholder_cred`)。
     let mut imp = crate::kiro::provider::Impersonation::for_credential_global(&placeholder_cred());
@@ -390,7 +379,7 @@ pub fn login_impersonation() -> crate::kiro::provider::Impersonation {
     imp
 }
 
-/// 取进程级伪装配置用的占位凭据。
+/// 取进程级客户端身份配置用的占位凭据。
 ///
 /// 进程级配置(kiro/系统/node 版本)只经
 /// [`crate::kiro::provider::Impersonation::for_credential_global`] 一个口子对外,而它以凭据
@@ -428,7 +417,7 @@ fn placeholder_cred() -> crate::kiro::credential::Credential {
     }
 }
 
-/// 测试夹具:把一份**区别于编译期默认值**的伪装配置灌进进程级槽位,再按生产的唯一入口
+/// 测试夹具:把一份**区别于编译期默认值**的客户端身份配置灌进进程级槽位,再按生产的唯一入口
 /// 读回**实际生效**的那份。
 ///
 /// 全 crate 只此一处灌、取值固定:那个槽位只认第一次写入,多处灌不同值会让用例随执行
@@ -451,9 +440,6 @@ mod sso_header_tests {
     use super::*;
 
     /// portal 的浏览器 UA 必须与 sso-oidc 的 `os/` 指向**同一个操作系统**。
-    ///
-    /// 同一次登录里 sso-oidc 说 `os/win32#10.0.22631`、portal 却说 Macintosh —— 这种
-    /// 自相矛盾比裸奔更显眼,因为它证明两边是拼出来的而不是同一台机器发的。
     #[test]
     fn portal_browser_ua_agrees_with_the_configured_os() {
         assert!(browser_user_agent("win32#10.0.22631").contains("Windows NT 10.0"));
@@ -483,12 +469,10 @@ mod sso_header_tests {
         );
     }
 
-    /// SSO-OIDC 请求必须带齐伪装头,**登录流与刷新用同一份**。
+    /// SSO-OIDC 请求必须带齐客户端身份头,**登录流与刷新用同一份**。
     ///
-    /// 回归:登录流(`/client/register`、`/device_authorization`、`/token`)打的是与刷新
-    /// **同一台主机** `oidc.{region}.amazonaws.com`,却一个头都不带、连 User-Agent 都没有。
-    /// 而登录恰恰是账号刚被创建、上游最会看指纹的时刻;更糟的是前后不一致 —— 注册时裸奔,
-    /// 几分钟后同一个 clientId 又用完美的 aws-sdk-js 头去刷新。
+    /// 登录流(`/client/register`、`/device_authorization`、`/token`)打的是与刷新
+    /// **同一台主机** `oidc.{region}.amazonaws.com`。
     #[test]
     fn sso_oidc_headers_are_complete_and_shared() {
         let mut h = reqwest::header::HeaderMap::new();
@@ -508,13 +492,10 @@ mod sso_header_tests {
         assert_eq!(h["content-type"].to_str().unwrap(), "application/json");
     }
 
-    /// 登录流的伪装身份必须取**进程级**配置,与刷新/数据面同源。
+    /// 登录流的客户端身份必须取**进程级**配置,与刷新/数据面同源。
     ///
-    /// 回归:这里曾经写死 `Config::default()`。于是用户在配置里改了
-    /// kiroVersion/systemVersion/nodeVersion 之后,登录流仍报编译期默认值,而同一台
-    /// `oidc.{region}.amazonaws.com` 上的令牌刷新报的是配置里的真值 —— 同一个 clientId
-    /// 注册时说自己是一台 Windows、几分钟后刷新时说自己是另一台机器另一个 node 版本。
-    /// 这种前后矛盾比两边都用默认值更容易被关联出来。
+    /// 写成 `Config::default()` 的话,用户在配置里改了 kiroVersion/systemVersion/nodeVersion
+    /// 之后,登录流仍报编译期默认值,与令牌刷新用的配置值对不上。
     #[test]
     fn login_identity_is_read_from_the_process_level_config() {
         let effective = install_test_process_config();

@@ -1630,7 +1630,7 @@ curl http://localhost:8080/health
 **응답**:
 
 ```json
-{"service":"kiro2api","status":"ok","version":"0.21.0"}
+{"service":"kiro2api","status":"ok","version":"0.23.1"}
 ```
 
 ### GET /v1/ping

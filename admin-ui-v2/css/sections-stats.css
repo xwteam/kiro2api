@@ -139,10 +139,10 @@
 .dash-gc-meta:empty { display: none; }
 
 /* ============================================================
-   Dashboard — system-info panel (reference-style key/value grid)
+   Dashboard — system-info panel (key/value grid)
    ============================================================ */
-/* Elevated info panel (gemini2api .system-info-panel uses --shadow-md at rest
-   and lifts on hover for a tactile, refined feel). */
+/* Elevated info panel: --shadow-md at rest, lifts on hover for a tactile,
+   refined feel. */
 .dash-sysinfo {
   box-shadow: var(--shadow-md);
   transition: var(--transition);
@@ -158,13 +158,13 @@
 }
 /* Push the "check update" button to the far right of the panel header. */
 .dash-sysinfo .card-header .dash-check-update { margin-left: auto; }
-/* Version now lives ONLY in the panel title, appended after "系统信息". */
+/* Version text appended after "系统信息" in the panel title. */
 .dash-sysinfo-ver {
   color: var(--text-secondary);
   font-weight: 600;
   font-size: 0.85em;
 }
-/* Live rotation-strategy badge (replaces the old duplicate version badge). */
+/* Rotation-strategy badge. */
 .dash-rotation-badge {
   display: inline-flex;
   align-items: baseline;
@@ -178,10 +178,9 @@
 }
 .dash-rotation-value { font-weight: 700; }
 
-/* gemini2api parity: the system-info grid is a fixed 4-per-row × 2-rows layout
+/* The system-info grid is a fixed 4-per-row × 2-rows layout
    (8 fields: 版本号/Rust版本/服务器时间/操作系统/内存/CPU/运行模式/PID). On narrow
-   viewports it collapses to 2 columns (≤1024px) then 1 column (≤768px), matching
-   gemini2api's .info-grid media queries. */
+   viewports it collapses to 2 columns (≤1024px) then 1 column (≤768px). */
 .dash-info-grid {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -193,7 +192,7 @@
   gap: 0.35rem;
   min-width: 0;
 }
-/* gemini2api .info-label: an icon chip + label text on one line, value below. */
+/* Info label: an icon chip + label text on one line, value below. */
 .dash-info-label {
   display: flex;
   align-items: center;
@@ -222,7 +221,7 @@
 
 /* ============================================================
    Dashboard — uptime widget (left) + QR row (right)
-   gemini2api-style: a dedicated live-ticking uptime card sits to the LEFT of the
+   A dedicated live-ticking uptime card sits to the LEFT of the
    community/sponsor QR cards in a single flex row. On narrow screens the row
    stacks and the uptime card drops its min-width.
    ============================================================ */
@@ -278,9 +277,9 @@
 .dash-qr-cards .dash-qr-card { flex: 1; min-width: 0; }
 
 /* ============================================================
-   Dashboard — community / sponsor placeholder cards (QR row)
-   Two side-by-side cards; each holds a dashed placeholder box (emoji + text)
-   in place of a real QR image.
+   Dashboard — community / sponsor QR cards (QR row)
+   Each card holds a dashed box with the QR image (built-in cards fall back to
+   an emoji when the image fails to load) + title + description.
    ============================================================ */
 .dash-qr-row {
   display: grid;
@@ -339,11 +338,11 @@
 }
 
 /* ============================================================
-   Usage Stats — faithful port of the reference usage-stats styling
+   Usage Stats
    (summary stat cards + chart panel with controls + daily table + drill).
    ============================================================ */
 
-/* Section title row (reference layout .section-header / .section-title) */
+/* Section title row (.section-header / .section-title) */
 .usage-summary-grid { margin-bottom: 2rem; }
 
 /* --- 6 summary cards in ONE ROW ---
@@ -397,7 +396,7 @@
   margin: 0;
 }
 
-/* --- summary stat cards: tinted icon chips like reference layout --- */
+/* --- summary stat cards: tinted icon chips --- */
 #sec-usage .stat-icon {
   width: 56px;
   height: 56px;
@@ -433,7 +432,7 @@
 }
 
 /* ============================================================
-   Chart panel (reference layout .usage-chart-panel)
+   Chart panel (.usage-chart-panel)
    ============================================================ */
 .usage-chart-panel {
   background: var(--bg-primary);
@@ -519,7 +518,7 @@
   gap: 0.5rem;
 }
 
-/* empty state (reference layout .empty-chart): large glyph + caption */
+/* empty state (.empty-chart): large glyph + caption */
 .empty-chart {
   display: flex;
   flex-direction: column;
@@ -581,7 +580,7 @@
 .usage-tooltip .tt-row b { color: var(--text-primary); font-weight: 600; }
 
 /* ============================================================
-   Daily breakdown table panel (reference layout card look)
+   Daily breakdown table panel (card look)
    ============================================================ */
 .usage-table-panel {
   background: var(--bg-primary);
@@ -644,14 +643,14 @@
   color: var(--text-secondary);
 }
 
-/* System-info grid collapses 4→2 columns on tablets (gemini2api @1024px). */
+/* System-info grid collapses 4→2 columns on tablets (@1024px). */
 @media (max-width: 1024px) {
   .dash-info-grid { grid-template-columns: repeat(2, 1fr); }
 }
 
 /* Uptime row: stack the uptime card above the QR cards, and let the QR cards
    themselves wrap, once the row can no longer hold everything side by side.
-   The system-info grid drops to a single column here (gemini2api @768px). */
+   The system-info grid drops to a single column here (@768px). */
 @media (max-width: 768px) {
   .dash-uptime-row { flex-direction: column; }
   .dash-uptime-card { min-width: 0; }
@@ -665,7 +664,7 @@
   .chart-controls { gap: 1rem; }
 }
 
-/* 远程二维码图片 (gemini2api: zoom-in cursor + subtle scale on hover) */
+/* 远程二维码图片 (zoom-in cursor + subtle scale on hover) */
 .dash-qr-img {
   width: 148px;
   height: 148px;

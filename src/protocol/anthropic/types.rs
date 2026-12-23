@@ -18,13 +18,11 @@ pub struct MessagesRequest {
     pub tool_choice: Option<serde_json::Value>,
     /// Anthropic 规范的 `metadata`。我们只用其中的 `user_id`:真实客户端(Claude Code)
     /// 会把会话标识塞在这里,据它可以让**同一次会话的多个请求共用一个 `conversationId`**。
-    /// 此前完全不解析该字段,于是每个请求都是一段全新的"对话",与真实客户端形态不符。
     #[serde(default)]
     pub metadata: Option<RequestMetadata>,
     /// 扩展思考(extended thinking)配置。
     ///
-    /// 此前该字段被静默丢弃:客户端开了 thinking,上游根本收不到指令,于是既没有思考过程、
-    /// 客户端也拿不到 `thinking` 内容块。上游认的是**放在 system 里的标签**(见 convert)。
+    /// 上游不认这个字段,认的是**放在 system 里的标签**,由转换层据此生成(见 convert)。
     #[serde(default)]
     pub thinking: Option<ThinkingConfig>,
 }
@@ -82,8 +80,7 @@ impl SystemPrompt {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolDef {
     /// 工具类型。Anthropic 的**服务端内置工具**(如 `web_search_20250305`)靠它标识,
-    /// 那类工具**没有** `input_schema`。此前该字段是必填,于是客户端一带内置工具,
-    /// 整条请求就在我们这层 400 掉 —— 而客户端只是用了官方支持的写法。
+    /// 那类工具**没有** `input_schema`。
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub tool_type: Option<String>,
     #[serde(default)]
@@ -159,7 +156,7 @@ pub enum Block {
         source: serde_json::Value,
     },
     /// 上面之外的任何 `type`(thinking / redacted_thinking / document / search_result 及
-    /// 未来新增类型)。承接即丢弃:不进上游请求、不计入 token 估算、不参与文本拍平。
+    /// 未来新增类型)。承接即丢弃:内容不保留,不进上游请求,也不参与文本拍平。
     #[serde(other)]
     Other,
 }
@@ -186,8 +183,7 @@ pub enum OutBlock {
     },
     /// 扩展思考内容块(照 Anthropic 公开规范)。
     ///
-    /// 上游把思考过程用 `<thinking>…</thinking>` 包在**普通文本里**下发;此前我们原样透传,
-    /// 客户端于是把整段思考当正文显示。现在切出来还原成独立块。
+    /// 上游把思考过程用 `<thinking>…</thinking>` 包在**普通文本里**下发,这里切出来还原成独立块。
     Thinking {
         thinking: String,
     },

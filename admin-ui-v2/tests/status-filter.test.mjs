@@ -1,9 +1,9 @@
 /**
  * 账号状态分档(accountBucket)的回归测试。
  *
- * 为什么单独测这个函数:面板上「异常」此前把三类完全不同的情况混成一档 —— 被上游封禁、
- * 额度耗尽、单纯限流冷却。运维要采取的动作各不相同(换号 / 等重置 / 等一会儿),分错档
- * 就会按错误的方式处置。分档规则是纯函数,直接从源码里摘出来测,不需要 DOM。
+ * 为什么单独测这个函数:被上游封禁、额度耗尽、单纯限流冷却,运维要采取的动作各不相同
+ * (换号 / 等重置 / 等一会儿),分错档就会按错误的方式处置。分档规则是纯函数,直接从源码里
+ * 摘出来测,不需要 DOM。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,7 +16,7 @@ const SRC = readFileSync(
   'utf8'
 );
 
-// 从源码里摘出 accountBucket 的函数体(连同它读的常量),用 new Function 求值。
+// 从源码里摘出 accountBucket 函数,用 new Function 求值。
 function loadBucket() {
   const start = SRC.indexOf('function accountBucket(acc, remaining) {');
   assert.ok(start > 0, '源码里应存在 accountBucket');
@@ -38,8 +38,7 @@ test('禁用优先于一切:被系统永久禁用的号不该再按「封禁」�
 });
 
 test('余额归零即判额度耗尽 —— 不必等它被选中失败一次', () => {
-  // 只等 statusReason==='quota' 的话,还没轮到的账号会一直显示「健康」,
-  // 而它下一次被选中必然失败。
+  // 只等 statusReason==='quota' 的话,还没被选中过的账号会一直显示「健康」。
   assert.equal(bucket({ healthStatus: 'healthy', expiresAt: FUTURE }, 0), 'quota');
   assert.equal(bucket({ healthStatus: 'healthy', expiresAt: FUTURE }, -5), 'quota');
   assert.equal(bucket({ healthStatus: 'healthy', expiresAt: FUTURE }, 12.5), 'healthy');
@@ -55,8 +54,8 @@ test('额度耗尽优先于过期:两者都成立时,先看到「额度耗尽」
 });
 
 test('续期被拒单列一档 —— 与「过期了刷一下就好」不是一回事', () => {
-  // 线上真实事故:上游对整批账号回 access_denied,若混进「异常」或「过期」,
-  // 运维会一直等它自愈,而它永远不会自愈。
+  // 上游对账号回 access_denied 时,若混进「异常」或「过期」,运维会一直等它自愈,
+  // 而不是去核查账号本身。
   assert.equal(bucket({ statusReason: 'refresh_denied', healthStatus: 'unhealthy', expiresAt: PAST }), 'refreshDenied');
 });
 
@@ -86,11 +85,8 @@ test('无任何异常信号即健康;字段缺失也不能崩', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 徽章与筛选必须同源。
-//
-// 这正是本次两个线上问题的根因:筛选用 accountBucket、徽章用 healthStatus,两者互不知情,
-// 于是「过期账号」那一档里的行挂着绿色的「健康」,余额归零的号也一直显示健康。
-// 这里断言 healthBadge 的分支表是从分档推出来的,而不是另起一套。
+// 徽章与筛选必须同源,否则同一行会在两处给出矛盾的结论(如「过期账号」那一档里的行挂着
+// 绿色的「健康」)。这里断言 healthBadge 的分支表是从分档推出来的,而不是另起一套。
 test('healthBadge 由 accountBucket 驱动,不再单看 healthStatus', () => {
   const src = SRC.slice(SRC.indexOf('function healthBadge(acc)'));
   const body = src.slice(0, src.indexOf('\n  }'));
@@ -107,10 +103,7 @@ test('healthBadge 由 accountBucket 驱动,不再单看 healthStatus', () => {
 });
 
 // ---------------------------------------------------------------------------
-// 账号列表的静默自动刷新。
-//
-// 页面此前打开即冻结:账号被封、恢复、过期,面板全都不动。运维照着一屏过时徽章做判断,
-// 比没有徽章更糟 —— 尤其「封禁账号 (0)」这种数字看着像结论,其实可能是十分钟前的。
+// 账号列表的静默自动刷新:账号被封、恢复、过期都要能反映到页面上,但不得顺带查余额。
 test('自动刷新只重拉列表,绝不顺带重跑余额扇出', () => {
   const i = SRC.indexOf('function refreshAccountsQuietly()');
   assert.ok(i > 0, '应存在 refreshAccountsQuietly');
@@ -118,7 +111,7 @@ test('自动刷新只重拉列表,绝不顺带重跑余额扇出', () => {
   assert.ok(/api\.get\('\/credentials'\)/.test(body), '应重拉列表接口');
   assert.ok(
     !/autoQueryBalances|runBalanceFanout/.test(body),
-    '自动刷新里绝不能触发余额扇出 —— 那是逐个打上游的,每 30 秒来一遍等于给上游送风控'
+    '自动刷新里绝不能触发余额扇出 —— 那是逐个打上游的,不该每 30 秒来一遍'
   );
   assert.ok(/page\s*=\s*1/.test(body) === false, '静默刷新不得重置页码,否则运维翻的页会被顶回第一页');
 });
@@ -138,13 +131,10 @@ test('新鲜度提示存在,且超时会标记为陈旧', () => {
 });
 
 /**
- * 「可用账号」统计卡不得自己复算 —— 必须用后端给的 available。
+ * 「可用账号」统计卡按前端健康分档计数:仅凭 `disabled` 认不出所有不健康状态,也不直接
+ * 使用后端的可调度账号数 `available`(两者不是同一个口径)。
  *
- * 老写法是 `accounts.filter(a => !a.disabled).length`,把封禁号也算作可用:封禁不等于禁用,
- * 这些账号 `disabled` 恒为 false。结果同一页上「封禁 6」与「可用 253」并列出现,而后端
- * 给的可用数是 247 —— 三个数字互相矛盾,运维无从判断哪个可信。
- *
- * 这里测源码形态而非运行时:统计卡的渲染要 DOM,而真正会再次出错的是"有人又在前端复算一遍"。
+ * 这里测源码形态而非运行时:统计卡的渲染要 DOM。
  */
 test('可用数只数健康档,不按 disabled 复算', () => {
   assert.ok(

@@ -13,7 +13,7 @@
 //!
 //! **落盘格式契约(回滚安全,别动)**:主文件 `usage_records.json` 永远只写**裸记录数组**
 //! `[UsageRecord, ...]`;每日汇总写在同目录的边车文件(见 [`daily_sidecar_path`])。
-//! 因为线上一旦回滚到旧版本二进制,旧版本只会把主文件按 `Vec<UsageRecord>` 解析——
+//! 因为一旦回滚到旧版本二进制,旧版本只会把主文件按 `Vec<UsageRecord>` 解析——
 //! 主文件若包了一层对象,旧版本解析失败即按空库继续,并在 5s 内原子覆写,整本用量/
 //! 计费账本被静默清空且不可恢复。边车是旧版本不认识、也永远不会去动的文件,新增状态
 //! 一律往边车放。读侧仍兼容历史上短暂落过的对象格式 `{records, daily}`。
@@ -33,7 +33,8 @@ use crate::stats::persist::{
 /// 每凭据用量记录上限(超出淘汰最旧)。
 pub const USAGE_CAP_PER_CREDENTIAL: usize = 10_000;
 /// 实时 RPM 的滑动窗口(秒)。与 `kiro::pool` 的每账号 RPM 同宽,使管理面上
-/// 「每账号 RPM」与「每 API-KEY RPM」是同一时间尺度上的数,可直接互相对照。
+/// 「每账号 RPM」与「每 API-KEY RPM」是同一时间尺度上的数(计法差异见
+/// [`UsageTracker::rpm_by_api_key`])。
 pub const RPM_WINDOW_SECS: i64 = 60;
 /// 单日记录导出上限(端点 6 契约:max 2000)。
 pub const DAILY_RECORDS_MAX: usize = 2_000;
@@ -114,8 +115,7 @@ pub struct ModelUsageAgg {
     pub cost: f64,
 }
 
-/// 单个 API-KEY 的用量聚合(跨全部凭据/模型)。credits 由 handler 层按需换算,
-/// 本层只提供 cost/token/requests 原始聚合与 by_model 明细。
+/// 单个 API-KEY 的用量聚合(跨全部凭据/模型):requests/token/cost/credits 合计与 by_model 明细。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ApiKeyUsageSummary {
     pub api_key_id: u32,
@@ -123,7 +123,7 @@ pub struct ApiKeyUsageSummary {
     pub total_input_tokens: i64,
     pub total_output_tokens: i64,
     pub total_cost: f64,
-    /// 记录内已填的 credits_used 之和(未填则计 0)。
+    /// 记录内已填的 credits_used(上游真实消耗)之和,未填则计 0;不由 cost 反算。
     pub total_credits: f64,
     pub by_model: Vec<ModelUsageAgg>,
 }
@@ -324,8 +324,8 @@ struct PersistedUsage {
     daily: BTreeMap<String, DayArchive>,
 }
 
-/// 主文件的**读**兼容外壳:当前(与旧版本)恒写裸记录数组,但历史上短暂落过
-/// `{records, daily}` 对象格式,野外已存在这种文件,故读侧必须继续接住。
+/// 主文件的**读**兼容外壳:当前恒写裸记录数组,但历史上落过 `{records, daily}` 对象格式,
+/// 读侧必须继续接住这种旧文件。
 /// 写侧只走裸数组一条路。
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
@@ -581,7 +581,7 @@ impl UsageTracker {
     }
 
     /// 记录一条用量并归属到指定 API-KEY(`api_key_id`;0 = 无归属)。热路径,
-    /// 追加后按凭据裁到上限,置脏。auth/relay 接线后由中转侧传入解析出的 key id。
+    /// 追加后按凭据裁到上限,置脏。key id 由鉴权闸解析、经中转侧传入。
     ///
     /// 本便捷签名不带 credits(`credits_used` 记 `None`);需落真实积分消耗
     /// (来自 meteringEvent)时用 [`record_usage_full`](Self::record_usage_full)。
@@ -617,7 +617,7 @@ impl UsageTracker {
     }
 
     /// 记录一条用量(全字段,含 `credits_used`)。credits 来自 `meteringEvent` 的真实
-    /// 积分消耗(`usage`),`None` 表示上游未发 meteringEvent(回退字符估算,不落积分)。
+    /// 积分消耗(`usage`),`None` 表示上游未发 meteringEvent(不落积分,也不由 cost 反算)。
     /// `latency_ms` 为本次请求端到端延迟(毫秒;`None`=未测量),供 usage-summary 计 `avgLatencyMs`。
     /// 其余同 [`record_usage_with_api_key`](Self::record_usage_with_api_key)。
     #[allow(clippy::too_many_arguments)]
@@ -916,7 +916,8 @@ impl UsageTracker {
     }
 
     /// 窗口 `[since_unix, until_unix]` 内的原始记录按 CST 日聚合成
-    /// `daykey → (requests, cost, credits)`,供 handler 侧长窗口的"每日汇总兜底"取 max 用。
+    /// `daykey → (requests, cost, credits, 失败数, 未写事件日志的失败数)`,供 handler 侧长窗口的
+    /// "每日汇总兜底"取 max 用。
     /// credits 缺失记 0(与其它聚合一致)。
     pub async fn raw_daily_agg_in_window(
         &self,
@@ -963,7 +964,7 @@ impl UsageTracker {
 
     // ------------------------------------------------------------------
     // 按 API-KEY 归属的过滤/聚合/重置(P2)。全部在读/写锁下线性扫描 records,
-    // 与既有按凭据的查询同构;对外 camelCase 包装由 admin/user handler 后续完成。
+    // 与既有按凭据的查询同构;对外 camelCase 包装由 admin/user handler 完成。
     // ------------------------------------------------------------------
 
     /// 单个 API-KEY 的用量聚合;无任何记录时返回全零(非 None,便于 handler 直接输出)。
@@ -1008,9 +1009,10 @@ impl UsageTracker {
     /// 各 API-KEY 的实时 RPM:近 [`RPM_WINDOW_SECS`] 秒内该 key 落库的用量记录条数,
     /// `api_key_id → 条数`(不含无归属的 id=0;窗口内无记录的 key 不出现在结果里)。
     ///
-    /// 口径与池的每账号 RPM(`Pool::rpm_all`)一致:同为"近 60 秒滑动窗口内的次数",
-    /// 窗口取左开右闭 `(now-60, now]`。差别只在计数时点——池在**选中账号时**计数,
-    /// 本方法按**用量记录落库时**计数(即请求跑完时),故长流请求会记在结束那一刻。
+    /// 窗口与池的每账号 RPM(`Pool::rpm_all`)一致:同为近 60 秒,取 `now-60` 之后的记录。
+    /// 计法不同——池每**选中一次账号**计一次(跨账号重试会多计),本方法数已写入的用量记录,
+    /// 时刻取记录的 `created_at_unix`(由调用方给出,常规中转用的是请求入口时间),
+    /// 故还没写入用量记录的请求不计入。
     /// 这是 API-KEY 维度唯一带时刻的数据源:池只认账号,不认 key。
     pub async fn rpm_by_api_key(&self, now_unix: i64) -> HashMap<u32, u32> {
         let window_start = now_unix.saturating_sub(RPM_WINDOW_SECS);
@@ -1049,7 +1051,7 @@ impl UsageTracker {
         self.retain_records(|r| r.api_key_id != api_key_id).await
     }
 
-    /// 删除某凭据的全部用量记录;返回删除条数。凭据被删除/替换时调用,避免数值 id
+    /// 删除某凭据的全部用量记录;返回删除条数。凭据被删除时调用,避免数值 id
     /// 复用后新凭据继承已删账号的用量历史。已并入每日汇总的历史累计不回退。
     pub async fn reset_credential(&self, credential_id: u32) -> usize {
         self.retain_records(|r| r.credential_id != credential_id)
@@ -1804,7 +1806,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 野外已存在的对象格式文件(本分支曾短暂写出过)必须仍能读,并在下次刷盘时
+    /// 历史对象格式的主文件必须仍能读,并在下次刷盘时
     /// **自动迁回**"裸数组主文件 + 边车"——迁完才算恢复回滚安全。
     #[tokio::test]
     async fn wild_object_format_file_loads_and_migrates_back_to_bare_array() {

@@ -2,7 +2,7 @@
 # 版本单一真源在 ./VERSION;此处 version 须与之保持一致。
 [package]
 name = "kiro2api"
-version = "0.23.0"
+version = "0.23.1"
 edition = "2024"
 license = "MIT"
 authors = ["xwteam"]
@@ -17,10 +17,8 @@ lto = "thin"
 strip = true
 
 [features]
-# 默认走 native-tls(OpenSSL):真实 Kiro 客户端是 Electron/Node,TLS 握手用的是 OpenSSL,
-# 其 ClientHello 指纹与 rustls 截然不同。TLS 指纹在任何 HTTP 内容发出**之前**就暴露,
-# 是最标准的机器人识别手段之一 —— 故与真实客户端对齐。
-# 关掉此特性则回落 rustls(编译更快、无需 OpenSSL 工具链,但指纹对不上)。
+# 默认走 native-tls(OpenSSL)。关掉此特性则回落 rustls(编译更快、无需 OpenSSL 工具链),
+# 但默认构建必须保持开启,http.rs 里有测试看着。
 default = ["native-tls-backend"]
 native-tls-backend = ["reqwest/native-tls-vendored"]
 
@@ -28,11 +26,10 @@ native-tls-backend = ["reqwest/native-tls-vendored"]
 axum = "0.8"
 chrono = { version = "0.4", features = ["serde"] }
 tokio = { version = "1", features = ["full"] }
-# gzip/brotli/deflate:**必须**与 Social 刷新声明的 `Accept-Encoding` 同时成立。真实桌面端
-# 用 axios 打自家 auth 服务,固定声明 `gzip, compress, deflate, br`;我们要对齐这个声明,就
-# 必须真能解开上游据此压缩的响应,否则每次刷新都拿到一堆压缩字节、JSON 解析全挂。
-# 注意这会让 reqwest 给**没有**显式 accept-encoding 的请求自动补一个 —— 数据面不能带这个头
-# (真实 aws-sdk-js on Node 不发),故 http.rs 里数据面/控制面客户端一律 no_gzip/no_brotli/
+# gzip/brotli/deflate:供 Social 刷新自动解压响应。该请求声明 `gzip, compress, deflate, br`,
+# 这三个特性覆盖其中的 gzip / deflate / br;`compress` 没有对应的自动解压。
+# 注意这会让 reqwest 给**没有**显式 accept-encoding 的请求自动补一个 —— 数据面不带这个头,
+# 故 http.rs 里数据面/控制面客户端一律 no_gzip/no_brotli/
 # no_deflate 关掉自动补,只在刷新那条链路上显式声明。
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "socks", "http2", "charset", "gzip", "brotli", "deflate"] }
 serde = { version = "1", features = ["derive"] }

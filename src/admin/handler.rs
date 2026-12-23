@@ -1,7 +1,8 @@
-//! Admin 只读/启停处理器:账号用量统计、配置只读展示(脱敏)、账号手动启停。
+//! 管理面 REST API 处理器:账号与 API-KEY 管理、用量统计、模型/余额查询、运行期配置、
+//! 登录流、版本检查与重启。
 //!
-//! 全部输出经过脱敏:`AccountStat` 本身不携带 token(见 `kiro::pool`),
-//! `AdminConfigView` 只出 `api_key_set`/`admin_api_key_set` 布尔,绝不出 key 明文。
+//! 账号视图不携带 token(见 `kiro::pool` 的 `AccountStat`),`AdminConfigView` 只出 key
+//! 是否已设置。例外:`server-info` 与 API-KEY 端点按契约返回完整 key 明文,须经管理面鉴权闸。
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,8 +27,8 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-/// 内部 String id → 前端期望的数值 id。真机 credentials.json 的 id 是整数,
-/// 非数值 id(理论罕见)回落 0,不影响启停(启停按 URL 里的原始字符串匹配)。
+/// 内部 String id → 前端期望的数值 id。凭据 id 读取时兼容整数和字符串,内部及保存时
+/// 都是字符串;无法解析成整数的回落 0。启停等端点按 URL 里收到的字符串匹配凭据。
 fn id_as_number(id: &str) -> i64 {
     id.parse::<i64>().unwrap_or(0)
 }
@@ -43,9 +44,8 @@ fn unix_to_rfc3339(secs: u64) -> Option<String> {
 
 /// 健康度分级(展示用):禁用 > 封禁 > 冷却(unhealthy)> 有失败 strike(warning)> 健康。
 ///
-/// 封禁必须排在冷却之前、且不能落到 `healthy`:冷却是计时器,过期即回池,而封禁是上游给的
-/// 结论,不随时间解除。此前只看计时器,冷却一过封禁号就报 `healthy`,于是面板一边挂着
-/// 「封禁」标签、可用数一边把它算进去——同一个账号两个互相打架的说法。
+/// 封禁不能落到 `healthy`:冷却是计时器,过期即回池,而封禁是上游给的结论,不随时间解除,
+/// 只看计时器的话冷却一过就会误报健康。
 fn health_status(a: &AccountStat) -> &'static str {
     if a.disabled {
         "disabled"
@@ -69,8 +69,7 @@ pub struct CredentialStatusItem {
     pub disabled: bool,
     /// 累计失败次数(展示"失败"列;点开即该账号的失败日志)。
     ///
-    /// **不是**连续失败连击数(`strikes`)。曾经装的是后者,于是一个刚失败过、但 strike 已被
-    /// 冷却分支清零的账号显示为「失败 0」,面板上看不出它出过事。
+    /// **不是**连续失败连击数(`strikes`):后者会被有效的成功、重置或达阈值处置清零,看不出账号失败过。
     pub failure_count: u32,
     pub is_current: bool,
     pub expires_at: Option<String>,
@@ -84,13 +83,13 @@ pub struct CredentialStatusItem {
     pub last_used_at: Option<String>,
     pub has_proxy: bool,
     pub health_status: &'static str,
-    /// 最近一次失败的具体原因:`none` / `banned` / `quota` / `token_expired` / `throttled`。
-    /// 与 `healthStatus` 正交 —— 前者答"能不能用",本字段答"为什么不能用"。
+    /// 最近一次失败的具体原因:`none` / `banned` / `quota` / `token_expired` / `throttled` /
+    /// `refresh_denied`。`healthStatus` 答"能不能用",本字段答"为什么不能用"
+    /// (未禁用时,`banned` 会让前者报 `unhealthy`)。
     pub status_reason: &'static str,
     /// 限流事件条数(展示"限流"列;点开即该账号的限流日志)。
     ///
-    /// 取自限流事件日志本身,**不是**累计失败数。曾经装的是后者,于是被上游封禁的账号
-    /// 在面板上显示成「限流 1」——把"账号被停用、需联系客服"错报成"歇一会儿就好"。
+    /// 取自限流事件日志本身,**不是**累计失败数。
     pub throttle_count: u64,
 }
 
@@ -104,12 +103,8 @@ pub struct CredentialsStatusResponse {
     pub credentials: Vec<CredentialStatusItem>,
 }
 
-/// `throttles` 是该账号在限流事件日志里的条数。
-///
-/// 此前两个计数的名字和取值是错位的:`failureCount` 装的是 `strikes`(连续失败连击数,
-/// 成功一次即清零),`throttleCount` 装的是 `failures`(累计失败总数,与限流无关)。于是一个
-/// 被上游**封禁**的账号在面板上显示为「限流 1」,而「失败」列是 0 —— 两个数都在说假话,
-/// 且都指向错误的排查方向。现在各归其位:失败=累计失败数,限流=真的限流事件条数。
+/// `throttles` 是该账号在限流事件日志里的条数。两个计数不得混用:
+/// `failureCount` = 累计失败数(`failures`),`throttleCount` = 限流事件条数。
 fn account_to_item(a: &AccountStat, throttles: u64) -> CredentialStatusItem {
     CredentialStatusItem {
         id: id_as_number(&a.id),
@@ -173,12 +168,10 @@ pub struct SuccessResponse {
 
 /// 手工启停的**唯一**内核:改活池 + 立刻落盘,返回是否命中该账号。
 ///
-/// 落盘不能省:只改活池的话,这个操作要靠后续某次刷新顺带把它带下去,中间重启一次就没了
-/// ——运维禁用掉的账号会自己回到池里继续接流量,与"配额耗尽只记在内存里"是同一个病。
+/// 落盘不能省:只改活池的话,重启后禁用掉的账号会自己回到池里继续接流量。
 ///
-/// 收成一个内核是因为启停有**两组**端点(前端契约的 `/api/admin/credentials/{id}/disabled`
-/// 与向后兼容的 `/admin/api/accounts/{id}/{enable,disable}`):此前各写各的,落盘只补在新的
-/// 那一组上,旧端点改完就返回。走同一个内核就不会再出现"修了一处漏了另一处"。
+/// 启停有**两组**端点(前端契约的 `/api/admin/credentials/{id}/disabled` 与向后兼容的
+/// `/admin/api/accounts/{id}/{enable,disable}`),都必须走这个内核,免得只有一组落盘。
 async fn set_disabled_and_persist(state: &MessagesState, id: &str, disabled: bool) -> bool {
     let found = {
         let mut pool = state.pool.lock().await;
@@ -230,7 +223,7 @@ pub struct ModelItem {
     pub kind: String,
     pub max_tokens: u32,
     /// 上下文窗口(能读多少)。与 `max_tokens`(能写多少)是两回事。
-    /// 上游给了就用真值,没给才回落静态目录 —— 此前一律按 200K 报,1M 的模型被低报五倍。
+    /// 上游给了就用真值,没给才回落静态目录。
     pub context_window: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rate_multiplier: Option<f64>,
@@ -273,11 +266,10 @@ fn model_item_from_info(m: &crate::models_cache::ModelInfo) -> ModelItem {
     }
 }
 
-/// 静态 17 模型目录(动态并集为空时的回落)。抽成独立函数以便动态/回落两路共用形状。
 /// 静态回落目录:上游模型并集缓存为空时用它作答。
 ///
 /// 内容来自 [`crate::models_catalog::CATALOG`] —— 与三个协议侧 `/models` 同一份数据源,
-/// 改一处即四个端点同步生效,不会再出现"管理面 17 条、协议侧各三条且互不相同"的分裂。
+/// 改一处即四个端点同步生效。
 fn build_static_model_list() -> Vec<ModelItem> {
     crate::models_catalog::CATALOG
         .iter()
@@ -296,10 +288,10 @@ fn build_static_model_list() -> Vec<ModelItem> {
 }
 
 /// `GET /api/admin/models`:返回各账号上游 `ListAvailableModels` 并集(缓存命中即用),
-/// 缓存为空(无账号刷新过或全过期)时回落静态 17 模型目录。
+/// 缓存为空(无账号刷新过或全过期)时回落静态模型目录。
 ///
-/// 惰性回填:并集为空且池里有账号时,后台先按 TTL 触发一次实拉(不阻塞本次响应),
-/// 使下一次请求能拿到动态清单;本次仍以静态目录兜底,保证前端始终有数据。
+/// 惰性回填:并集为空时后台触发一轮实拉(不阻塞本次响应),回填成功后的请求即可拿到动态清单;
+/// 本次仍以静态目录兜底,保证前端始终有数据。
 /// 回填是**单飞 + 有界 + 带冷却**的(见 [`LazyRefreshGate`] / [`lazy_refresh_sweep`]):
 /// 本端点被前端每次渲染仪表盘都会打一遍,不能让每个请求各起一轮全池扫描。
 pub async fn models(State(state): State<MessagesState>) -> Json<ModelsResponse> {
@@ -324,23 +316,22 @@ pub async fn models(State(state): State<MessagesState>) -> Json<ModelsResponse> 
 ///
 /// 上游整体故障时(账号被封 / 区域抖动 / 额度耗尽)没有任何账号会成功,成功类上限
 /// ([`DISCOVERY_SUCCESS_CAP`] / [`DISCOVERY_STALL_LIMIT`])一个都不会触发,少了这道闸
-/// 一轮扫描就会把全池上千账号挨个打一遍。
+/// 一轮扫描就会把全池账号挨个打一遍。
 const LAZY_REFRESH_FAILURE_CAP: usize = 8;
 
 /// 惰性回填的冷却:一轮扫描结束后这段时间内不再起新的一轮。
 ///
 /// 为什么必须有:模型缓存纯内存,回填失败时并集恒为空,于是**每次**请求都会走到回填。
 /// 只有单飞没有冷却的话,上一轮刚结束下一次仪表盘渲染就能再起一轮 = 负缓存缺失下的
-/// 无限重扫。取 60s:上游真恢复时最迟一分钟就能回填上,对上游又只是每分钟至多一轮。
+/// 无限重扫。取 60s:对上游每分钟至多一轮,上游恢复后冷却一过就能再试。
 const LAZY_REFRESH_COOLDOWN_SECS: u64 = 60;
 
 /// 惰性回填闸门:进程级**单飞 + 冷却 + 轮转游标**。
 ///
 /// 背景:`ModelsCache` 纯内存不落盘,进程重启后并集必为空,`GET /api/admin/models` 又是
-/// 前端每次渲染仪表盘都打的端点。旧实现无任何互斥与上限——N 个并发请求就起 N 轮全池扫描,
-/// 每轮对上千账号各发一次 `ListAvailableModels`(还可能各带一次令牌刷新),足以打爆上游并
-/// 招来风控。闸门保证:同一时刻至多一轮扫描,且一轮结束后 [`LAZY_REFRESH_COOLDOWN_SECS`]
-/// 内不再起新轮。
+/// 前端每次渲染仪表盘都打的端点。没有闸门的话,N 个并发请求会各起一轮扫描,给上游造成大量
+/// 重复请求。闸门保证:同一时刻至多一轮扫描,且一轮结束后
+/// [`LAZY_REFRESH_COOLDOWN_SECS`] 内不再起新轮。
 ///
 /// 用进程级 `static` 而非 state 字段:`MessagesState` 由 relay/admin 共用且本模块不改它;
 /// 一个进程只服务一个池,进程级单飞与"每个池一份"等价。
@@ -351,8 +342,8 @@ struct LazyRefreshGate {
     next_allowed_unix: AtomicU64,
     /// 全池轮转游标:下一轮从上一轮停下的位置继续。
     ///
-    /// 没有它的话,上游只对池首那几个账号持续失败时(封号/额度耗尽),失败上限会让**每一轮**
-    /// 都反复重试同样那几个坏账号,后面的好账号永远轮不到、并集永久为空——那才是真正的回归。
+    /// 没有它的话,池首那几个账号持续失败时,失败上限会让**每一轮**都停在同样那几个账号上,
+    /// 后面的可用账号一直轮不到、并集一直为空。
     cursor: AtomicUsize,
 }
 
@@ -416,13 +407,13 @@ impl Drop for LazyRefreshPermit {
 struct LazySweepOutcome {
     /// 实际向上游发起实拉的账号数(受各上限约束)。
     attempts: usize,
-    /// 本轮在池内走过的位置数(含被跳过的禁用/缓存仍新鲜账号),用于推进轮转游标。
+    /// 本轮在可用账号里走过的位置数(含因缓存仍新鲜而跳过的),用于推进轮转游标。
     scanned: usize,
     successes: usize,
     failures: usize,
 }
 
-/// 后台惰性回填:从 `start` 起在池内**轮转**扫描,跳过禁用/缓存仍新鲜的账号,对其余账号
+/// 后台惰性回填:从 `start` 起在池内可用账号里**轮转**扫描,跳过缓存仍新鲜的,对其余账号
 /// 逐个实拉一次 `ListAvailableModels`。失败仅记 warn(已在 `refresh_one` 内记),下轮再试。
 ///
 /// 上限与 [`refresh_all_models`] 的"有界发现"同口径(别让隐式触发的回填比管理员显式点的
@@ -431,9 +422,8 @@ struct LazySweepOutcome {
 /// - 并集连续 [`DISCOVERY_STALL_LIMIT`] 次成功无增长即停(其余账号的档位很可能已被涵盖);
 /// - 失败累计到 [`LAZY_REFRESH_FAILURE_CAP`] 即停(上游整体故障时不再往下打)。
 async fn lazy_refresh_sweep(state: &MessagesState, now: u64, start: usize) -> LazySweepOutcome {
-    // 只扫池子认为**可用**的账号(口径见 `Pool::snapshot_active_credentials`)。此前这里按
-    // 持久 `disabled` 过滤,于是运行期已判封禁 / 额度耗尽未到恢复时刻 / 正在冷却的账号照样
-    // 被拿去实拉一遍 —— 那些请求注定白打,还等于拿一批已经出问题的凭据挨个去撞上游。
+    // 只扫池子认为**可用**的账号(口径见 `Pool::snapshot_active_credentials`):封禁、额度耗尽
+    // 未到恢复时刻、正在冷却的账号不实拉。只看持久 `disabled` 挡不住这几类。
     let creds = {
         let pool = state.pool.lock().await;
         pool.snapshot_active_credentials(now)
@@ -521,9 +511,8 @@ async fn refresh_one(
             Ok(n)
         }
         Err(e) => {
-            // 数据面逐账号失败记 WARN(带账号 id + 状态码 + 上游短说明,绝不含令牌),
-            // 让「查看日志」页在管理操作失败时看得到活动、看得清真因;
-            // 批量刷新另在 refresh_all_models 汇总一条 summary。
+            // 逐账号失败记 WARN(带账号 id 与错误摘要;上游 HTTP 错误另含状态码和短说明),让「查看日志」页在管理操作
+            // 失败时看得到活动、看得清真因;批量刷新另在 refresh_all_models 汇总一条 summary。
             tracing::warn!("账号 {} 模型刷新失败: {e}", cred.id);
             Err(e)
         }
@@ -531,7 +520,7 @@ async fn refresh_one(
 }
 
 /// `POST /api/admin/credentials/{id}/models/refresh`:按需实拉单个账号的模型清单并回填缓存。
-/// 未知/禁用 id → 404;上游失败 → 502;成功 → `{success, count}`。
+/// 未知 id → 404(禁用的账号仍可刷新);上游失败 → 502;成功 → `{success, count}`。
 pub async fn refresh_credential_models(
     State(state): State<MessagesState>,
     Path(id): Path<String>,
@@ -558,16 +547,15 @@ pub async fn refresh_credential_models(
 
 /// 未知档位的有界发现:并集连续 K 次成功无增长即停(其它档位很可能已被涵盖)。
 const DISCOVERY_STALL_LIMIT: usize = 3;
-/// 未知档位的有界发现:总成功数上限(防冷启动全池串行刷 175 账号)。
+/// 未知档位的有界发现:总成功数上限(防冷启动时把全池串行刷一遍)。
 const DISCOVERY_SUCCESS_CAP: usize = 12;
 
 /// `POST /api/admin/credentials/models/refresh`:按订阅档位刷新模型清单并回填缓存。
 ///
-/// 背景:`get_union` 会跨账号去重取并集,而**不同订阅档位服务不同模型**
-/// (KIRO FREE ≈ 9 个,KIRO PRO+ ≈ 18 个)。旧实现"首个账号成功即停"只会缓存
-/// 一个档位、漏掉另一档位的模型;而串行刷全部 ~175 账号又太慢(60s+)且猛打上游。
+/// 背景:`get_union` 会跨账号去重取并集,而**不同订阅档位可用的模型不同**:只刷一个账号
+/// 会漏掉其它档位的模型,串行刷全池在账号多时又太慢,对上游的请求量也过大。
 ///
-/// 本实现按档位精确刷新,保证**每个已知档位**各出一个代表账号、并集自然涵盖全档位模型:
+/// 故按档位刷新,**每个已知档位**各出一个代表账号:
 /// 1. 快照池内**可用**凭据(口径见 `Pool::snapshot_active_credentials`)。
 /// 2. 用 `balance.tier_of(id)` 按档位分组:每个**已知**档位挑一个代表账号;
 ///    档位未缓存的账号(如冷启动余额缓存尚空)归入 `unknown` 列表。
@@ -581,9 +569,8 @@ const DISCOVERY_SUCCESS_CAP: usize = 12;
 /// 若无任何已知档位且发现也一无所获 → `refreshed` 可能为 0(优雅兜底,UI 据此提示)。
 pub async fn refresh_all_models(State(state): State<MessagesState>) -> Response {
     let now = now_unix();
-    // 只取池子认为**可用**的账号。此前按持久 `disabled` 过滤,于是运行期已判封禁 /
-    // 额度耗尽未到恢复时刻 / 正在冷却的账号照样被拿去实拉:那些请求注定失败,除了把一批
-    // 已经出问题的凭据挨个送到上游面前之外什么也换不来。判"谁还能用"只有池子说了算。
+    // 只取池子认为**可用**的账号:封禁、额度耗尽未到恢复时刻、正在冷却的账号不实拉。
+    // 判"谁还能用"只有池子说了算,不要在这里按持久 `disabled` 另写一套过滤。
     let creds = {
         let pool = state.pool.lock().await;
         pool.snapshot_active_credentials(now)
@@ -733,9 +720,10 @@ pub async fn config_view(State(state): State<MessagesState>) -> Json<AdminConfig
 }
 
 // ==========================================================================
-// Phase 5:运行期可变配置端点(设置面板)。
-// 全部读写 `state.runtime_cfg`(SharedRuntimeConfig);写入后按需即时作用到池
-// (set_mode / set_max_rpm)并原子落盘 config.json。GET 侧对 key 做脱敏,绝不出明文。
+// Phase 5:配置端点(设置面板)。
+// 负载均衡与 auth key 读写 `state.runtime_cfg`(SharedRuntimeConfig):写入即生效(负载均衡
+// 另经 set_mode 作用到池)并原子落盘 config.json;客户端身份只写 config.json,重启后生效。
+// `/config/auth-keys` 的 GET 只出 `mask_key` 后的形态;完整主 key 由 `server-info` 返回。
 // ==========================================================================
 
 fn valid_client_version(value: &str) -> bool {
@@ -951,7 +939,7 @@ pub async fn check_client_identity(State(state): State<MessagesState>) -> Respon
                 .into_response();
         }
     };
-    // CLI 的版本清单有两个同内容的官方来源(官方 CLI 自己的更新检查用后一个),前者失败再试后者。
+    // CLI 的版本清单有两个内容相同的来源,前者失败再试后者。
     let cli_version = async {
         match fetch_official_version(
             &client,
@@ -1165,9 +1153,8 @@ pub async fn set_auth_keys(
 /// ⚠️ `masterApiKey` 是**完整明文**,不脱敏(前端 api-keys 面板自己 `maskKey()` 显示、复制时
 /// 需要拿全值,故此处刻意不截断;`server_info_reports_full_master_key_when_set` 钉住该行为)。
 /// 要脱敏形态请用 `/config/auth-keys`(那条走 [`mask_key`])。未配置则 `null`。
-/// 本条注释此前写反了("已脱敏、绝不出完整明文"),与实现和其自身单测都矛盾,已更正。
 /// `version` = 本服务(crate)版本;
-/// `kiroVersion` = 伪装 UA 中的上游 Kiro 版本号(前端如需展示伪装版本用它)。
+/// `kiroVersion` = 当前客户端身份的版本号(`cli` 身份时为 CLI 版本,否则为 Kiro 版本)。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerInfoResponse {
@@ -1175,7 +1162,7 @@ pub struct ServerInfoResponse {
     pub version: String,
     pub kiro_version: String,
     /// 构建时捕获的 rustc 版本(build.rs 注入 KIRO_RUST_VERSION,保证有值)。
-    /// 前端展示 'Rust 版本' 行,对齐 gemini2api 的 'Python 版本'。
+    /// 前端展示 'Rust 版本' 行。
     pub rust_version: String,
     // ---- 系统指标(camelCase)----
     /// 本地时间,格式 'YYYY/MM/DD HH:MM:SS'。
@@ -1189,7 +1176,7 @@ pub struct ServerInfoResponse {
     /// 系统 MemTotal 字节;读不到 → null。
     pub memory_total_bytes: Option<u64>,
     /// 系统级 CPU 忙碌率 %(读 /proc/stat 聚合 'cpu ' 行,约 100ms 采样,保留 1 位小数);
-    /// 读不到 → null。用全机忙碌率而非本进程占用,避免空闲中转恒显 ~0% 的观感问题。
+    /// 读不到 → null。取的是全机忙碌率,不是本进程占用。
     pub cpu_percent: Option<f64>,
     /// 运行模式:'Docker' 或 'Bare'。
     pub run_mode: String,
@@ -1232,7 +1219,7 @@ pub async fn server_info(State(state): State<MessagesState>) -> Json<ServerInfoR
 }
 
 // ==========================================================================
-// 版本检查 / 更新 / 重启(对齐 gemini2api 的 /check-update、/update、/restart）。
+// 版本检查 / 更新 / 重启(/check-update、/update、/restart)。
 // 均在 admin 鉴权闸之后,仅管理员可达。
 // ==========================================================================
 
@@ -1251,7 +1238,7 @@ pub struct CheckUpdateResponse {
 
 /// GET `/api/admin/check-update`:查 GitHub Releases 最新版并与当前 crate 版本比对。
 ///
-/// 与 gemini2api 一致:拉 `releases/latest` 的 `tag_name`(去掉前导 `v`)与
+/// 拉 `releases/latest` 的 `tag_name`(去掉前导 `v`)与
 /// [`env!("CARGO_PKG_VERSION")`] 比较。网络失败 / 仓库无 Release / 私有仓 404 一律**保守**
 /// 返回 `has_update=false`、`latest=current`(不报错、不阻塞 UI)。出站走短请求控制面客户端。
 pub async fn check_update(State(state): State<MessagesState>) -> Json<CheckUpdateResponse> {
@@ -1317,7 +1304,7 @@ pub struct UpdateResponse {
     pub command: String,
 }
 
-/// POST `/api/admin/update`:返回在服务器上手动更新的命令(**不自动执行**,与 gemini2api 一致)。
+/// POST `/api/admin/update`:返回在服务器上手动更新的命令(**不自动执行**)。
 /// Docker Compose 部署:拉取新镜像并重建。前端展示命令 + 复制按钮。
 pub async fn perform_update() -> Json<UpdateResponse> {
     Json(UpdateResponse {
@@ -1346,22 +1333,20 @@ pub struct RestartResponse {
 /// 最近一个去抖周期(约 5s)内的写。刷盘失败由各存储自行记 error 日志,这里不阻断退出。
 ///
 /// 范围不能只有统计:API-KEY 的增删同样是「改内存 + 置脏 + 等下一拍」,而它丢一拍是**安全
-/// 问题**——管理员发现某把 key 泄露、在面板上删掉,再顺手点「重启」,本 handler 只 sleep 500ms
-/// 就 `exit(0)`,后台那一拍根本轮不到:进程带着旧 api_keys.json 重新拉起,刚吊销的 key 复活、
-/// 照样鉴权通过(反过来,刚建出交给用户的 key 则凭空消失)。
+/// 问题**——管理员删掉一把泄露的 key 后立刻点「重启」,后台那一拍轮不到:进程带着旧
+/// api_keys.json 重新拉起,刚吊销的 key 复活、照样鉴权通过(反过来,刚建出的 key 则消失)。
 ///
-/// 余额缓存与失败/限流事件日志同理,且各有自己的坑:前者丢的 `invalidate` 会让复用 id 的新
-/// 账号顶着已删账号的余额/订阅档位(最长 5 分钟),后者丢的是运营者点「重启」前刚发生的
-/// 401/403、429 现场。故 [`crate::server::PersistHandles`] 的四项一个都不能少。
+/// 余额缓存与失败/限流事件日志同理:前者丢的 `invalidate` 会让已删账号的条目复活,后者丢的是
+/// 重启前刚发生的 401/403、429 记录。故 [`crate::server::PersistHandles`] 的各项都要刷。
 ///
 /// 落盘复用 [`crate::server::PersistHandles::flush_before_exit`],与 SIGTERM 停机路径共用同一套
 /// 规矩(含"磁盘上的 api_keys.json 解析不动且内存里一把 key 都没有时跳过写入"的自保阀),
 /// 不在此另起一套平行实现。
 async fn flush_persistent_state_before_exit(state: &MessagesState) {
     // 活池先落。它的持久字段(封禁结论、配额恢复时刻、确证失效后的禁用)是数据面与令牌刷新
-    // 途中就地写下的,那些路径未必每次都当场落过盘;这里直接 exit(0),不补这一次就等于把这些
-    // 结论全丢掉——重启后只能拿用户的额度把"谁被封了、谁没额度"重新学一遍,而学费是连续
-    // 失败的真实请求。落盘失败只记 error,绝不阻断退出(停机路径宁可少落一项也不能卡住)。
+    // 途中就地写下的,那些路径未必每次都当场落过盘;不补这一次,未落盘的结论会随 exit(0) 丢失,
+    // 重启后要靠真实请求再失败才能重新得出。
+    // 落盘失败只记 error,绝不阻断退出(停机路径宁可少落一项也不能卡住)。
     if let Err(e) = persist_pool_credentials(state).await {
         tracing::error!(
             error = %e,
@@ -1386,9 +1371,9 @@ async fn flush_persistent_state_before_exit(state: &MessagesState) {
 
 /// POST `/api/admin/restart?confirm=true`:二次确认后退出进程,由容器 `restart` 策略拉起。
 ///
-/// 需 `confirm=true` 防误触(与 gemini2api 同,避免单击即中断可用性)。确认后先返回响应,再由
-/// 后台任务延时 0.5s、把去抖存储(统计 + API-KEY,见 [`flush_persistent_state_before_exit`])
-/// 全部刷盘后 `exit(0)`——容器以 `restart: unless-stopped` 运行,退出即被重新拉起。
+/// 需 `confirm=true` 防误触(避免单击即中断可用性)。确认后先返回响应,再由
+/// 后台任务延时 0.5s、把持久状态(见 [`flush_persistent_state_before_exit`])
+/// 全部刷盘后 `exit(0)`——容器以 `restart: unless-stopped` 运行时,退出即被重新拉起。
 /// 裸机运行(无守护)则等价于停止:此时应由 systemd/supervisor 保活。
 pub async fn restart_server(
     State(state): State<MessagesState>,
@@ -1407,8 +1392,8 @@ pub async fn restart_server(
         event = "admin_restart",
         "管理员触发重启:0.5s 后刷盘(统计 + API-KEY)并退出进程,交由容器/守护拉起"
     );
-    // 整个 state 随任务搬走:退出前要刷的不只是统计,还有 API-KEY 存储(见
-    // flush_persistent_state_before_exit)。MessagesState 全是 Arc/克隆廉价的句柄。
+    // 整个 state 随任务搬走:退出前要刷的不只是统计(见 flush_persistent_state_before_exit)。
+    // MessagesState 全是 Arc/克隆廉价的句柄。
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         flush_persistent_state_before_exit(&state).await;
@@ -1476,7 +1461,7 @@ fn parse_kb_line(content: &str, prefix: &str) -> Option<u64> {
 }
 
 /// /proc/stat 聚合 'cpu ' 行的一次快照:总时钟滴答与空闲时钟滴答。
-/// total = user+nice+system+idle+iowait+irq+softirq+steal(忽略 guest,它已计入 user)。
+/// total = 该行全部字段之和(guest / guest_nice 也计入,未单独剔除)。
 /// idle  = idle+iowait(iowait 期间 CPU 也是空闲的,计入空闲更贴近"忙碌率")。
 #[derive(Clone, Copy)]
 struct CpuTimes {
@@ -1526,10 +1511,9 @@ fn cpu_busy_percent(t0: CpuTimes, t1: CpuTimes) -> f64 {
     (clamped * 10.0).round() / 10.0
 }
 
-/// 系统级 CPU%(对齐 gemini2api):采样 /proc/stat 聚合 'cpu ' 行,睡约 100ms,
+/// 系统级 CPU%:采样 /proc/stat 聚合 'cpu ' 行,睡约 100ms,
 /// 再采样,按 (Δtotal−Δidle)/Δtotal*100 计算全机忙碌率,保留 1 位小数、钳制 [0,100]。
-/// 读不到 /proc/stat(非 Linux/无 /proc)→ None。用系统级而非本进程,避免"中转多数
-/// 时间空闲 → 本进程 CPU 恒 ~0%"看起来像坏了的观感。
+/// 读不到 /proc/stat(非 Linux/无 /proc)→ None。取的是系统级忙碌率,不是本进程占用。
 ///
 /// 采样窗口须让出 worker(`tokio::time::sleep`):同步 sleep 会占住整条 tokio 工作线程,
 /// 使同线程上的其它请求陪等这 100ms。两次 /proc 读取是极短的内存文件读,不必外抛到阻塞线程池。
@@ -1887,7 +1871,8 @@ pub async fn credential_failure_logs(
 }
 
 /// `GET /api/admin/credentials/{id}/throttle-logs?page=&page_size=`
-/// 某凭据 429 限流日志分页(降序)。未知 id/空 → 空页(不 500)。
+/// 某凭据限流日志分页(降序;额度耗尽类失败也记在这份日志里)。按数值 id 查询,无法解析的 id
+/// 按 0 查;没有匹配记录时回空页(不 500)。
 pub async fn credential_throttle_logs(
     State(state): State<MessagesState>,
     Path(id): Path<String>,
@@ -2014,7 +1999,7 @@ pub struct UsageSummaryResponse {
     /// 窗口内未标记失败的用量记录数。
     pub successful_requests: u64,
     /// 窗口内失败/限流日志数,加上未写事件日志的失败用量记录数。
-    /// 注:事件日志按凭据有 LRU 上限,极高频失败下最旧事件可能已淘汰 → 此值为下界(errorRate 偏保守)。
+    /// 注:事件日志按凭据有 LRU 上限,极高频失败下最旧事件可能已淘汰 → 此值为下界(errorRate 可能偏低)。
     pub failed_requests: u64,
     /// 错误率 = failedRequests / (successfulRequests + failedRequests)。
     /// 分母为 0(窗口内无任何活动)→ 0.0。范围 [0,1],未预舍入。
@@ -2045,7 +2030,7 @@ pub struct UsageSummaryResponse {
 /// **运行健康指标(#6)**:在同一窗口内额外计算三项"尽力而为"的指标:
 /// - `errorRate` = 失败数 /(成功数 + 失败数)。成功数取未标记失败的用量记录;
 ///   失败数取失败/限流日志条数,加上未写事件日志的失败用量记录。事件日志按凭据有 LRU 上限,极高频
-///   失败下最旧事件可能已淘汰,故失败数为下界、errorRate 偏保守(不会虚高)。
+///   失败下最旧事件可能已淘汰,故失败数为下界、errorRate 可能偏低。
 /// - `avgLatencyMs` = 窗口内成功记录 `latency_ms` 之和 / 有延迟样本数(旧记录无 latency 不计)。
 /// - `rotationSuccessRate` ≈ 成功数 /(成功数 + 失败数):以"最终是否落一条成功用量记录"为成功信号,
 ///   近似"跨账号轮换后最终送达上游的请求占比"。跨账号重试链路本身不单独埋点,故此为近似而非精确
@@ -2222,8 +2207,8 @@ fn cst_day_start_unix(date: &str) -> Option<i64> {
     Some(midnight_utc - CST_OFFSET_SECS)
 }
 
-/// 内部 String id → 统计层数值 credential_id(u32)。非数值/负值回落 0,
-/// 对应空结果(未知凭据优雅返回空页,不 500)。
+/// 内部 String id → 统计层数值 credential_id(u32)。非数值/负值回落 0,查询侧不 500。
+/// 0 是"无归属"那一桶,清理侧不得拿它去删(见 [`delete_credential`])。
 fn id_as_u32(id: &str) -> u32 {
     id.parse::<u32>().unwrap_or(0)
 }
@@ -2262,8 +2247,8 @@ impl BalanceView {
 /// 单个凭据的上游剩余额度(getUsageLimits)。命中 5 分钟 TTL 缓存直接返回;
 /// miss/过期则实拉上游、归约成快照回填缓存再返回。
 ///
-/// 存在性判定走**内存池**(令牌由 `ensure_fresh` 从活池取,本模块不外泄也不改池)。
-/// 未知 id → 404;上游失败 → 502(不落缓存,前端"全局积分"侧静默跳过该项)。
+/// 存在性判定走**内存池**。未知 id → 404;上游失败 → 502(不落缓存)。
+/// 额度已用尽、且上游给了未来的恢复时刻时,把它写回池并落盘(落盘失败只记警告)。
 pub async fn credential_balance(
     State(state): State<MessagesState>,
     Path(id): Path<String>,
@@ -2275,13 +2260,9 @@ pub async fn credential_balance(
     }
     // miss/过期:先确认该 id 存在,保持"未知 id → 404"的既有语义。
     //
-    // 这里**不读盘**:`credential::load` 是同步 `std::fs::read_to_string` + 全量 serde 解析,
-    // 直接跑在 Tokio worker 上阻塞调度;而仪表盘"全局积分"会给每个账号并发打一次本端点,
-    // 冷缓存时等于把 MB 级 credentials.json 读+解析上千遍。改判内存池:池是凭据的权威副本
-    // (admin 增删改一律先落池再落盘),`rpm_of` 对未知 id 返回 None、对已禁用账号照样返回
-    // Some,与旧的磁盘全量判定等价,且零克隆零 I/O。顺带修掉一个真 bug:旧写法
-    // `load(..).unwrap_or_default()` 会把"文件读失败/解析失败"吞成空列表,于是所有账号的
-    // 余额查询统统误报 404。
+    // 这里**不读盘**:`credential::load` 是同步读文件 + 全量解析,会阻塞 Tokio worker,且文件
+    // 读/解析失败不等于账号不存在。池是凭据的权威副本(admin 增删改一律先落池再落盘),
+    // `rpm_of` 对未知 id 返回 None、对已禁用账号照样返回 Some。
     let exists = {
         let pool = state.pool.lock().await;
         pool.rpm_of(&id, now).is_some()
@@ -2290,7 +2271,7 @@ pub async fn credential_balance(
         return not_found(&id);
     }
     // 集中保鲜实拉:ensure_fresh 从活池取凭据、即将过期则刷新并写回池(令牌与 relay/models
-    // 共享,避免各自反复轮换令牌导致的级联 403),再用刷新后的凭据调 getUsageLimits。
+    // 共享,避免各刷各的、把对方手里的令牌作废),再用刷新后的凭据调 getUsageLimits。
     match crate::balance::fetch_usage_limits_fresh(
         &state.control_client,
         &state.cfg,
@@ -2321,8 +2302,8 @@ pub async fn credential_balance(
             Json(BalanceView::from_snapshot(&id, &snap)).into_response()
         }
         Err(e) => {
-            // 数据面余额拉取失败记 WARN(带账号 id + 状态码 + 上游短说明,绝不含令牌),
-            // 让「查看日志」页看得到活动;detail 里透出 BalanceError 的 Display(含真因)。
+            // 余额拉取失败记 WARN(带账号 id 与错误摘要;上游 HTTP 错误另含状态码和短说明),让「查看日志」页看得到活动;
+            // detail 里透出 BalanceError 的 Display(含真因)。
             tracing::warn!("账号 {id} 余额刷新失败: {e}");
             (
                 StatusCode::BAD_GATEWAY,
@@ -2335,15 +2316,14 @@ pub async fn credential_balance(
 
 /// `GET /api/admin/credits/global` 响应,camelCase 对齐前端 `GlobalCreditsResponse`。
 ///
-/// 纯读共享 `BalanceCache`:对池内每个凭据取仍新鲜(5 分钟 TTL)的缓存快照,
-/// 累加 `remaining` 得全局剩余积分。**绝不触发上游**——缓存 miss/过期的账号
-/// 直接跳过(由账号页自动查询/仪表盘手动刷新去回填缓存)。
+/// 纯读共享 `BalanceCache`:取池内各凭据已有的缓存快照(不论是否过期),累加 `remaining`
+/// 得全局剩余积分。**绝不触发上游**——没有缓存的账号直接跳过,由余额查询端点去回填。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GlobalCreditsResponse {
-    /// 命中新鲜缓存的各账号 `remaining` 之和。
+    /// 有缓存的各账号 `remaining` 之和(含已过 TTL 的条目)。
     pub global_credits: f64,
-    /// 命中新鲜缓存的账号数。
+    /// 有缓存的账号数(含已过 TTL 的条目)。
     pub cached_count: u32,
     /// 池内账号总数。
     pub total_count: u32,
@@ -2353,8 +2333,8 @@ pub struct GlobalCreditsResponse {
 }
 
 /// `GET /api/admin/credits/global`
-/// 全局剩余积分聚合(**只读缓存,零上游**):遍历池内凭据 id,仅读各自仍新鲜的
-/// `BalanceCache` 条目,累加 `remaining`;缓存 miss/过期的账号跳过(不实拉)。
+/// 全局剩余积分聚合(**只读缓存,零上游**):遍历池内凭据 id,累加各自 `BalanceCache` 条目的
+/// `remaining`,不按 TTL 过滤;没有缓存的账号跳过(不实拉)。
 /// 返回 `{globalCredits, cachedCount, totalCount, oldestCacheUnix}`。
 pub async fn global_credits(State(state): State<MessagesState>) -> Json<GlobalCreditsResponse> {
     let ids: Vec<String> = {
@@ -2366,9 +2346,7 @@ pub async fn global_credits(State(state): State<MessagesState>) -> Json<GlobalCr
     };
     let total_count = ids.len() as u32;
 
-    // 展示取**全部**缓存条目,不按 TTL 过滤:TTL 决定"要不要重查上游",不该决定
-    // "要不要显示"。此前按新鲜度过滤,导致超过 5 分钟没打开账号页首页就一片空白,
-    // 用户只能点刷新 —— 那次刷新正是这份缓存本该避免的上游调用。
+    // 展示取**全部**缓存条目,不按 TTL 过滤:TTL 决定"要不要重查上游",不决定"要不要显示"。
     // 年龄由 `oldestCacheUnix` 带给前端,由界面说清数据有多旧。
     let cached = state.balance.get_any_for_ids(&ids).await;
     let cached_count = cached.len() as u32;
@@ -2458,7 +2436,7 @@ impl From<ModelUsageAgg> for ModelUsageView {
 }
 
 /// 单 API-KEY 用量汇总视图,camelCase 对齐前端 `UsageSummary`。
-/// `totalCredits` 按 `totalCost / 0.72` 换算(与前端 detail 页一致);`totalCreditsSaved`
+/// `totalCredits` 是上游用量里真实 credits 的合计,不由 cost 反算;`totalCreditsSaved`
 /// 当前无数据源,恒省略。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2482,9 +2460,7 @@ impl From<ApiKeyUsageSummary> for ApiKeyUsageView {
             total_input_tokens: s.total_input_tokens,
             total_output_tokens: s.total_output_tokens,
             total_cost: s.total_cost,
-            // 用上游回报的真实 credits,不再由 cost 反算。
-            // 反算出来的是另一个量纲的数字,与账单无关:实测同一把 key,反算得 0.0037,
-            // 真实消耗约 1.37 —— 面板据此画成 0.00/2.00,而额度其实已用掉七成。
+            // 必须用上游回报的真实 credits,不能由 cost 反算:两者量纲不同。
             total_credits: s.total_credits,
             total_credits_saved: None,
             by_model: s.by_model.into_iter().map(ModelUsageView::from).collect(),
@@ -2493,8 +2469,7 @@ impl From<ApiKeyUsageSummary> for ApiKeyUsageView {
 }
 
 /// `POST /api/admin/api-keys` 请求体,对齐前端 `CreateApiKeyRequest`。
-/// 可空字段用 `Option<Option<_>>` 以区分"缺省"与"显式 null":前端可能传 `null`
-/// (如 `boundCredentialIds: null`),内层 None 表示不设值。
+/// 可空字段缺省与显式 `null`(如 `boundCredentialIds: null`)等价,都表示不设值。
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateApiKeyRequest {
@@ -2513,8 +2488,8 @@ pub struct CreateApiKeyRequest {
 }
 
 /// `PUT /api/admin/api-keys/{id}` 请求体,对齐前端 `UpdateApiKeyRequest`。
-/// 用 `#[serde(default, deserialize_with)]` 三态:字段缺省=不动;出现即"要改"
-/// (含显式 null=清空)。以 `Option<Option<_>>` 承载。
+/// 可清空的字段用 `#[serde(default, deserialize_with)]` 三态:缺省=不动;出现即"要改"
+/// (含显式 null=清空),以 `Option<Option<_>>` 承载。其余字段缺省或 null 都是不动。
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateApiKeyRequest {
@@ -2691,12 +2666,11 @@ pub struct RpmSnapshotView {
 /// - `by_credential` 取池的 `rpm_all(now)`(与 relay 数据面共享同一 `Arc<Mutex<Pool>>`),
 ///   即近 60s 内该账号被 select 选中的次数;`global` 取其最大值。
 /// - `by_api_key` 取统计层的 `rpm_by_api_key(now)`,即近 60s 内归属该 key 的用量记录条数。
-///   池只认账号、不认 key,故 key 维度只能从账本的时刻走——两者同为 60s 滑动窗口,数值可对照,
-///   仅计数时点不同(池在选中账号时计,账本在请求跑完落库时计)。
+///   池只认账号、不认 key,故 key 维度只能从账本的时刻走——两者同为 60s 滑动窗口,但计法不同:
+///   池每选中一次账号计一次(跨账号重试会多计),账本每条用量记录计一次、按记录自带的时刻算。
 ///   无归属记录(api_key_id=0,即用全局 key 直连的流量)不计入,窗口内没跑过的 key 不出现。
 ///
-/// 这一维度不能再留空:API-KEY 页每张卡片的 "RPM x" 直接读本字段(前端
-/// `sec-apikeys.js` 的 `byApiKey`),留空就等于所有 key 永远显示 RPM 0。
+/// `byApiKey` 不能留空:API-KEY 页每张卡片的 "RPM x" 直接读它(前端 `sec-apikeys.js`)。
 pub async fn rpm_snapshot(State(state): State<MessagesState>) -> Json<RpmSnapshotView> {
     let now = now_unix();
     let pool = state.pool.lock().await;
@@ -2727,8 +2701,7 @@ use crate::kiro::credential::{AuthMethod, Credential};
 use crate::kiro::pool::CredentialUpdate;
 
 /// `POST /api/admin/credentials` 请求体,对齐前端 `AddCredentialRequest`(camelCase)。
-/// proxy* 字段自 v0.10.1 起**真正落库并生效**(此前是"收到即丢",`hasProxy` 恒 false),
-/// 故接收但不持久化——保持契约兼容、不新增存储面。
+/// `refreshToken` 与 `kiroApiKey` 至少给一个(给了后者就按 API Key 处理);proxy* 字段随凭据落库,作为该账号的出站代理。
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AddCredentialRequest {
@@ -2785,7 +2758,7 @@ pub struct AddCredentialResponse {
 }
 
 /// `PUT /api/admin/credentials/{id}` 请求体,对齐前端 `UpdateCredentialRequest`。
-/// 字段缺省=不改;proxy* 同 Add 说明(现已落库生效)。
+/// 字段缺省=不改;proxy* 字段只接收、不写入,本端点改不了代理。
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCredentialRequest {
@@ -2851,12 +2824,12 @@ const MACHINE_ID_HINT: &str = "machineId must be 32 or 64 hexadecimal characters
 
 /// 机器 ID 的**写入闸**:空/缺省 → `Ok(None)`;合法值 → 归一后的规范形式;非法 → `Err`。
 ///
-/// 为什么必须在写入端就拦下来:落库之后再也纠不回来了。冻结逻辑的职责是"别让机器身份随
-/// refreshToken 轮换而变",它认的是"这条凭据有没有一个能用的值";而各消费方拿到一个用不了
-/// 的值只能各自回落到"按当前 refreshToken 现算" —— 于是令牌每轮换一次,这个账号对上游就
-/// 换一台机器,恰恰是冻结要防住的那件事。
+/// 非法值要在写入端就拦下来:消费方遇到用不了的值会当作没设,回落到配置级或按凭据现算,
+/// OAuth 凭据现算用的是当前 refreshToken,会随令牌轮换而变。启动装载与入池时的冻结
+/// (`credential::freeze_machine_ids`)会把旧版遗留的非法值换成稳定的派生值(配置了全局
+/// machineId 时不冻结),但那不是调用方填的值,而且更新端点不经过冻结。
 ///
-/// 顺带把 32 位 / 含大写的合法值归一成规范形式再落库:磁盘上放规范值,谁读都是同一台机器。
+/// 顺带把 32 位 / 含大写的合法值归一成规范形式再落库:磁盘上放规范值,谁读都是同一个值。
 fn normalized_machine_id(raw: Option<String>) -> Result<Option<String>, &'static str> {
     match raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         None => Ok(None),
@@ -2876,18 +2849,18 @@ fn parse_auth_method(s: Option<&str>) -> AuthMethod {
 }
 
 /// **可复用核心**:把一个已构造好的 `Credential` 加入活池并原子落盘 credentials.json。
-/// 登录流(下一阶段)完成换取 token 后也调用此函数落库,保持"活池 + 持久化"单一入口。
+/// 登录流换取 token 后也调用此函数落库,保持"活池 + 持久化"单一入口。
 ///
-/// 入参 `cred.id` 会被池忽略并重新分配数值 id。返回 `(新数值 id, email)` 供响应;
+/// 入参 `cred.id` 会被池忽略并重新分配。返回 `(id, email, 是否重复)`;
 /// 落盘失败以 `Err` 返回(调用方转 500)。
+///
+/// **自带去重**:池锁内先查同 `refresh_token` 是否已存在(原子,防 TOCTOU),已存在则不重复
+/// 添加、不落盘,返回既有 id;新增才落盘。
 ///
 /// #13(lost update)修复:先在 pool 锁临界区内改池(add),随后经
 /// [`persist_pool_credentials`] 在共享 `persist_lock` 下重新快照 + 原子落盘。所有凭据
 /// 落盘(admin CRUD + 刷新写回)共用同一把锁,序列化写盘、且各自落最新池状态,消除
 /// 「慢的旧快照覆盖新状态」竞态。
-/// 入活池 + 落盘,**自带去重**:池锁内先查同 `refresh_token` 是否已存在(原子,防 TOCTOU),
-/// 已存在则不重复添加、不落盘,返回既有 id + `is_duplicate=true`;新增则返回新 id + `false`。
-/// 返回元组第三位为「是否重复」。
 pub async fn add_credential_to_pool_and_persist(
     state: &MessagesState,
     cred: Credential,
@@ -2922,7 +2895,8 @@ async fn persist_pool_credentials(state: &MessagesState) -> anyhow::Result<()> {
 }
 
 /// `POST /api/admin/credentials`:新增单个凭据 → 入活池 → 落盘。
-/// 校验:`refreshToken` 非空;`authMethod=idc` 时 `clientId`+`clientSecret` 必填。
+/// 校验:`refreshToken` 与 `kiroApiKey` 至少给一个;`authMethod=idc` 时 `clientId`+`clientSecret`
+/// 必填(给了 `kiroApiKey` 则按 API Key 处理,不看 `authMethod`)。
 pub async fn add_credential(
     State(state): State<MessagesState>,
     Json(req): Json<AddCredentialRequest>,
@@ -2947,8 +2921,8 @@ pub async fn add_credential(
         return bad_request("clientId and clientSecret are required for idc auth");
     }
 
-    // machineId 走写入闸:非法值宁可当场回 400,也不能默默收下 —— 面板会显示"保存成功",
-    // 而这条凭据从此每刷新一次令牌就换一台机器,再也纠不回来(见 `normalized_machine_id`)。
+    // machineId 走写入闸:非法值当场回 400,不能默默收下 —— 否则面板显示"保存成功",
+    // 实际生效的却不是填进去的值(见 `normalized_machine_id`)。
     let machine_id = match normalized_machine_id(req.machine_id) {
         Ok(v) => v,
         Err(msg) => return bad_request(msg),
@@ -2986,7 +2960,7 @@ pub async fn add_credential(
         email: req.email.filter(|s| !s.is_empty()),
         nickname: req.nickname.filter(|s| !s.is_empty()),
         weight,
-        // 选号优先级:**导入一律 999(最低)**,显式给了就用给的。
+        // 选号优先级:显式给了就用给的,没给取缺省值 999。
         // 默认不猜由谁先顶上——那是运营决策,交给运营者显式设定(面板可改)。
         priority: req
             .priority
@@ -2995,8 +2969,7 @@ pub async fn add_credential(
         label: None,
         disabled: false,
         status_reason: None,
-        // 代理三件套**真正落库**。此前这里是"收下即丢",而状态里 `hasProxy` 还硬编码
-        // `false` —— 用户在面板上填了代理、界面显示保存成功,实际全程直连。
+        // 代理三件套随凭据落库,不能丢:丢了会按全局代理或直连出去,而界面显示保存成功。
         proxy_url: req.proxy_url.filter(|s| !s.is_empty()),
         proxy_username: req.proxy_username.filter(|s| !s.is_empty()),
         proxy_password: req.proxy_password.filter(|s| !s.is_empty()),
@@ -3077,15 +3050,13 @@ pub async fn update_credential(
 /// `DELETE /api/admin/credentials/{id}`:从活池移除 → 落盘 → 清掉该 id 的全部按 id 键控的
 /// 残留状态(余额缓存、模型缓存、用量记录、失败/限流事件)。未知 id → 404。
 ///
-/// 这些状态一律以凭据 id 为键,而 id 会被后续新增凭据复用:账号编号高水位存在旁挂文件里,
-/// 它写失败(best-effort)、缺失(从旧版本升级、从备份还原 credentials.json、drop-in 一份
-/// 原生 credentials.json、只搬 JSON 不搬旁挂文件)时,重启后编号退回 `max(现有 id)+1`,
-/// 于是刚删掉的最大号会被下一个新账号原样领走。不清就等于新账号一上线就继承前任的余额、
-/// 模型清单、用量与消费历史、失败/限流明细——统计与计费跨账号串味,弹窗里凭空多出别人的
-/// 上游报错。缓存/记录都是本地状态,清理不触上游。
+/// 这些状态一律以凭据 id 为键,而 id 可能被后续新增凭据复用:账号编号高水位存在旁挂文件里,
+/// 它写失败(best-effort)或缺失(从旧版本升级、只还原/搬运 credentials.json)时,重启后编号
+/// 退回 `max(现有 id)+1`,刚删掉的最大号会被下一个新账号领走,新账号就继承了前任的余额、
+/// 模型清单、用量与失败/限流明细。缓存/记录都是本地状态,清理不触上游。
 ///
-/// 另有一层与 id 复用无关、无条件成立的理由:不清的话已删账号的用量记录永远留在账本里,
-/// 继续占着每凭据记录上限、继续出现在聚合统计里,而面板上已经没有这个账号了。
+/// 与 id 复用无关的另一层理由:不清的话已删账号的用量记录会一直留在账本和聚合统计里,
+/// 而面板上已经没有这个账号了。
 pub async fn delete_credential(
     State(state): State<MessagesState>,
     Path(id): Path<String>,
@@ -3123,7 +3094,7 @@ pub async fn delete_credential(
     .into_response()
 }
 
-/// `POST /api/admin/credentials/{id}/priority`:设置优先级(映射 weight,下限 1)→ 落盘。
+/// `POST /api/admin/credentials/{id}/priority`:设置选号优先级(数字越小越优先)→ 落盘。
 /// 未知 id → 404。
 pub async fn set_credential_priority(
     State(state): State<MessagesState>,
@@ -3148,8 +3119,9 @@ pub async fn set_credential_priority(
     .into_response()
 }
 
-/// `POST /api/admin/credentials/{id}/reset`:清零失败计数并解冷却(纯瞬态,不落盘)。
-/// 未知 id → 404。
+/// `POST /api/admin/credentials/{id}/reset`:清零 strike、解除冷却与运行期停用,并清掉
+/// 封禁结论与配额恢复时刻 → 落盘。不改持久化的 `disabled`(管理员手工停用、凭据确证失效)。
+/// 未知 id 或配置无效的 API Key 凭据 → 404。
 pub async fn reset_credential_failure(
     State(state): State<MessagesState>,
     Path(id): Path<String>,
@@ -3161,9 +3133,8 @@ pub async fn reset_credential_failure(
     if !found {
         return not_found(&id);
     }
-    // 必须立刻落盘。重置会清掉「封禁」这个**持久**结论,而封禁账号被挡在池外、永远等不到
-    // 一次成功来清它——重置是它唯一的出口。只改内存的话,下次重启会从盘上把封禁读回来,
-    // 账号又被挡住,而运维明明已经点过重置了。
+    // 必须立刻落盘:重置清掉的「封禁」是**持久**结论,只改内存的话,下次重启会从盘上把它
+    // 读回来,账号又被挡在池外。
     if let Err(e) = persist_pool_credentials(&state).await {
         tracing::warn!(error = %e, "重置后落盘失败");
     }
@@ -3176,9 +3147,7 @@ pub async fn reset_credential_failure(
 
 /// `POST /api/admin/credentials/{id}/refresh` —— 立刻强制换发一枚新令牌。
 ///
-/// 用途:回答"这个账号的 refreshToken 还活着吗"。此前只能等它自然过期,或发一次真实请求
-/// 去撞 —— 而后者会把一个可能已经失效的账号推到数据面上。`force_refresh` 早就写好了,
-/// 只是从来没接过路由。
+/// 用途:回答"这个账号的 refreshToken 还活着吗",不必发一次数据面请求去试。
 ///
 /// 出口按该账号自己的代理取,与它的数据面一致。
 pub async fn refresh_credential_token(
@@ -3205,8 +3174,8 @@ pub async fn refresh_credential_token(
             .into_response();
     }
     let now = now_unix();
-    // 传当前 access_token 作双检基线:池内若已被别人换过,直接复用而不再轮换一次
-    //(轮换会作废他人正在用的令牌)。
+    // 传当前 access_token 作双检基线:池内若已被别人换过,直接复用而不再刷一次
+    //(再刷可能作废他人正在用的令牌)。
     let r = crate::kiro::ensure_fresh::force_refresh(
         &state.pool,
         &id,
@@ -3332,7 +3301,7 @@ pub struct BatchImportRequest {
 pub struct BatchImportItemResult {
     /// 1 基序号(输入顺序)。
     pub index: usize,
-    /// `added` | `failed`。
+    /// `added` | `duplicate` | `failed`。
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<i64>,
@@ -3358,7 +3327,7 @@ pub struct BatchImportResponse {
 
 /// `POST /api/admin/credentials/batch-import`:一次性提交一批凭据(数组 / KAM 导出 /
 /// 单对象),服务端逐条规整+校验+入池落盘,**逐项韧性**(某条失败不影响其余),
-/// 返回逐项结果与 total/added/failed 计数。
+/// 返回逐项结果与 total/added/duplicate/failed 计数。
 ///
 /// 校验(每条):`refreshToken` 非空;若解析出 `clientId`/`clientSecret` 二者之一缺失
 /// 而另一存在 → 判为不合法 idc(失败)。落盘沿用单条 add 的原子写(每条成功后落盘)。
@@ -3449,10 +3418,10 @@ pub async fn import_credentials_batch(
             .map(|p| if p < 1 { 1 } else { p as u32 })
             .unwrap_or(1);
 
-        // machineId 同样过写入闸,但这条路**逐项韧性**:导出文件里的 machineId 常常是带
-        // 连字符的 UUID,为一个装饰性字段把整个账号挡在门外不值当 —— 丢掉非法值,让入池
-        // 冻结按这条凭据自己派生一个稳定的(见 `credential::freeze_machine_id`),账号照用。
-        // 唯独不能做的是原样收下:那会让它永远顶着一个用不了的值(见 `normalized_machine_id`)。
+        // machineId 同样过写入闸,但这条路**逐项韧性**:导出文件里的 machineId 可能是带
+        // 连字符的 UUID,不为这一个字段把整个账号挡在门外 —— 丢掉非法值,按既有优先级处理:
+        // 配了合法的全局 machineId 就用全局值,否则由入池冻结派生并写入
+        // (见 `credential::freeze_machine_id`)。
         let machine_id = match normalized_machine_id(item.machine_id.clone()) {
             Ok(v) => v,
             Err(_) => {
@@ -3622,7 +3591,7 @@ pub struct BuilderIdStartResponse {
 }
 
 /// `POST /api/admin/login/builderid/start`:注册客户端 + 发起设备授权,存会话回 sessionId。
-/// 上游失败 → 502(不泄露内部细节)。region 会话内记住,供 /poll 换 token 复用。
+/// 上游失败的状态码与文案见 [`login_upstream_error`]。region 会话内记住,供 /poll 换 token 复用。
 pub async fn login_builderid_start(
     State(state): State<MessagesState>,
     Json(req): Json<BuilderIdStartRequest>,
@@ -3688,14 +3657,15 @@ fn is_terminal_poll_error(e: &LoginError) -> bool {
     )
 }
 
-/// 瞬态轮询失败是否该让前端拉长间隔:429/5xx 说明上游正被打疼,退避再问。
+/// 瞬态轮询失败是否该让前端拉长间隔:只对 `UpstreamHttp` 的 429/5xx 退避,
+/// `Transient`、`Http` 仍按原间隔轮询。
 fn should_back_off(e: &LoginError) -> bool {
     matches!(e, LoginError::UpstreamHttp { status, .. } if *status == 429 || *status >= 500)
 }
 
 /// `POST /api/admin/login/builderid/poll`:非消费读取会话,轮询一次设备码换 token。
-/// pending → 继续等;slow_down → 回退间隔;成功 → 落库并清会话回 completed;
-/// denied/expired → 清会话并以 400/410 语义化(前端按 status 文案提示)。
+/// pending → 继续等;slow_down → 拉长间隔;成功 → 落库并清会话回 completed;
+/// 终态失败 → 清会话并回错误(denied 403、expired 410、其余见 [`login_upstream_error`])。
 /// 瞬态失败(网络抖动/不可解析应答/429/5xx)→ 保留会话并回 200 非终态,让前端继续轮询。
 pub async fn login_builderid_poll(
     State(state): State<MessagesState>,
@@ -3796,7 +3766,7 @@ pub struct IamSsoStartResponse {
 }
 
 /// `POST /api/admin/login/iam-sso/start`:注册客户端 + 构造 authorize URL(含 PKCE/state),
-/// 存会话回 sessionId + authorizeUrl。startUrl 空 → 400;上游失败 → 502。
+/// 存会话回 sessionId + authorizeUrl。startUrl 空 → 400;上游失败见 [`login_upstream_error`]。
 pub async fn login_iam_sso_start(
     State(state): State<MessagesState>,
     Json(req): Json<IamSsoStartRequest>,
@@ -3834,7 +3804,7 @@ pub struct IamSsoCompleteRequest {
 
 /// `POST /api/admin/login/iam-sso/complete`:非消费读取会话,解析回调 URL(校验 state 防 CSRF)、
 /// 授权码 + verifier 换 token、落库。返回 `AddCredentialResponse`(camelCase)。
-/// 未知/过期会话 → 404;回调非法/state 不符 → 400;上游失败 → 502。
+/// 未知/过期会话 → 404;回调非法/state 不符 → 400;上游失败见 [`login_upstream_error`]。
 ///
 /// 会话只在换 token 成功后才消费:粘错回调 URL(400)或换 token 撞上瞬态失败(502)时会话
 /// 仍在,用户改一下就能重试,不必从 `/start` 重走一遍。授权码本身一次性,成功后立刻
@@ -3918,7 +3888,8 @@ pub struct SsoTokenImportResponse {
 }
 
 /// `POST /api/admin/login/sso-token`:批量导入。按行拆分(去空行/空白),逐行走设备码
-/// + portal 自动批准换 token 并落库;每行独立成败(上限 ~200,超出截断)。返回 `{added,failed[]}`。
+/// + portal 自动批准换 token 并落库;每行独立成败(上限 200,超出的行记入 failed)。
+/// 返回 `{added,failed[]}`。
 pub async fn login_sso_token(
     State(state): State<MessagesState>,
     Json(req): Json<SsoTokenImportRequest>,
@@ -3990,7 +3961,7 @@ fn login_session_not_found() -> Response {
 }
 
 /// `LoginError` → 对外错误串。对 `UpstreamHttp` 展开状态码 + 上游信息,便于定位真因
-/// (信息已在提取时截断/单行化,不含令牌)。
+/// (信息已在提取时截断/单行化)。
 fn login_error_str(e: &LoginError) -> String {
     match e {
         LoginError::Http => "无法连接上游(网络错误/超时)".to_string(),
@@ -4014,8 +3985,8 @@ fn login_error_str(e: &LoginError) -> String {
 }
 
 /// 登录上游错误 → HTTP 响应,携带信息化文案(而非笼统 "network error"):
-/// - `UpstreamHttp`:4xx 上游 → 400(请求侧问题),5xx 上游 → 502(上游侧问题),
-///   文案形如 "IAM SSO 注册失败: HTTP 400 …";
+/// - `UpstreamHttp`:上游状态码 ≥ 500 → 502(上游侧问题),其余 → 400(按请求侧问题处理),
+///   文案形如 "IAM SSO 注册失败: HTTP 400 …"(各登录方式共用这一句);
 /// - denied → 403、expired → 410、bad callback → 400、其余 → 502。
 fn login_upstream_error(e: &LoginError) -> Response {
     let (status, message) = match e {
@@ -4433,9 +4404,8 @@ mod tests {
 
     #[tokio::test]
     async fn set_disabled_endpoint_toggles_and_returns_success() {
-        // 落盘路径必须落在临时目录:启停现在会立刻写 credentials.json,用 `Config::default()`
-        // 的相对路径会把带假 token 的凭据文件写进仓库根目录,`Config::default()` 从此加载到
-        // 非空池,别处「空池应回 503」的测试全部变 502(实际踩过)。
+        // 落盘路径必须落在临时目录:启停会立刻写 credentials.json,用 `Config::default()`
+        // 的相对路径会把带假 token 的凭据文件写进仓库根目录,影响依赖空池的其它测试。
         let state = state_with(vec![cred("7")], cfg_with_temp_creds());
         let app = admin_api_router(state);
 
@@ -4607,9 +4577,8 @@ mod tests {
             .collect()
     }
 
-    /// 惰性回填必须有界:上游整体故障(封号/区域抖动/额度耗尽)时没有任何账号会成功,
-    /// 成功类上限一个都不会触发。旧实现没有失败上限 → 一轮回填把全池挨个打一遍
-    /// (生产 ~1000 账号)。断言:在失败上限处停手,而不是走完整池。
+    /// 惰性回填必须有界:上游整体故障时没有任何账号会成功,成功类上限一个都不会触发。
+    /// 断言:在失败上限处停手,而不是走完整池。
     #[tokio::test]
     async fn lazy_refresh_sweep_stops_at_failure_cap_instead_of_walking_whole_pool() {
         let pool_size = super::LAZY_REFRESH_FAILURE_CAP * 3;
@@ -4629,7 +4598,7 @@ mod tests {
         );
     }
 
-    /// 惰性回填必须从给定游标起**轮转**扫描,否则坏账号前缀会把后面的好账号永久挡住
+    /// 惰性回填必须从给定游标起**轮转**扫描,否则坏账号前缀会把后面的好账号一直挡住
     /// (失败上限在同一批坏账号处反复停手,并集永远为空)。
     /// 用"缓存已新鲜的账号被跳过"制造可观测差异:同一个池,起点不同 → 走过的位置数不同。
     #[tokio::test]
@@ -4694,9 +4663,8 @@ mod tests {
         );
     }
 
-    /// 余额端点的"未知 id → 404"判定必须查内存池,不许读盘:
-    /// 旧实现 `credential::load(..).unwrap_or_default()` 会把"文件不存在/读失败/解析失败"
-    /// 吞成空列表,于是池内真实存在的账号也被误报 404(且每次 miss 都同步阻塞读一遍 MB 级文件)。
+    /// 余额端点的"未知 id → 404"判定必须查内存池,不许读盘:凭据文件不存在或读/解析失败时,
+    /// 池内真实存在的账号不能被误报 404。
     #[tokio::test]
     async fn balance_endpoint_existence_check_uses_pool_not_disk() {
         // 测试用 BalanceCache 共用 temp_dir 且会落盘,固定 id 会命中别的测试/上一轮跑留下的
@@ -4766,9 +4734,9 @@ mod tests {
 
     #[tokio::test]
     async fn disable_then_enable_roundtrip_and_missing_account_404s() {
-        // 落盘路径必须落在临时目录:旧启停端点现在也会立刻写 credentials.json,用
+        // 落盘路径必须落在临时目录:旧启停端点也会立刻写 credentials.json,用
         // `Config::default()` 的相对路径会把带假 token 的凭据文件写进仓库根目录,
-        // `Config::default()` 从此加载到非空池,别处「空池应回 503」的测试全部变 502(实际踩过)。
+        // 影响依赖空池的其它测试。
         let state = state_with(vec![cred("a"), cred("b")], cfg_with_temp_creds());
         let app = admin_api_router(state);
 
@@ -4871,9 +4839,8 @@ mod tests {
         assert_eq!(v["byApiKey"].as_object().unwrap().len(), 0);
     }
 
-    /// 关键回归:API-KEY 页每张卡片那行 "RPM x" 直接读 `/api/admin/rpm` 的 `byApiKey`
-    /// (前端 sec-apikeys.js 取 `byApiKey[String(key.id)] || 0`)。后端此前无条件返回空对象,
-    /// 于是不管这把 key 正在跑多少流量,面板永远显示 RPM 0 —— 数据源根本没接。
+    /// API-KEY 页每张卡片那行 "RPM x" 直接读 `/api/admin/rpm` 的 `byApiKey`
+    /// (前端 sec-apikeys.js 取 `byApiKey[String(key.id)] || 0`),有流量时后端必须出数。
     #[tokio::test]
     async fn rpm_snapshot_reports_per_api_key_traffic() {
         let stats = empty_stats("rpm_bykey");
@@ -5129,8 +5096,8 @@ mod tests {
         // 三条:近窗内 2 条(59 分钟前、2 小时前),第三条 now-40h(超出 24h 窗口)。
         //
         // 第一条**故意不放在整 1 小时的边界上**。查询侧会自己重新取一次 now,只要这个测试
-        // 从建数据到发请求之间跨过了 1 秒,放在 `now-3600` 的那条就会掉出 `hours=1` 的窗口
-        // —— 于是测试在 CI 上间歇性变红,而被测代码完全正常。留 60 秒余量。
+        // 从建数据到发请求之间跨过了 1 秒,放在 `now-3600` 的那条就会掉出 `hours=1` 的窗口。
+        // 留 60 秒余量。
         // (边界闭区间本身该在能注入时钟的那一层单测,不该靠这条走 HTTP 的用例赌时序。)
         stats
             .usage
@@ -5185,7 +5152,7 @@ mod tests {
             .await;
         let app = admin_api_router(state_with_stats(vec![], Config::default(), stats));
 
-        // range=6h:含前两条(1h、2h),不含 10h。
+        // range=6h:含前两条(59 分钟前、2 小时前),不含 40 小时前那条。
         let (st, v) = get(&app, "/api/admin/usage/summary?range=6h").await;
         assert_eq!(st, HttpStatusCode::OK);
         assert_eq!(v["range"], "6h");
@@ -5646,8 +5613,7 @@ mod tests {
         assert_eq!(s["totalInputTokens"], 110);
         assert_eq!(s["totalOutputTokens"], 220);
         assert!((s["totalCost"].as_f64().unwrap() - 1.08).abs() < 1e-9);
-        // totalCredits 取上游回报的真实值之和,**不由 cost 反算**。
-        // 反算(1.08/0.72=1.5)是另一个量纲的数字,与账单无关。
+        // totalCredits 取记录里上游回报的真实值之和,**不由 cost 反算**:夹具没写 credits,故为 0。
         assert!((s["totalCredits"].as_f64().unwrap() - 0.0).abs() < 1e-9);
         // byModel camelCase,按模型名升序
         let by = s["byModel"].as_array().unwrap();
@@ -5786,7 +5752,7 @@ mod tests {
         assert_eq!(disk["apiKey"], "secret");
         assert_eq!(disk["custom"]["ok"], true);
         assert_eq!(disk["upstreamEndpoint"], "cli");
-        // 第三种身份:官方 IDE 1.4.x 默认的新服务地址。只给端点,其他字段原样保留。
+        // 第三种身份:`ide-runtime`。只给端点,其他字段原样保留。
         let (status, response) = put(
             &app,
             "/api/admin/config/client-identity",
@@ -6252,12 +6218,7 @@ mod tests {
         assert_eq!(status2, HttpStatusCode::NOT_FOUND);
     }
 
-    /// 重置必须**立刻落盘**。封禁是持久结论,账号被挡在池外后永远等不到一次成功来清它,
-    /// 重置是唯一出口;只改内存的话,下次重启会从盘上把封禁读回来,账号又被挡住,
-    /// 而运维明明已经点过重置了。
-    /// 两个计数曾经错位:`failureCount` 装 `strikes`(成功一次即清零),`throttleCount` 装
-    /// `failures`(累计失败数,与限流无关)。于是被上游封禁的账号在面板上显示成「限流 1、
-    /// 失败 0」——两个数都在说假话,还把"账号被停用"错报成"歇一会儿就好"。
+    /// `failureCount` 是累计失败数,`throttleCount` 是限流事件条数,两者不得错位。
     #[tokio::test]
     async fn failure_and_throttle_counts_are_not_swapped() {
         let dir = tmp_dir("counter-mapping");
@@ -6282,6 +6243,8 @@ mod tests {
         assert_eq!(c["throttleCount"], 0, "没发生过限流,限流列不得借用失败数");
     }
 
+    /// 重置必须**立刻落盘**:封禁是持久结论,只改内存的话,下次重启会从盘上把它读回来,
+    /// 账号又被挡在池外。
     #[tokio::test]
     async fn reset_persists_so_a_restart_does_not_resurrect_the_ban() {
         let dir = tmp_dir("reset-persist");
@@ -6752,9 +6715,8 @@ mod tests {
 
     /// 关键回归(安全):管理面「重启」前的刷盘范围必须**包含 API-KEY 存储**。
     ///
-    /// 现场:管理员发现某把 key 泄露 → 点删除(只置脏,要等约 5s 的下一拍才落盘)→ 立刻点重启
-    /// → handler 只 sleep 500ms 就 `exit(0)`,后台那一拍永远轮不到 → 进程读回旧 api_keys.json,
-    /// 被吊销的 key 复活、继续鉴权通过。只刷统计的旧实现在这里会失败。
+    /// 场景:管理员删掉一把 key(只置脏,要等下一拍才落盘)→ 立刻点重启 → handler 直接
+    /// `exit(0)`,后台那一拍轮不到 → 进程读回旧 api_keys.json,被吊销的 key 复活、继续鉴权通过。
     #[tokio::test]
     async fn flush_before_exit_persists_api_key_revocation() {
         let dir = tmp_dir("restart_keyflush");
@@ -6800,11 +6762,10 @@ mod tests {
 
     /// 关键回归:管理面「重启」前的刷盘范围必须**包含余额缓存**。
     ///
-    /// 现场:管理员删掉账号 7(handler 会 `invalidate` 掉它的余额缓存,但那只是置脏)→ 立刻点
+    /// 场景:管理员删掉账号 7(handler 会 `invalidate` 掉它的余额缓存,但那只是置脏)→ 立刻点
     /// 重启 → `exit(0)` 不跑析构、后台那一拍轮不到 → 进程读回旧 kiro_balance_cache.json,
-    /// 已删账号的条目原样复活;账号编号高水位一旦缺失(旧版本升级/从备份还原 credentials.json/
-    /// drop-in 一份原生文件),新加的账号会重新领到 id 7,于是它在余额 TTL 内(最长 5 分钟)
-    /// 顶着上一位主人的剩余额度与订阅档位——正是 `BalanceCache::invalidate` 文档点名不许发生的事。
+    /// 已删账号的条目原样复活;若账号编号高水位又缺失,新加的账号会重新领到 id 7,
+    /// 显示上一位主人的剩余额度与订阅档位(见 `BalanceCache::invalidate`)。
     #[tokio::test]
     async fn flush_before_exit_persists_balance_cache_invalidation() {
         let dir = tmp_dir("restart_balflush");
@@ -6858,9 +6819,9 @@ mod tests {
 
     /// 关键回归:管理面「重启」前的刷盘范围必须**包含失败/限流事件日志**。
     ///
-    /// 现场:上游刚回了 401/403 与 429(events 只进内存 + 置脏)→ 运营者看到告警、顺手点重启
-    /// 排障 → `exit(0)` 让那一拍永远轮不到 → 重启后点账号行上的「失败」「限流」计数,弹窗里
-    /// 空空如也,usage-summary 的 errorRate 窗口计数也跟着少算——最想看的现场恰恰被重启抹掉。
+    /// 场景:上游刚回了 401/403 与 429(events 只进内存 + 置脏)→ 运营者点重启 → `exit(0)` 让
+    /// 后台那一拍轮不到 → 重启后「失败」「限流」弹窗里查不到这几条,usage-summary 的 errorRate
+    /// 窗口计数也跟着少算。
     #[tokio::test]
     async fn flush_before_exit_persists_failure_and_throttle_events() {
         let dir = tmp_dir("restart_evflush");
@@ -6995,8 +6956,8 @@ mod tests {
         );
     }
 
-    /// 删除凭据后,按 id 键控的余额/模型缓存必须同步失效 —— id 会被新凭据复用,
-    /// 残留条目会让新账号显示上一位主人的余额与模型清单。
+    /// 删除凭据后,按 id 键控的余额/模型缓存必须同步失效 —— 编号高水位丢失后 id 可能被新凭据
+    /// 复用,残留条目会让新账号显示上一位主人的余额与模型清单。
     #[tokio::test]
     async fn delete_credential_invalidates_balance_and_models_cache() {
         let cfg = cfg_with_temp_creds();
@@ -7050,12 +7011,10 @@ mod tests {
     /// 关键回归:删账号必须连它在统计层的用量记录与失败/限流事件一并清掉。
     ///
     /// 两层危害:
-    /// 1. 无条件成立的账本泄漏——账号已经从面板上消失,它的记录却永远留在账本里,继续占着
-    ///    每凭据记录上限、继续出现在聚合统计里;
-    /// 2. 编号复用后的串味——账号编号高水位是旁挂文件里的 best-effort 值,写失败或文件缺失
-    ///    (旧版本升级、从备份还原 credentials.json、drop-in 一份原生文件、只搬 JSON 不搬旁挂
-    ///    文件)时,重启后编号退回 `max(现有 id)+1`,刚删掉的最大号会被下一个新账号原样领走,
-    ///    于是新账号一上线就顶着前任的用量、消费与报错明细。
+    /// 1. 账号已经从面板上消失,它的记录却一直留在账本和聚合统计里;
+    /// 2. 编号复用后的串味——账号编号高水位是旁挂文件里的 best-effort 值,写失败或文件缺失时,
+    ///    重启后编号退回 `max(现有 id)+1`,刚删掉的最大号会被下一个新账号领走,
+    ///    新账号就顶着前任的用量、消费与报错明细。
     #[tokio::test]
     async fn delete_credential_purges_usage_records_and_event_logs() {
         let cfg = cfg_with_temp_creds();
@@ -7124,11 +7083,8 @@ mod tests {
 
     // ============ 落盘时机 / 可用性口径 / machineId 写入闸 ============
 
-    /// 旧的启停端点(`/admin/api/accounts/{id}/{enable,disable}`)同样必须落盘。
-    ///
-    /// 只改活池的话,运维在面板上禁掉一个账号,进程一重启它就自己回到池里继续接流量——
-    /// 与"配额耗尽只记在内存里"是同一个病。新端点(`/api/admin/credentials/{id}/disabled`)
-    /// 早就落盘了,旧端点漏在外面。
+    /// 旧的启停端点(`/admin/api/accounts/{id}/{enable,disable}`)同样必须落盘:
+    /// 只改活池的话,进程一重启,被禁用的账号就自己回到池里继续接流量。
     #[tokio::test]
     async fn legacy_enable_disable_endpoints_persist_the_toggle() {
         let dir = tmp_dir("legacy_toggle_persist");
@@ -7158,9 +7114,7 @@ mod tests {
 
     /// 批量模型刷新只能拿**池子认为可用**的账号去打上游。
     ///
-    /// 只看持久 `disabled` 的后果:运行期已被判封禁、额度耗尽未到恢复时刻、正在冷却的账号
-    /// 照样被拿去实拉——给已经出问题的账号继续发请求正是最该避免的形状,而且这些请求注定
-    /// 白打。
+    /// 只看持久 `disabled` 不够:封禁、额度耗尽未到恢复时刻、正在冷却的账号也不该实拉。
     #[tokio::test]
     async fn batch_model_refresh_only_touches_accounts_the_pool_still_considers_usable() {
         let dir = tmp_dir("models_refresh_active_only");
@@ -7238,8 +7192,7 @@ mod tests {
     /// 退出前的刷盘必须把活池的持久结论一并落下去。
     ///
     /// 封禁结论、配额恢复时刻这些是数据面/刷新途中写进持久字段的,进程在 `restart` 里直接
-    /// `exit(0)`,不补这一次就等于把它们全丢了——重启后又要拿用户的额度把"谁被封了、谁没
-    /// 额度"重新学一遍。
+    /// `exit(0)`,不补这一次,未落盘的结论就丢了。
     #[tokio::test]
     async fn flush_before_exit_persists_pool_conclusions() {
         let dir = tmp_dir("flush_exit_pool");
@@ -7271,9 +7224,7 @@ mod tests {
 
     /// 带连字符的 36 位 UUID 不是合法 machineId(只认 32/64 位十六进制),必须在写入端就挡住。
     ///
-    /// 放进去就再也纠不回来:冻结逻辑见到"已经有值"直接跳过(它防的是"每刷新一次换一台机器",
-    /// 不判这个值本身能不能用),而消费方对不合法的值只能回落到"按当前 refreshToken 现算"——
-    /// 于是令牌每轮换一次,这个账号对上游就换一台机器,正是冻结本要防住的那件事。
+    /// 收下的话,接口报告成功,实际生效的却不是调用方填的值(理由见 `normalized_machine_id`)。
     #[tokio::test]
     async fn add_credential_rejects_a_machine_id_that_is_not_hex() {
         let cfg = cfg_with_temp_creds();
@@ -7345,8 +7296,8 @@ mod tests {
         );
     }
 
-    /// 批量导入按逐项韧性处理:第三方导出里 machineId 常常是带连字符的 UUID,为一个装饰性
-    /// 字段把整个账号挡在门外不值当——丢掉非法值,让入池冻结按凭据自己派生一个稳定的。
+    /// 批量导入按逐项韧性处理:导出文件里的 machineId 可能是带连字符的 UUID,不为这一个字段
+    /// 把整个账号挡在门外——丢掉非法值,让入池冻结按凭据自己派生一个稳定的。
     /// 但**绝不能**把非法值原样写进去。
     #[tokio::test]
     async fn batch_import_drops_an_illegal_machine_id_and_freezes_a_derived_one() {

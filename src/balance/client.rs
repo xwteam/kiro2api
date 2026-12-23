@@ -1,12 +1,8 @@
-//! 上游 `getUsageLimits` 客户端。
+//! 上游额度查询(getUsageLimits)客户端:查一个账号的限额与已用量。
 //!
-//! 请求形态(照观测的 wire 事实):
-//!   `GET https://q.{region}.amazonaws.com/getUsageLimits`
-//!   `?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST[&profileArn=<pct-encoded>]`
-//!   头:`Authorization: Bearer <access_token>`、`amz-sdk-invocation-id`、
-//!       `amz-sdk-request: attempt=1; max=1`、`x-amz-user-agent`、`user-agent`。
-//! 伪装身份(machine_id/kiro_version 等)复用与数据面一致的口径。
-//! URL 组装、header 构造、响应解析、错误分类均为本项目自写。
+//! 主机、方法和参数随客户端身份(`ide-runtime` / `ide` / `cli`)不同,
+//! 见 [`fetch_usage_limits`] 与 [`fetch_at`] 的各分支。
+//! 客户端身份(machine_id/kiro_version 等)复用与数据面一致的口径。
 
 use crate::balance::model::UsageLimitsResponse;
 use crate::kiro::credential::Credential;
@@ -55,7 +51,7 @@ impl BalanceError {
 }
 
 /// 从上游 amz-json 错误体里抽 `message` 字段;拿不到则回落到原始文本(去空白)。
-/// 结果按 [`UPSTREAM_MSG_MAX`] 字符截断,绝不含任何令牌(错误体本身不含令牌)。
+/// 结果按 [`UPSTREAM_MSG_MAX`] 字符截断。
 fn extract_amz_message(body: &str) -> String {
     let raw = serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -95,7 +91,8 @@ pub(crate) fn pct_encode(s: &str) -> String {
     out
 }
 
-/// 组装 getUsageLimits 的完整 URL(`base` 形如 `https://q.us-east-1.amazonaws.com`)。
+/// 组装 IDE 两种身份(`ide` / `ide-runtime`)的 getUsageLimits 完整 URL
+/// (`base` 形如 `https://q.us-east-1.amazonaws.com`)。
 pub fn build_url(base: &str, profile_arn: Option<&str>) -> String {
     let mut url = format!(
         "{}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST",
@@ -109,15 +106,15 @@ pub fn build_url(base: &str, profile_arn: Option<&str>) -> String {
     url
 }
 
-/// 生产用 base:`https://q.{region}.amazonaws.com`。
+/// 旧 IDE 身份(`ide`)的 base:`https://q.{region}.amazonaws.com`。
 fn region_base(region: &str) -> String {
     format!("https://q.{region}.amazonaws.com")
 }
 
-/// 由凭据 + 配置构造伪装身份(machine_id 优先显式,否则由 refresh_token 派生)。
+/// 由凭据 + 配置构造客户端身份。
 fn impersonation_for(cred: &Credential, cfg: &crate::config::Config) -> Impersonation {
-    // 收口到唯一入口。此前这里自写了一份**两级** resolve,不认配置级 machineId,
-    // 于是配置里设了 machineId 时,同一个账号在数据面报一个机器、在这里报另一个。
+    // 收口到唯一入口:machineId 的优先级(凭据自带 > 配置级 > 派生)只在那里实现一份,
+    // 这里另写会与数据面取到不同的值。
     Impersonation::for_credential(cred, cfg)
 }
 
@@ -129,8 +126,8 @@ pub async fn fetch_at(
     imp: &Impersonation,
 ) -> Result<UsageLimitsResponse, BalanceError> {
     if imp.endpoint == "cli" {
-        // 官方 CLI 3.3.0 抓包:控制面主机上 `POST /?origin=KIRO_CLI&isEmailRequired=false`,
-        // `x-amz-target` 仍是 CodeWhisperer 的 GetUsageLimits。实测(北京 11-15):OAuth 令牌必须在
+        // 控制面主机上走 `POST /?origin=KIRO_CLI&isEmailRequired=false`,
+        // `x-amz-target` 仍是 CodeWhisperer 的 GetUsageLimits。OAuth 令牌必须在
         // **请求体**里带 profileArn(放查询串或不带都回 400 `Invalid profileArn.`)。
         let url = format!(
             "{}/?origin=KIRO_CLI&isEmailRequired=false",
@@ -183,11 +180,11 @@ pub async fn fetch_at(
         req = req.header("host", host);
     }
     // bearer 必须走 `cred.bearer()`:ksk 凭据的令牌在 `kiro_api_key` 里,直接读
-    // `access_token` 会发出一个**空 Bearer**,额度查询必然 401/403。
+    // `access_token` 会发出一个**空 Bearer**,额度查询会鉴权失败。
     // 同理 tokentype 必须跟着走,否则上游按 OAuth 令牌解析这枚 ksk。
     req = req
         .header("amz-sdk-invocation-id", inv)
-        // 官方 IDE 新服务路径上这个客户端配的是最多 3 次;旧 q 主机路径保持原样。
+        // 头里的声明值:IDE 新服务路径为 3,旧 q 主机路径为 1。本函数自身只发一次。
         .header(
             "amz-sdk-request",
             if imp.endpoint == "ide-runtime" {
@@ -197,12 +194,12 @@ pub async fn fetch_at(
             },
         )
         .header("authorization", format!("Bearer {}", cred.bearer()))
-        // 控制面同样每请求一条新连接:与数据面自相矛盾的连接行为本身就是可观测差异。
+        // 控制面同样每请求一条新连接,与数据面一致。
         //
-        // 这一行的**位置**也照数据面/MCP 排:那两处都是 `connection` 在 `tokentype` 之前。
-        // 此前它被链在整条头的末尾,于是 ksk 账号的 getUsageLimits 发出的是
-        // authorization → tokentype → connection —— 非 ksk 账号看不出差别,ksk 一走这条
-        // 链路就把不一致暴露在线上。链上的次序即线上顺序,故这不是风格问题。
+        // 头次序由测试锁定,不能随意挪动:`tests/upstream_snapshots.rs` 锁 OAuth 凭据的完整请求,
+        // `balance_tokentype_comes_after_connection_for_api_key` 锁 ksk 凭据的头次序
+        // (`connection` 在 `tokentype` 之前)。测试约束的是当前依赖组合的实际输出,
+        // `HeaderMap` 不保证不同头名之间的迭代次序。
         .header("connection", "close");
     if cred.is_api_key() {
         req = req.header("tokentype", "API_KEY");
@@ -210,7 +207,7 @@ pub async fn fetch_at(
     let resp = req.send().await.map_err(|_| BalanceError::Http)?;
     let status = resp.status();
     if !status.is_success() {
-        // 读错误体(有界)并解析 amz-json 的 message,带进错误里供管理员看清真因。
+        // 读错误体并解析 amz-json 的 message(截断后),带进错误里供管理员看清真因。
         let body = resp.text().await.unwrap_or_default();
         let message = extract_amz_message(&body);
         return Err(BalanceError::Upstream {
@@ -223,7 +220,7 @@ pub async fn fetch_at(
         .map_err(|_| BalanceError::Decode)
 }
 
-/// 生产入口:按凭据 region 组 base + 伪装头,查询该账号剩余额度。
+/// 生产入口:按凭据 region 组 base + 客户端身份头,查询该账号剩余额度。
 pub async fn fetch_usage_limits(
     client: &reqwest::Client,
     cfg: &crate::config::Config,
@@ -232,9 +229,9 @@ pub async fn fetch_usage_limits(
     let region = crate::kiro::endpoint::effective_region(cred);
     let imp = impersonation_for(cred, cfg);
     // CLI 与 IDE 新服务身份的余额走新控制面主机(与模型目录同一台),IDE 旧路径照旧走 q 主机。
-    // IDE 新服务身份沿用官方 IDE 保留的 CodeWhispererRuntime 调用:同样是
+    // IDE 新服务身份沿用 CodeWhispererRuntime 调用:同样是
     // `GET /getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST[&profileArn=…]`,
-    // 只是默认主机换成了 management(实测 200)。
+    // 只是默认主机换成了 management。
     let base = if imp.endpoint == "cli" || imp.endpoint == "ide-runtime" {
         format!("https://management.{region}.kiro.dev")
     } else {
@@ -246,7 +243,7 @@ pub async fn fetch_usage_limits(
 /// 集中保鲜版:调 getUsageLimits 前先经 [`crate::kiro::ensure_fresh`] 确保 access_token
 /// 新鲜(即将过期则刷新并写回活池,令牌与 relay/models 共享),再用刷新后的凭据实拉。
 ///
-/// 令牌过期是 balance/models 独立 403 的根因:此前它们直接用池内(可能已过期)token 调上游。
+/// 不能直接用池内令牌:它可能已过期,上游会按鉴权失败拒绝。
 /// 保鲜失败(池内已无该 id / 刷新失败)映射为 [`BalanceError::Http`]。不记录任何令牌明文。
 pub async fn fetch_usage_limits_fresh(
     client: &reqwest::Client,
@@ -257,7 +254,7 @@ pub async fn fetch_usage_limits_fresh(
     ctx: Option<&crate::kiro::ensure_fresh::RefreshCtx>,
 ) -> Result<UsageLimitsResponse, BalanceError> {
     // 出口按该账号自己的代理取:它的数据面走哪个出口,余额/模型清单就得走哪个。
-    // 只有配了代理才覆盖调用方传入的客户端,没配时行为与此前完全一致。
+    // 只有配了代理才覆盖调用方传入的客户端。
     let per_cred = {
         let g = pool.lock().await;
         g.snapshot_credentials()
@@ -277,7 +274,7 @@ pub async fn fetch_usage_limits_fresh(
         // 401/403:该 access_token 可能已被服务端失效(哪怕尚未过期)。强制刷新令牌后重试一次。
         Err(e) if e.is_auth() => {
             // 传本次失败请求实际用的 access_token 作双检基线:池内若已换过新的,
-            // 说明别人刚刷完,直接复用而不再轮换一次(轮换会作废他人在用的令牌)。
+            // 说明别人刚刷完,直接复用而不再刷一次(再刷可能作废他人在用的令牌)。
             let fresh = match crate::kiro::ensure_fresh::force_refresh(
                 pool,
                 cred_id,
@@ -298,12 +295,10 @@ pub async fn fetch_usage_limits_fresh(
     }
 }
 
-/// 随机请求关联 id(16 字节 CSPRNG 十六进制),供 amz-sdk-invocation-id 使用。
+/// 随机请求关联 id(UUID v4),供 amz-sdk-invocation-id 使用。
 fn new_invocation_id() -> String {
-    // 收口到唯一实现。此前这里各自写了一份 `hex(16 字节)` —— 32 位无连字符十六进制,
-    // 而 aws-sdk-js 这个头**永远**是 UUID v4。数据面那份在 v0.10.0 已改对,这两条控制面
-    // 链路却各留一份旧的,于是同一个账号在数据面发 UUID、在余额/模型清单发裸 hex,
-    // 自己跟自己对不上——比统一发错还刺眼。
+    // 收口到唯一实现:这个头必须是 UUID v4,与数据面用同一份生成逻辑,不要在这里另写一份
+    // `hex(16 字节)`(32 位无连字符十六进制)。
     crate::kiro::provider::new_invocation_id()
 }
 
@@ -386,7 +381,7 @@ mod tests {
         }
     }
 
-    /// 采集一次请求里**线上真实的头名次序**,只保留 `want` 里点名的头 —— 过滤掉
+    /// 采集接收端读到的头名次序,只保留 `want` 里点名的头 —— 过滤掉
     /// reqwest 自动补的 `accept-encoding` 等不由本模块决定的项。
     fn ordered(req: &wiremock::Request, want: &[&str]) -> Vec<String> {
         req.headers
@@ -396,13 +391,9 @@ mod tests {
             .collect()
     }
 
-    /// ksk 凭据的额度查询里,`tokentype` 必须是**最后**一条条件头,排在 `connection` 之后。
+    /// ksk 凭据的额度查询里,`tokentype` 必须排在 `connection` 之后。
     ///
-    /// 回归:此前 `connection: close` 被链在整条头的末尾,于是 ksk 账号发出的是
-    /// authorization → tokentype → connection,而数据面/MCP 一律是 connection 在
-    /// tokentype 之前。非 ksk 账号两种排法看不出差别,ksk 一走 getUsageLimits 就把这处
-    /// 不一致暴露在线上 —— 同一个客户端库的头次序是固定的,同一个账号在两条链路上排得
-    /// 不一样本身就是可识别的差异。
+    /// 非 ksk 账号不带 `tokentype`,两种排法看不出差别,故用 ksk 凭据来测。
     #[tokio::test]
     async fn balance_tokentype_comes_after_connection_for_api_key() {
         let server = MockServer::start().await;
@@ -483,9 +474,7 @@ mod tests {
 
     /// ksk(API Key)凭据的余额查询必须带 **ksk 本身**作 bearer,并配套 `tokentype: API_KEY`。
     ///
-    /// 回归:此前这里直接读 `access_token`,而 ksk 的令牌在 `kiroApiKey` 里 —— 于是发出去的是
-    /// 一个**空 Bearer**,余额查询对 ksk 账号必然 401/403,面板上永远查不出额度。
-    /// 用户报过这个现象("导入的 ksk 没有办法查余额")。
+    /// ksk 的令牌在 `kiroApiKey` 里、`access_token` 为空,直接读后者会发出**空 Bearer**。
     #[tokio::test]
     async fn api_key_credentials_query_balance_with_the_ksk_itself() {
         let server = MockServer::start().await;

@@ -4,6 +4,16 @@
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-24
+
+### Fixed
+
+- **修正管理面板 Gemini 接入示例里的请求地址。** 设置页「集成示例」里 Gemini 的 Python 和 Node.js 代码把地址写成了 `…/v1beta`,SDK 会再拼一段版本号,照抄返回 404。现在地址只填到端口,接口版本单独指定为 `v1beta`(Python 用 `api_version`,Node.js 用 `apiVersion`)。cURL 示例和服务端接口不变。
+
+### Changed
+
+- **精简源码注释。** 运行行为不变。
+
 ## [0.23.0] - 2026-12-12
 
 ### Changed

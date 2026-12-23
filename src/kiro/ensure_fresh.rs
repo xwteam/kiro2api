@@ -1,13 +1,12 @@
 //! 集中式令牌保鲜:一个凭据即将过期时刷新一次,并把新令牌写回活池,
-//! 使 relay / balance / models 三个独立消费方共享同一份最新令牌。
+//! 使 relay / balance / models 等消费方共享同一份最新令牌。
 //!
-//! 背景(为何需要集中):Kiro 的 refresh_token 是**单次轮换**的——刷新响应可能带回
-//! 新的 refresh_token 替换旧的。若三方各自独立刷新,后刷的会把先刷方持有的
-//! refresh_token 作废,形成级联 401/403。集中到本助手后:任一方触发刷新即把新
-//! access/refresh/过期时刻写回 `Arc<Mutex<Pool>>`,后续各方从池取到的都是最新令牌,
-//! 不再各自反复轮换。
+//! 背景(为何需要集中):刷新响应**可能**带回新的 refresh_token 替换旧的(不带则沿用旧值)。
+//! 若各方各自独立刷新,仍拿着旧 refresh_token 的一方就可能被上游拒绝,形成级联 401/403。
+//! 集中到本助手后:任一方触发刷新即把新 access/refresh/过期时刻写回 `Arc<Mutex<Pool>>`,
+//! 后续各方从池取到的都是最新令牌。
 //!
-//! 并发纪律:**池锁绝不跨网络 `.await` 持有**。取快照时短暂持锁 → 释放 → 网络刷新 →
+//! 并发纪律:**池锁不得跨网络 `.await` 持有**。取快照时短暂持锁 → 释放 → 网络刷新 →
 //! 再短暂持锁写回。刷新走 [`crate::kiro::refresh::refresh`](上游端点由 auth 方式决定)。
 //!
 //! 不记录任何令牌明文。
@@ -24,20 +23,19 @@ use crate::kiro::pool::{FailureKind, Pool, classify_refresh_failure};
 /// 单飞刷新协调器:按 `credential_id` 维护一把 per-credential 异步锁。
 ///
 /// 目的(修 Bug A——无单飞锁的级联 401):`ensure_fresh`/`force_refresh` 取快照后释放池锁
-/// 再走网络刷新。若 relay+balance+models 三方**并发**刷新同一凭据,会各自拿着**同一个旧
-/// refresh_token** 发刷新请求——Kiro 的 refresh_token 单次轮换,先到者换走新 token,后到者
-/// 的旧 token 已被作废 → 401 级联。
+/// 再走网络刷新。若多方**并发**刷新同一凭据,会各自拿着**同一个旧 refresh_token** 发刷新
+/// 请求——先到者的响应若带回新的 refresh_token,后到者手里的旧值就可能已作废 → 401 级联。
 ///
 /// 本协调器保证:**同一 credential_id 同一时刻至多一个在飞刷新**;并发的其余调用先在该锁上
-/// 等待,拿到锁后**双检**池内快照——若赢家已换出新 token(refresh_token 变了且不再即将过期),
-/// 直接返回新令牌**不再重复刷新**,从而不会再拿旧 token 打第二枪。
+/// 等待,拿到锁后**双检**池内快照——若赢家已刷新过(判据见 [`ensure_fresh`] 与
+/// [`force_refresh`] 的双检),直接返回新令牌**不再重复刷新**。
 ///
 /// 跨凭据无干扰:不同 credential_id 落在 HashMap 的不同 key,各自独立并发刷新。
 /// per-credential 锁用 `Arc<Mutex<()>>` 承载,首次访问时惰性建、按 id 复用。
 #[derive(Clone, Default)]
 pub struct RefreshCoordinator {
     /// credential_id → 该凭据的刷新串行锁。外层 `Mutex` 只在"取/建 per-id 锁"这一极短临界区
-    /// 持有,绝不跨网络 `.await`;真正的单飞临界区是取出的那把 `Arc<Mutex<()>>`。
+    /// 持有,不跨网络 `.await`;真正的单飞临界区是取出的那把 `Arc<Mutex<()>>`。
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
@@ -71,13 +69,13 @@ impl RefreshCoordinator {
     }
 }
 
-/// 刷新上下文:把单飞协调器 + 凭据落盘路径 + 落盘串行锁打包一处,便于以单参数穿过三个调用方。
+/// 刷新上下文:把单飞协调器 + 凭据落盘路径 + 落盘串行锁打包一处,便于以单参数穿过各调用方。
 ///
 /// - `coordinator`:per-credential 单飞锁(修 Bug A)。
 /// - `credentials_path`:kiro2api 自己的 credentials.json 路径,刷新成功后原子落盘(修 Bug B——
-///   重启后加载到已轮换作废的旧 refresh_token → 401)。
+///   重启后加载到已被替换的旧 refresh_token → 401)。
 /// - `persist_lock`:序列化并发落盘,防止两次写交错损坏文件。仅在"序列化 + 原子写"这一极短
-///   临界区持有,绝不跨网络 `.await`。
+///   临界区持有,不跨网络 `.await`。
 #[derive(Clone)]
 pub struct RefreshCtx {
     pub coordinator: RefreshCoordinator,
@@ -96,19 +94,18 @@ impl RefreshCtx {
     }
 }
 
-/// 这次失败的结论是否写进了**会落盘的字段**(`cred.disabled` / `cred.quota_reset_unix`)。
+/// 这类失败是否需要**当场落盘**:永久失效写 `cred.disabled`,额度耗尽写 `cred.quota_reset_unix`。
 ///
-/// 只有这两档写持久字段:永久失效(禁用)与额度耗尽(恢复时刻)。其余(strike / 冷却)
-/// 纯内存态,重启本就该重来 —— 为它们写盘只会把热路径的磁盘写放大一个量级。
+/// 其余类别不触发写盘:strike、冷却与运行期停用是纯内存态,重启本就该重来;`status_reason`
+/// (含封禁)随下一次凭据落盘一起写出。为它们也写盘的话,热路径上每次瞬时失败都要写一遍全量凭据。
 pub(crate) fn failure_kind_is_persistent(kind: FailureKind) -> bool {
     matches!(kind, FailureKind::AuthInvalid | FailureKind::Quota)
 }
 
 /// 刚反馈给池的失败若写进了持久字段,**当场**把池落盘。
 ///
-/// 曾经的后果:这些结论只活在内存里。进程被 kill(升级 / OOM / 重启)时全丢,重启后
-/// 一个已被吊销、或本计费周期额度已用尽的账号又以健康态回到池里,拿用户的请求重新学
-/// 一遍 —— 面板上看到的就是"这号不是已经禁用了吗,怎么还会请求到它"。
+/// 只写内存的话,进程被 kill 就会丢掉这些结论:重启后已被吊销、或额度尚未恢复的账号又以
+/// 健康态参与选号,要拿用户的请求重新试出来。
 ///
 /// best-effort:落盘失败不使调用失败(内存池已更新,本次请求不受影响)。
 pub(crate) async fn persist_failure_conclusion(
@@ -124,7 +121,7 @@ pub(crate) async fn persist_failure_conclusion(
     }
 }
 
-/// 刷新成功后把活池当前快照原子落盘到 `credentials_path`(修 Bug B)。
+/// 把活池当前快照原子落盘到 `credentials_path`(修 Bug B)。刷新成功后、产生持久结论时调用。
 ///
 /// 并发纪律:`persist_lock` 只在"取池快照 + 序列化 + 原子写"这段极短临界区持有,**不跨网络**。
 /// `credential::save` 已做 tmp → rename 原子替换,故进程中途崩溃也不会留半写文件。
@@ -135,7 +132,7 @@ pub(crate) async fn persist_pool_credentials(pool: &Arc<Mutex<Pool>>, ctx: &Refr
         let pool_lock = pool.lock().await;
         (pool_lock.snapshot_credentials(), pool_lock.next_id_hint())
     };
-    // 落盘失败重试至多 3 次(短暂退避),兜住并发 rename 竞争/瞬时 I/O 抖动;
+    // 落盘至多尝试 3 次(短暂退避),兜住瞬时 I/O 抖动;
     // 仍失败才 warn(内存池已更新,请求不受影响,下次刷新会再尝试)。
     let mut last_err = None;
     for attempt in 0..3 {
@@ -173,13 +170,12 @@ pub(crate) async fn persist_pool_credentials(pool: &Arc<Mutex<Pool>>, ctx: &Refr
 
 /// 刷新失败反馈账号池(保鲜路径)。
 ///
-/// 池此前对刷新路径的成败一无所知:relay 主路径把 [`EnsureFreshError`] 直接 map 成 RelayError
-/// 提前 return,balance/models 也只把它折成自己的错误,谁都不调 `report_failure`。于是
-/// refresh_token 已被吊销的账号永远显示健康,每次被选中都白打一枪注定失败的刷新。反馈必须发生在
-/// 本模块内部,不能指望调用方。
+/// 反馈必须发生在本模块内部:调用方拿到 [`EnsureFreshError`] 只折成自己的错误返回,不调
+/// `report_failure`。不反馈的话,refresh_token 已被吊销的账号会继续以健康态被选中。
 ///
 /// 分类走 [`classify_refresh_failure`](token 端点用 400 + invalid_grant 表达授权作废,与数据面
-/// 状态码语义不同):确证作废 → `AuthInvalid`(禁用);5xx/无确证 → 记 strike / 冷却。
+/// 状态码语义不同),判定次序见该函数:确证作废禁用,额度耗尽按配额处置,其余累计 strike、
+/// 达阈值后冷却或运行期停用。
 /// 传输层错误(连接超时/DNS 失败,无 HTTP 应答)归瞬时类,并额外落一个"换新令牌未成行"的标记。
 ///
 /// `ctx` 有值时,写进持久字段的结论(禁用 / 额度恢复时刻)当场落盘,见
@@ -191,12 +187,8 @@ async fn report_refresh_failure(
     now_unix: u64,
     ctx: Option<&RefreshCtx>,
 ) {
-    // 先把**为什么失败**记下来,再反馈池。
-    //
-    // 此前这里只反馈分类、不记日志:调用方看到的只有"令牌即将过期,刷新中"紧接着"跨账号
-    // 重试",中间那句原因整个消失。真出事时(例如上游对整批账号回 access_denied)运维在
-    // 面板上只看到"账号全过期了",无从判断是账号被上游处置了、还是中转自己坏了 —— 只能
-    // 手工拿凭据去 curl 上游才问得出来。这正是本函数存在的意义:把上游的原话留下来。
+    // 先把**为什么失败**记进日志,再反馈池:账号池只留分类,上游的原话(例如 access_denied)
+    // 不记下来,就分不清是续期被上游拒绝、还是中转自己出了问题。
     let (status, detail) = match err {
         LoginError::UpstreamHttp { status, body } => (*status, body.as_str()),
         LoginError::Upstream(msg) => (0u16, msg.as_str()),
@@ -236,12 +228,12 @@ async fn report_refresh_failure(
 
 /// 强制刷新失败反馈账号池(force 路径)。
 ///
-/// 与 [`report_refresh_failure`] 的区别:force_refresh 的调用方(relay/balance/models)紧接着
-/// 会**带着原始数据面失败**反馈池,故这里只上报**确证的永久失效**(上游明说 invalid_grant 之类),
-/// 其余不记 strike——否则同一次失败被记两遍,账号会以双倍速度进冷却。
+/// 与 [`report_refresh_failure`] 的区别:relay 在强制刷新失败后会**带着原始数据面失败**反馈池,
+/// 故这里只上报**确证的永久失效**(上游明说 invalid_grant 之类),其余不记 strike——否则同一次
+/// 失败会被记两遍。
 ///
-/// 传输层错误另落"换新令牌未成行"的标记:此时账号从未真的用新令牌重试过,调用方随后回落的
-/// `AuthInvalid` 判定缺乏确证,由池降级为冷却(见 `Pool::report_failure`)。
+/// 传输层错误另落"换新令牌未成行"的标记:此时账号从未真的用新令牌重试过,relay 随后回落的
+/// `AuthInvalid` 判定缺乏确证,由池降级为 `AuthAmbiguous`(见 `Pool::report_failure_with_reason`)。
 async fn report_force_refresh_failure(
     pool: &Arc<Mutex<Pool>>,
     credential_id: &str,
@@ -266,8 +258,7 @@ async fn report_force_refresh_failure(
             }
         }
     }
-    // 永久禁用是会落盘的结论,必须当场写盘 —— 只写内存的话,进程一重启这个号又活着回来,
-    // 拿用户的请求把同一件事重新学一遍。
+    // 永久禁用是会落盘的结论,必须当场写盘 —— 只写内存的话,进程重启后这个号又会参与选号。
     if let Some(kind) = reported {
         persist_failure_conclusion(pool, ctx, kind).await;
     }
@@ -278,8 +269,8 @@ async fn report_force_refresh_failure(
 pub enum EnsureFreshError {
     /// 池中找不到该 id(已被删除等)。
     NotFound,
-    /// 上游刷新失败(网络/非 2xx/解析)。返回本错误前账号池已收到相应反馈
-    /// (见 `report_refresh_failure` / `report_force_refresh_failure`),调用方无需再上报。
+    /// 上游刷新失败(网络/非 2xx/解析)。[`ensure_fresh`] 返回本错误前已反馈账号池,调用方无需
+    /// 再上报;[`force_refresh`] 只上报确证的永久失效(见 `report_force_refresh_failure`)。
     Refresh(LoginError),
 }
 
@@ -357,19 +348,14 @@ pub async fn ensure_fresh(
                 .find(|c| c.id == credential_id)
         };
         if let Some(after) = after {
-            // #4:赢家刷新后,输家应直接返回赢家的新令牌**不再重复刷新**——无论 refresh_token 是否轮换。
-            // 判据不能只看 refresh_token(IdC 的 refresh_token 不轮换,只看它会让每个输家都误判"没人刷过"
-            // 而重复刷新,单飞对 IdC 失效)。
+            // 赢家刷新后,输家应直接返回赢家的新令牌,**不再重复刷新**。判据:
             //
-            // #5:判"赢家刷过没"的**权威信号是 access_token 值变了**——只要令牌值不同于本任务进锁前的
-            // 快照,就说明赢家已向上游换出新令牌并写回池,输家必须直接返回它、**不得**再刷。
-            // 早先版本额外用 `!after.expires_soon(...)` 当门:若赢家换来的新令牌本就比 margin 短命
-            //(即刷完仍落在 expiring-soon 窗口内),这个门会误判"还没刷好"→ 输家再刷一次,单飞被击穿
-            //(多打一枪上游、且可能把赢家刚轮换出的 refresh_token 再次轮换作废)。现改为:
-            //   access_token 值变了 ⇒ 无条件返回赢家令牌(不看新过期时刻 vs margin);
-            //   仅当 access_token **未变**(赢家没换令牌值)但 expires_at 前进时,也算刷过一次(覆盖
-            //     "IdC 同值仅推进过期"及未来同令牌续期语义),同样返回不再刷。
-            // 只有令牌值真未变**且**仍即将过期时,才落到下方真正刷新。
+            // #4:不能只看 refresh_token —— 刷新响应可能不带新的 refresh_token(此时沿用旧值),
+            //     只看它会误判"没人刷过"而重复刷新。
+            // #5:access_token 值变了 ⇒ 无条件返回,**不看**新令牌是否仍在 margin 内:新令牌的有效期
+            //     可能比 margin 还短,再刷一次会多打一次上游,还可能替换掉赢家刚换出的 refresh_token。
+            //     access_token 未变但过期时刻前进且已脱离 margin(同值续期),同样返回。
+            // 其余情况才落到下方真正刷新。
             let token_changed = after.access_token != cred_snapshot.access_token;
             let expiry_advanced = after.expires_at_unix > cred_snapshot.expires_at_unix;
             if token_changed {
@@ -422,26 +408,24 @@ pub async fn ensure_fresh(
     Ok(refreshed)
 }
 
-/// 强制刷新 `credential_id` 的令牌:**无条件**向上游刷新一次(不看 expires_soon),
-/// 再把新 access/refresh/过期时刻写回活池,返回刷新后的凭据。
+/// 强制刷新 `credential_id` 的令牌:不看 expires_soon,向上游刷新一次并把新 access/refresh/
+/// 过期时刻写回活池,返回刷新后的凭据。池内令牌已不是失败的那枚时直接复用,不再刷新。
 ///
-/// 动机:上游可能对**尚未过期**的 access_token 返回 403 AccessDeniedException
-/// (bearer token invalid)——因活主已在服务端轮换失效了该 token。这类"未过期但已失效"
-/// 的 token 靠 `ensure_fresh`(仅在 expires_soon 时刷新)无法自愈,故三个消费方在收到
-/// 上游 401/403 后调用本函数强制换新令牌再重试一次。
+/// 动机:上游可能对**尚未过期**的 access_token 返回 401/403。这类"未过期但已失效"的 token 靠
+/// `ensure_fresh`(仅在 expires_soon 时刷新)无法自愈,故各消费方在收到上游 401/403 后调用
+/// 本函数换新令牌再重试一次。
 ///
-/// 并发纪律同 [`ensure_fresh`]:池锁只在取快照(步骤 1)与写回(步骤 3)时短暂持有,
-/// 网络 `.await` 期间不持锁。不记录任何令牌明文。
+/// 并发纪律同 [`ensure_fresh`]:池锁只在取快照、双检与写回时短暂持有,网络 `.await` 期间
+/// 不持锁。不记录任何令牌明文。
+///
 /// `failed_access_token` 为**调用方实际失败时所用的那个** access_token。
 ///
-/// #5:双检基线必须是"失败令牌",而不是本函数入口处的池内快照。上游 401/403 后各消费方陆续进来
-/// 强制刷新,迟到者进入本函数时池内往往已经是别人刚换好的**有效**令牌;若拿入口快照当基线,
-/// 基线与池内当前值当然相等,双检放行 → 又把这枚刚换好的令牌轮换一遍。Social 账号的
-/// refresh_token 单次轮换,这样连锁刷下去既作废彼此的令牌,也徒增上游风控。
+/// #5:双检基线必须是"失败令牌",而不是本函数入口处的池内快照。迟到者进入本函数时,池内可能
+/// 已经是别人刚换好的令牌;若拿入口快照当基线,基线与池内当前值恒相等,双检放行 → 又把这枚
+/// 刚换好的令牌刷新一遍,还可能替换掉别人手里的 refresh_token。
 ///
-/// 该参数**必填**:曾提供过 `Option<&str>` 的退化形式,结果三个调用点全部传 `None`,身份校验
-/// 成了自比自的死代码(恒相等 → 恒放行)。改成必填后"退化"在类型上不可表达,调用点漏传即编译
-/// 不过;每个调用方本就持有那枚失败令牌(数据面 bearer 即 `cred.access_token`)。
+/// 故该参数**必填**、不设 `Option`:漏传即编译不过。调用方本就持有那枚失败令牌
+/// (数据面 bearer 即 `cred.access_token`)。
 pub async fn force_refresh(
     pool: &Arc<Mutex<Pool>>,
     credential_id: &str,
@@ -476,9 +460,8 @@ pub async fn force_refresh(
     }
 
     // 2) 进单飞锁(有 ctx 时)。拿到锁后双检:等待期间赢家可能已强制刷新过。
-    //    #4:force 无 expires_soon 门,判"赢家刷过没"不能只看 refresh_token(IdC 不轮换 → 每个输家都
-    //    误判没人刷过 → 重复刷新,单飞失效)。改看 access_token 变了 或 expires_at 前进——任一成立即证明
-    //    赢家已把新令牌写回池,直接返回赢家的新令牌,**不再拿本快照里可能已失效的旧 token 打第二枪**。
+    //    #4:判"赢家刷过没"不能只看 refresh_token(刷新响应可能不带新值)。看 access_token 变了
+    //    或 expires_at 前进——任一成立即说明赢家已把新令牌写回池,直接返回它,不再重复刷新。
     let _flight = match ctx {
         Some(c) => Some(
             c.coordinator
@@ -505,7 +488,7 @@ pub async fn force_refresh(
         }
     }
 
-    // 3) 无条件刷新(仅持单飞锁,不持池锁),不看 expires_soon。
+    // 3) 刷新(仅持单飞锁,不持池锁),不看 expires_soon。
     let refreshed = match crate::kiro::refresh::refresh(client, &cred_snapshot, now_unix).await {
         Ok(c) => c,
         Err(e) => {
@@ -682,7 +665,7 @@ mod tests {
     }
 
     /// 测试专用:强制刷新版,允许注入刷新 base(mock 端点)。生产 [`force_refresh`] 用凭据自身端点。
-    /// 与生产 [`force_refresh_with_failed_token`] 同构:含失败令牌基线 + per-credential 单飞锁 +
+    /// 与生产 [`force_refresh`] 同构:含失败令牌基线 + per-credential 单飞锁 +
     /// 双检 + 失败反馈池 + 身份校验写回 + 落盘(仅当 `ctx` 为 Some)。
     async fn force_refresh_with_base(
         pool: &Arc<Mutex<Pool>>,
@@ -852,7 +835,7 @@ mod tests {
 
     /// (A) CONCURRENCY:对**同一凭据**并发发起 N 次 ensure_fresh_with_base,mock 刷新端点计数命中。
     /// 断言:上游刷新恰好被调用 **1 次**,且 N 个调用方都拿到了 fresh token(证明单飞 + 双检:
-    /// 赢家刷一次,其余等待后从池读到新 token 直接返回,不再拿旧 refresh_token 打第二枪)。
+    /// 赢家刷一次,其余等待后从池读到新 token 直接返回,不再用旧 refresh_token 重复刷新)。
     #[tokio::test]
     async fn concurrent_ensure_fresh_refreshes_upstream_exactly_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -901,7 +884,8 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "上游刷新应恰好被调用一次");
     }
 
-    /// (A) 同上,但针对 force_refresh_with_base(无 expires_soon 门,单飞据 refresh_token 变化双检)。
+    /// (A) 同上,但针对 force_refresh_with_base(无 expires_soon 门,双检看 access_token 变化
+    /// 或过期时刻前进)。
     #[tokio::test]
     async fn concurrent_force_refresh_refreshes_upstream_exactly_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -952,10 +936,9 @@ mod tests {
         );
     }
 
-    /// (#4)IdC(refresh_token **不轮换**)的并发 ensure_fresh 也必须恰好一次上游刷新。
-    /// 用 IdC 端点(/token)且 mock 响应**不带 refreshToken**(模拟 IdC 非轮换),只换 accessToken +
-    /// 推进 expiresIn。若双检仍只看 refresh_token,输家会因 refresh_token 未变而每个都重复刷新 → hits>1。
-    /// 修复后双检看 access_token 变 / expires_at 前进 → 输家直接返回赢家令牌,hits==1。
+    /// (#4)刷新响应**不带 refreshToken** 时,并发 ensure_fresh 也必须恰好一次上游刷新。
+    /// 用 IdC 端点(/token),mock 只换 accessToken + 推进 expiresIn。双检若只看 refresh_token,
+    /// 输家会因它未变而重复刷新 → hits>1;看 access_token 变化 → 直接返回赢家令牌,hits==1。
     #[tokio::test]
     async fn concurrent_ensure_fresh_idc_non_rotating_refreshes_exactly_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -966,7 +949,7 @@ mod tests {
             .and(path("/token"))
             .respond_with(move |_req: &wiremock::Request| {
                 hits_mock.fetch_add(1, Ordering::SeqCst);
-                // 注意:无 refreshToken 字段 → IdC 保留旧 refresh_token(不轮换)。
+                // 注意:无 refreshToken 字段 → 沿用旧 refresh_token。
                 ResponseTemplate::new(200).set_body_json(serde_json::json!({
                     "accessToken": "fresh-at-idc", "expiresIn": 3600
                 }))
@@ -1000,9 +983,9 @@ mod tests {
         for h in handles {
             let out = h.await.unwrap();
             assert_eq!(out.access_token, "fresh-at-idc");
-            assert_eq!(out.refresh_token, "old-rt"); // 非轮换:refresh_token 未变
+            assert_eq!(out.refresh_token, "old-rt"); // 响应没带新值:refresh_token 未变
         }
-        // 关键:IdC 非轮换下,单飞 + 新判据 → 上游刷新仍恰好 1 次(修复前会是 8 次)。
+        // 关键:refresh_token 未变时,单飞 + 双检 → 上游刷新仍恰好 1 次。
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
@@ -1015,8 +998,8 @@ mod tests {
     /// 令牌值变了即证明赢家已刷,直接返回,无论新过期时刻是否仍在 margin 内。
     ///
     /// 构造:now=1000、margin=300,mock 刷新只把 expiresIn 设为 100(新过期时刻 1100,仍 < 1000+300
-    /// → expires_soon 仍 true)。修复前的门 `winner_refreshed && !expires_soon` 会因后半为 false 而
-    /// 放行输家再刷 → hits==8;修复后 access_token 变了即返回 → hits==1。
+    /// → expires_soon 仍 true)。双检若还要求 `!expires_soon`,输家会被放行再刷 → hits>1;
+    /// access_token 变了即返回 → hits==1。
     #[tokio::test]
     async fn concurrent_ensure_fresh_shortlived_winner_token_still_refreshes_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1064,7 +1047,7 @@ mod tests {
             assert_eq!(out.refresh_token, "fresh-rt");
             assert_eq!(out.expires_at_unix, 1100);
         }
-        // 关键:即便新令牌刷完仍 expires_soon,单飞仍恰好 1 次上游刷新(修复前会是 8 次)。
+        // 关键:即便新令牌刷完仍 expires_soon,单飞仍恰好 1 次上游刷新。
         assert_eq!(
             hits.load(Ordering::SeqCst),
             1,
@@ -1113,7 +1096,7 @@ mod tests {
     // ==================== 落盘测试(修 Bug B)====================
 
     /// (B) PERSISTENCE:刷新成功后,从磁盘重新加载 credentials.json,断言其中是**新** refresh_token
-    /// (而非已被轮换作废的旧 refresh_token)——防止重启后加载旧 token 触发 401。
+    /// (而非已被替换的旧 refresh_token)——防止重启后加载旧 token 触发 401。
     #[tokio::test]
     async fn refresh_persists_new_refresh_token_to_disk() {
         let server = MockServer::start().await;
@@ -1162,8 +1145,7 @@ mod tests {
     // ==================== 刷新失败反馈账号池 ====================
 
     /// 刷新被上游以 invalid_grant 拒绝(refresh_token 已吊销)→ 保鲜内部必须把账号**永久禁用**。
-    /// 修复前:调用方拿到 EnsureFreshError 直接 return,谁也不反馈池,该账号一直显示健康,
-    /// 每次被选中都白打一枪注定失败的刷新。
+    /// 调用方拿到 EnsureFreshError 不会再反馈池,这里漏了的话该账号会继续以健康态被选中。
     #[tokio::test]
     async fn refresh_invalid_grant_disables_account_in_pool() {
         let server = MockServer::start().await;
@@ -1216,7 +1198,7 @@ mod tests {
     }
 
     /// 强制刷新因**传输层错误**未成行 → 池上落"换新令牌未成行"标记,使调用方随后回落的
-    /// AuthInvalid 判定降级为冷却:账号在从未用新令牌重试过的情况下不得被永久禁用。
+    /// AuthInvalid 判定降级为 AuthAmbiguous:账号在从未用新令牌重试过的情况下不得被永久禁用。
     #[tokio::test]
     async fn force_refresh_transport_failure_downgrades_following_auth_invalid() {
         let pool = Arc::new(Mutex::new(Pool::new(
@@ -1233,7 +1215,7 @@ mod tests {
             let guard = pool.lock().await;
             assert_eq!(guard.stats(1000)[0].failures, 0);
         }
-        // 调用方回落原判定 AuthInvalid → 因缺乏确证被降级为冷却,不永久禁用。
+        // 调用方回落原判定 AuthInvalid → 因缺乏确证被降级为 AuthAmbiguous,不永久禁用。
         let mut guard = pool.lock().await;
         guard.report_failure("1", crate::kiro::pool::FailureKind::AuthInvalid, 1000);
         assert!(
@@ -1270,7 +1252,7 @@ mod tests {
 
     /// (#5)迟到的失败者:它失败时用的是旧令牌,但进 force_refresh 时池内早已是别人换好的新令牌。
     /// 双检基线取"失败令牌"后,应直接复用池内新令牌返回,**一次上游刷新都不发**。
-    /// 修复前基线取自入口快照(= 池内新令牌),两者相等 → 放行 → 把刚换好的令牌再轮换一遍。
+    /// 基线若取自入口快照(= 池内新令牌),两者恒相等 → 放行 → 把刚换好的令牌再刷新一遍。
     #[tokio::test]
     async fn force_refresh_reuses_pool_token_when_already_rotated_by_others() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1314,7 +1296,7 @@ mod tests {
             0,
             "池内令牌已不是失败令牌时不得再发起刷新"
         );
-        // 池内令牌未被再次轮换。
+        // 池内令牌未被再次刷新。
         assert_eq!(
             pool.lock().await.snapshot_credentials()[0].access_token,
             "winner-at"
@@ -1418,9 +1400,8 @@ mod tests {
 
     /// 保鲜路径判出的**永久失效**必须当场落盘。
     ///
-    /// 曾经的后果:这个结论只写在内存里。进程被 kill(升级/OOM/重启)就全丢,
-    /// 重启后一个 refresh_token 已被吊销的账号又以健康态回到池里,拿用户的请求
-    /// 重新学一遍——运营者看到的就是"这号不是已经禁用了吗,怎么还在被选中"。
+    /// 只写内存的话,进程被 kill 就会丢掉这个结论,重启后 refresh_token 已被吊销的账号又会
+    /// 以健康态参与选号。
     #[tokio::test]
     async fn refresh_path_writes_its_permanent_verdict_to_disk_at_once() {
         let server = MockServer::start().await;
@@ -1502,10 +1483,10 @@ mod tests {
         assert!(on_disk[0].disabled, "强制刷新路径的禁用结论没落盘");
     }
 
-    /// 只有**写进落盘字段**的结论才当场写盘。
+    /// 只有永久失效与额度耗尽才当场写盘。
     ///
     /// 反向也要钉住:strike 与冷却纯属内存态,重启本就该重来。为它们也写盘的话,热路径上
-    /// 每一次瞬时抖动都变成一次全量凭据序列化 + fsync —— 几百个号的池子会被写盘拖垮。
+    /// 每一次瞬时失败都变成一次全量凭据序列化 + fsync。
     #[test]
     fn only_persistent_verdicts_trigger_a_disk_write() {
         assert!(failure_kind_is_persistent(FailureKind::AuthInvalid));

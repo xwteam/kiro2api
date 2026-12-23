@@ -1,4 +1,4 @@
-//! Responses ↔ 中枢转换自写;形状照 OpenAI 公开 Responses 规范/中枢既有(`anthropic::types`)。
+//! Responses ↔ 中枢转换;形状照 OpenAI 公开 Responses 规范/中枢既有(`anthropic::types`)。
 use super::types::{
     IncompleteDetails, InputContentPart, InputItem, InputItemContent, OutputContentPart,
     OutputItem, ResponseObject, ResponsesInput, ResponsesRequest, ResponsesTool, ResponsesUsage,
@@ -11,7 +11,7 @@ use std::fmt;
 
 /// Responses ↔ 中枢转换失败原因。
 ///
-/// 不含"未知模型"变体:模型映射发生在下游 `anthropic_to_kiro`(`relay_core` 调用内部),
+/// 不含"未知模型"变体:模型映射发生在下游 `anthropic_to_kiro`(中转内核内部),
 /// 未映射模型统一由 `RelayError::Convert` → 400 表达,这里不重复判定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResponsesConvertError {
@@ -33,7 +33,7 @@ impl std::error::Error for ResponsesConvertError {}
 /// 生成一个随机十六进制 id(16 字节 CSPRNG)。
 ///
 /// `pub(crate)`:流式 handler([`super::handler::responses_stream`])复用同一 id 生成器
-/// (`resp_`/`msg_`/`fc_` 前缀条目 id),避免第二份平行实现。
+/// (`resp_`/`msg_`/`fc_`/`rs_` 前缀条目 id),避免第二份平行实现。
 pub(crate) fn random_hex_id() -> String {
     let mut raw = [0u8; 16];
     getrandom::getrandom(&mut raw).expect("CSPRNG");
@@ -115,11 +115,11 @@ fn convert_input_item(item: &InputItem) -> Option<InMsg> {
     }
 }
 
-/// 定出本次请求的会话标识:按"最贴近会话语义"取第一个非空的。
+/// 定出本次请求的会话标识:按"最贴近会话语义"取第一个给出的。
 ///
 /// `conversation` 是这个协议里真正的会话句柄(裸 id 串或 `{"id": …}` 两种写法都认);
-/// 其次是 `prompt_cache_key`(官方定义就是"同一场会话共用一个值");最后才回落到
-/// `user`(它标识的是人,不是某一场对话,故只当兜底)。都没有则返回 None,
+/// 其次是 `prompt_cache_key`(缓存分组键);最后才回落到
+/// `user`(它标识的是人,不是某一场对话,故只当兜底)。都没有、或取到的是空白串则返回 None,
 /// 由 [`session_metadata`](crate::protocol::openai::convert::session_metadata) 单靠对话开头做指纹。
 fn session_ref(
     conversation: &Option<Value>,
@@ -140,7 +140,7 @@ fn session_ref(
 /// 把 Responses `ResponsesRequest` 转换成中枢 `MessagesRequest`。
 ///
 /// `model` 原样透传;真正的模型名映射(及未知模型判定)发生在下游
-/// `anthropic_to_kiro`(relay_core 调用),这里不重复处理。
+/// `anthropic_to_kiro`(中转内核内部),这里不重复处理。
 pub fn responses_to_hub(req: ResponsesRequest) -> Result<MessagesRequest, ResponsesConvertError> {
     if let Some(prev) = &req.previous_response_id
         && !prev.is_empty()
@@ -189,14 +189,12 @@ pub fn responses_to_hub(req: ResponsesRequest) -> Result<MessagesRequest, Respon
     });
 
     Ok(MessagesRequest {
-        // `reasoning.effort` 是这个协议表达"要不要思考 / 思考多深"的唯一方式;此前恒传 None,
-        // 于是 Responses 入口**完全开不出** extended thinking(而 Anthropic 入口可以)。
-        // 映射与 Chat Completions 的 `reasoning_effort` 共用一份:同一个 effort 在两个入口上
-        // 开出不同深度,使用者根本无从察觉。
+        // `reasoning.effort` 是这个协议表达"要不要思考 / 思考多深"的唯一方式。映射与
+        // Chat Completions 的 `reasoning_effort` 共用一份,免得两个入口开出不同深度。
         thinking: crate::protocol::openai::convert::thinking_from_effort(
             req.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
         ),
-        // 会话标识:按"最贴近会话语义"排序取第一个非空的,再与对话开头一起做指纹
+        // 会话标识:按"最贴近会话语义"排序取第一个给出的,再与对话开头一起做指纹
         // (见 `session_metadata`)。共用同一份实现,不在这里另抄一遍。
         metadata: crate::protocol::openai::convert::session_metadata(
             session_ref(&req.conversation, &req.prompt_cache_key, &req.user).as_deref(),
@@ -217,10 +215,10 @@ pub fn responses_to_hub(req: ResponsesRequest) -> Result<MessagesRequest, Respon
 /// 把中枢 `MessagesResponse` 转换成 Responses `ResponseObject`。
 ///
 /// `stop_reason` 决定顶层 `status`:上游截断(`max_tokens` / `model_context_window_exceeded`)
-/// → `"incomplete"` + `incomplete_details.reason="max_output_tokens"`,文本条目同样标
-/// `"incomplete"`;其余(含 `end_turn`/`tool_use`)→ `"completed"`。Responses 规范只有
-/// `max_output_tokens` / `content_filter` 两种 reason,故两类截断共用前者——真正要紧的是
-/// `status` 不能报 completed,否则 agent 框架会把半截回答当完整结果继续用。
+/// → `"incomplete"` + `incomplete_details.reason="max_output_tokens"`,上游拒答(`refusal`)→
+/// `"incomplete"` + `"content_filter"`,文本条目同样标 `"incomplete"`;其余(含
+/// `end_turn`/`tool_use`)→ `"completed"`。Responses 规范只有这两种 reason,故两类截断共用
+/// 前者——真正要紧的是 `status` 不能报 completed,否则 agent 框架会把半截回答当完整结果继续用。
 pub fn hub_to_responses(resp: MessagesResponse, created_at: u64) -> ResponseObject {
     let truncated = matches!(
         resp.stop_reason.as_deref(),
@@ -238,7 +236,7 @@ pub fn hub_to_responses(resp: MessagesResponse, created_at: u64) -> ResponseObje
 
     for block in &resp.content {
         match block {
-            // Responses 侧同样没有独立思考块,并入正文——不丢弃。
+            // 非流式把思考内容并入正文——不丢弃(流式另开 `reasoning` 条目)。
             OutBlock::Text { text: t } | OutBlock::Thinking { thinking: t } => text.push_str(t),
             OutBlock::ToolUse { id, name, input } => {
                 let arguments = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_string());
@@ -769,9 +767,8 @@ mod tests {
         );
     }
 
-    /// codex 的工具数组里混着内置工具(照规范无 `name`)。曾把 `name` 设成必填,导致
-    /// 整轮请求在反序列化阶段就被拒:`tools[13]: missing field name`——一个内置工具
-    /// 就废掉整个会话,且错误看不出是哪类工具。内置工具须能解析、被丢弃,函数工具照常留下。
+    /// 工具数组里可能混着内置工具(照规范无 `name`)。`name` 设成必填的话,一个内置工具就会让
+    /// 整轮请求在反序列化阶段被拒。内置工具须能解析、被丢弃,函数工具照常留下。
     #[test]
     fn builtin_tools_without_name_are_dropped_not_rejected() {
         let raw = serde_json::json!({
@@ -810,8 +807,8 @@ mod tests {
         );
     }
 
-    /// 多轮时客户端把上一轮 output 整个回灌,里面带 `reasoning` 等中枢没有的条目。
-    /// 曾判成错误,结果第一轮能通、第二轮必炸。这类条目须整条跳过,可映射的条目不受影响。
+    /// 多轮时客户端把上一轮 output 整个回灌,里面可能带 `reasoning` 等中枢没有的条目。
+    /// 这类条目须整条跳过而不是报错,可映射的条目不受影响。
     #[test]
     fn unmappable_input_items_are_skipped_not_rejected() {
         let raw = serde_json::json!({

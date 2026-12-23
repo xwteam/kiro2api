@@ -3,13 +3,14 @@
    Self-contained: no CDN, no web fonts, system font stack only. */
 
 /* ===== CSS variables — light (default) =====
-   Adopts gemini2api's base.css design system: dual-layer shadows,
+   Design system: dual-layer shadows,
    rem-based radius scale, glass token, primary-30, semantic *-bg/*-text
-   tiers. Emerald primary preserved. kiro2api's own token names
-   (--primary, --success, --danger, --glass, --glass-strong) are kept AND
-   aliased to gemini2api's *-color names so shared component rules match. */
+   tiers. Emerald primary. The short color names (--primary, --success,
+   --danger, …) are also aliased to *-color names, and --glass /
+   --glass-strong to --bg-glass / --bg-glass-strong, so shared component
+   rules can use either. */
 :root {
-  /* 主色调 — emerald (kiro2api + gemini2api share this exact palette) */
+  /* 主色调 — emerald */
   --primary: #059669;
   --primary-color: #059669;
   --primary-hover: #047857;
@@ -47,14 +48,14 @@
   --border-color: #e2e8f0;
   --border-hover: #cbd5e1;
 
-  /* 圆角 — gemini2api rem scale */
+  /* 圆角 — rem scale */
   --radius-sm: 0.375rem;
   --radius-md: 0.5rem;
   --radius-lg: 0.75rem;
   --radius-xl: 1rem;
   --radius-full: 9999px;
 
-  /* 阴影 — gemini2api dual-layer system (key polish upgrade) */
+  /* 阴影 — dual-layer system */
   --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
   --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -1px rgba(0, 0, 0, 0.03);
   --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.05), 0 4px 6px -2px rgba(0, 0, 0, 0.025);
@@ -73,7 +74,7 @@
   /* 遮罩背景 */
   --overlay-bg: rgba(0, 0, 0, 0.6);
 
-  /* 信息/状态背景 — gemini2api semantic tiers */
+  /* 信息/状态背景 — semantic tiers */
   --info-bg: rgba(59, 130, 246, 0.08);
   --info-bg-light: rgba(59, 130, 246, 0.04);
   --info-border: rgba(59, 130, 246, 0.2);
@@ -114,8 +115,8 @@
   --info: #60a5fa;
   --info-color: #60a5fa;
 
-  /* gemini2api dark elevation: bg-primary (cards) sits ABOVE bg-secondary
-     (content). This is swapped vs kiro2api's old values to restore 层次感. */
+  /* Dark elevation: bg-primary (cards) sits ABOVE bg-secondary (content)
+     to give cards visual depth. */
   --bg-primary: #1e293b;
   --bg-secondary: #0f172a;
   --bg-tertiary: #334155;
@@ -241,8 +242,8 @@ button { font-family: inherit; }
   font-weight: 600;
   transition: var(--transition);
 }
-/* gemini2api's .theme-toggle:hover lifts + casts a shadow; bring that polish
-   to all header icon buttons (theme toggle, language, logout) */
+/* hover lifts + casts a shadow on all header icon buttons
+   (theme toggle, language, logout) */
 .icon-btn:hover {
   background: var(--bg-secondary);
   border-color: var(--primary);
@@ -259,7 +260,7 @@ button { font-family: inherit; }
 
 .theme-toggle { padding: 0; width: 40px; }
 
-/* running-status badge (mirrors gemini2api's .status-badge) */
+/* running-status badge */
 .status-badge {
   display: inline-flex;
   align-items: center;
@@ -545,7 +546,7 @@ textarea.form-control { min-height: 120px; resize: vertical; }
 .badge-danger  { background: var(--danger-10);  color: var(--danger); }
 .badge-warning { background: var(--warning-15); color: var(--warning); }
 .badge-info    { background: var(--info-10);    color: var(--info); }
-/* gemini2api names this .badge-secondary; kiro2api markup uses .badge-muted — keep both */
+/* two names for the same badge: .badge-secondary and .badge-muted — keep both */
 .badge-secondary,
 .badge-muted   { background: var(--bg-tertiary); color: var(--text-secondary); }
 
@@ -605,8 +606,8 @@ textarea.form-control { min-height: 120px; resize: vertical; }
   font-size: 0.875rem;
 }
 .toast.show { opacity: 1; transform: translateX(0); }
-/* gemini2api uses .toast-success/-error/-info/-warning; kiro2api markup uses
-   .toast.success/.error/…  — support both spellings */
+/* two spellings: .toast-success/-error/-info/-warning and
+   .toast.success/.error/…  — support both */
 .toast.success, .toast-success { border-left: 4px solid var(--success); }
 .toast.error,   .toast-error   { border-left: 4px solid var(--danger); }
 .toast.info,    .toast-info    { border-left: 4px solid var(--info); }
@@ -732,7 +733,7 @@ textarea.form-control { min-height: 120px; resize: vertical; }
   .icon-btn .lang-label { display: none; }
 }
 
-/* ===== a11y (from gemini2api) ===== */
+/* ===== a11y ===== */
 /* 键盘可见焦点环（WCAG 2.4.7）：仅键盘聚焦时出现，不影响鼠标点击体验 */
 :focus-visible {
   outline: 2px solid var(--primary);

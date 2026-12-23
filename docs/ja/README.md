@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.23.0-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.1-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -61,6 +61,7 @@
 
 | 日付 | 更新内容 |
 |------|----------|
+| 2026-12-24 | v0.23.1 - 🛠️ **管理パネルの Gemini 統合サンプルを修正**。以前の例はそのままコピーすると 404 になりました。base URL はポートまでとし、API バージョンは `v1beta` を別途指定します。あわせてソースコメントを整理しました。その他の動作は変わりません。 |
 | 2026-12-12 | v0.23.0 - 🎯 **既定の Kiro CLI バージョンを 3.10.2 に更新**。既定 `kiroCliVersion` `3.3.0` → `3.10.2`、その他の動作は変わりません。対話/モデル一覧/残高/Web 検索はいずれも動作確認済み。CLI エンドポイントは引き続き任意で、既定は ide-runtime のまま。 |
 | 2026-12-12 | v0.22.0 - 🎯 **既定の Kiro IDE バージョンを 1.7.25 に更新**。既定 `kiroVersion` `1.4.178` → `1.7.25`、内蔵 agent ランタイム(KAS) `0.66.102-hotfix.1` → `0.66.164`、その他の動作は変わりません。対話/モデル一覧/残高/Web 検索はいずれも動作確認済み。 |
 | 2026-11-15 | v0.21.0 - 🎯 **「IDE 新接続先」エンドポイントを追加し既定に**。上流の旧ホストは停止済みのため、新サービス `runtime`/`management.kiro.dev` を使用します。`upstreamEndpoint` は `ide`(旧ホスト・予備)/`ide-runtime`(既定)/`cli`。対話/モデル一覧/残高/Web 検索はいずれも動作確認済み。未設定の環境は更新後、停止済みの旧ホストから自動的に切り替わります。 |
@@ -223,7 +224,7 @@ docker compose logs -f
 ```bash
 # ヘルスチェック
 curl http://localhost:8080/health
-# {"service":"kiro2api","status":"ok","version":"0.21.0"}
+# {"service":"kiro2api","status":"ok","version":"0.23.1"}
 
 # 利用可能なモデルを表示
 curl http://localhost:8080/v1/models \

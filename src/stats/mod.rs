@@ -4,9 +4,7 @@
 //! 配置数据目录(由 `credentials_path` 的父目录推断),约 5s 异步批量刷盘、每凭据 LRU 上限、
 //! 注入时钟(所有落库入口取 `now_unix` 参数,业务逻辑内不直接读系统时钟)、原子写(tmp+rename)。
 //!
-//! 线程安全:内部 `tokio::RwLock`;对外经 `Arc` 共享给 relay(record_*)与 admin(query_*)。
-//!
-//! 本阶段只建持久化层,不改 relay/admin;instrumentation 由后续阶段接线。
+//! 线程安全:内部 `tokio::RwLock`;对外经 `Arc` 共享给 relay(写入)与 admin/user(查询)。
 
 pub mod eventlog;
 pub mod model;
@@ -75,9 +73,9 @@ impl StatsManager {
 
     /// 清空某凭据的全部用量记录与失败/限流事件;返回删除的用量记录条数。
     ///
-    /// 凭据被删除时调用:三类记录都按数值 id 键控,而 id 会被后续新增的凭据复用
-    /// (高水位边车文件缺失/写失败时尤其容易),不清就等于让新账号一上线就继承前任的
-    /// 用量、消费与报错明细——统计聚合、每凭据记录上限、失败/限流弹窗全被污染。
+    /// 凭据被删除时调用:不清的话,已删账号的记录会一直留在账本与聚合统计里;三类记录都按
+    /// 数值 id 键控,编号高水位丢失(旁挂文件缺失/写失败)后该 id 还可能被新增的凭据复用,
+    /// 新账号会继承前任的用量、消费与报错明细。
     pub async fn purge_credential(&self, credential_id: u32) -> usize {
         let removed = self.usage.reset_credential(credential_id).await;
         self.failure_log.remove_credential(credential_id).await;

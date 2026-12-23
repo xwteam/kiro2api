@@ -1,12 +1,12 @@
-//! Kiro 数据面 provider:构造伪装头、发请求、端点 429 回退、把成败反馈账号池。
-//! 头/URL/UA 形态为照观测的 wire 事实(真机核对);编排与代码为本项目自写。
+//! Kiro 数据面 provider:构造客户端身份头、发请求、端点回退、把成败反馈账号池。
+//! 头与 UA 的形态见契约 §3,URL 见 [`crate::kiro::endpoint`]。
 use crate::kiro::credential::Credential;
 use crate::kiro::endpoint::{Endpoint, sorted};
 use crate::kiro::login::LoginError;
 use crate::kiro::pool::{FailureKind, Pool, classify, classify_with_body};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-/// 伪装身份(版本号自定,从配置注入)。
+/// 客户端身份(版本号从配置注入)。
 #[derive(Debug, Clone)]
 pub struct Impersonation {
     pub machine_id: String,
@@ -20,7 +20,7 @@ pub struct Impersonation {
     pub cli_version: String,
 }
 
-/// 伪装用的进程级静态配置(kiro/系统/node 版本 + 全局 machineId)。
+/// 客户端身份用的进程级静态配置(kiro/系统/node 版本 + 全局 machineId)。
 ///
 /// 为什么要有这么一份:令牌刷新发生在 `ensure_fresh` 里,而那条路径上没有 `Config`——
 /// 它被 keepalive、余额查询、模型清单、数据面共用,每个调用方都塞一份 config 进去会把
@@ -98,13 +98,11 @@ impl Impersonation {
         }
     }
 
-    /// 为一条凭据定出完整伪装身份。**全项目唯一入口** —— 数据面、令牌刷新、余额查询、
-    /// 模型清单都必须走它。
+    /// 为一条凭据定出完整客户端身份。数据面、余额查询、模型清单都必须走它;拿不到 `Config`
+    /// 的令牌刷新走 [`for_credential_global`](Self::for_credential_global),机器 ID 口径相同。
     ///
-    /// 此前 handler / balance / models_cache 各写了一份 `impersonation_for`,而且三份并不
-    /// 一致:只有数据面那份认配置级 machineId,另两份不认。于是配置里设了 machineId 时,
-    /// 同一个账号在数据面报一个机器、在余额查询报另一个 —— 同一时刻同一个 Bearer 来自
-    /// 两台机器,这恰恰是最该避免的形状。刷新链路更是**一份都没有**。
+    /// 各模块不要自己再写一份:多份实现只要有一份漏认配置级 machineId,同一个账号在不同
+    /// 链路上的 machineId 就不一致。
     pub fn for_credential(cred: &Credential, cfg: &crate::config::Config) -> Self {
         let machine_id = crate::kiro::machine_id::for_credential(
             cred.machine_id.as_deref(),
@@ -135,7 +133,7 @@ fn hv(s: &str) -> HeaderValue {
 }
 
 /// 错误响应体读取上限(字节)。#3:`resp.text()` 会**无界**缓冲整个错误体,
-/// 而分类只用到 ≤200 字符的标记片段,故读到该上限即停,避免被超大/恶意错误体撑爆内存。
+/// 而分类只需要其中的标记片段,故读到该上限即停,避免被超大/恶意错误体撑爆内存。
 const ERROR_BODY_CAP: usize = 8 * 1024; // 8 KiB
 
 /// 有界读取一个(非 2xx)应答体:按 chunk 累积,达到 [`ERROR_BODY_CAP`] 即停并丢弃其余,
@@ -166,9 +164,7 @@ pub(crate) async fn read_body_capped(mut resp: reqwest::Response) -> String {
 
 /// 生成 `amz-sdk-invocation-id` 的取值:**UUID v4 的标准写法**(8-4-4-4-12,带连字符)。
 ///
-/// 此前发的是 32 位无连字符十六进制。aws-sdk-js 这个头**永远**是 UUID v4,格式不对是个
-/// 零成本、100% 命中的判别器 —— 每一个请求都带着它。这里手工按 RFC 4122 置好 version
-/// 与 variant 位并加连字符,不引第三方依赖。
+/// 手工按 RFC 4122 置好 version 与 variant 位并加连字符,不引第三方依赖。
 pub fn new_invocation_id() -> String {
     crate::kiro::uuid_v4()
 }
@@ -181,7 +177,7 @@ pub fn host_of(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_string())
 }
 
-/// 取 URL 的 origin(`scheme://host[:port]`),用于同源 XHR 的 `Origin` 头。
+/// 取 URL 的 origin(`scheme://host[:port]`),用于 portal 请求的 `Origin` 头。
 /// 与 [`host_of`] 的区别是保留 scheme 且不含路径 —— `Origin` 的定义就是这一段。
 pub fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
@@ -189,12 +185,11 @@ pub fn origin_of(url: &str) -> Option<String> {
     (!scheme.is_empty() && !host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
-/// 官方 IDE 1.7.25 内置的 agent 运行时(KAS,kiro-agent-monorepo)版本。出现在 IDE 新服务调用的 UA 尾部。
+/// agent 运行时(KAS)版本号,出现在 IDE 新服务调用的 UA 尾部。
 pub const KIRO_AGENT_VERSION: &str = "0.66.164";
 
-/// IDE 新服务调用的自定义 UA 尾部(官方 1.7.25,实验开关未下发时的默认写法):
-/// 宿主串 `KiroIDE <版本> <机器码>` 加 `KAS/<版本>` 作为一个 UA 对,SDK 把其中空格转成 `-`;
-/// 客户端归属 `acp-client/kiro-ide` 单独成对。
+/// IDE 新服务调用的自定义 UA 尾部:`KiroIDE-<版本>-<机器码>` 与 `KAS/<版本>` 以 `-` 相连成
+/// 一段,`acp-client/kiro-ide` 单独一段。
 pub fn ide_runtime_ua_suffix(imp: &Impersonation) -> String {
     format!(
         "KiroIDE-{}-{}-KAS/{} acp-client/kiro-ide",
@@ -202,7 +197,7 @@ pub fn ide_runtime_ua_suffix(imp: &Impersonation) -> String {
     )
 }
 
-/// 官方 IDE 新服务(KiroRuntime / KiroControlPlaneBearer)客户端的鉴权类型头:
+/// IDE 新服务(KiroRuntime / KiroControlPlaneBearer)的鉴权类型头:
 /// API Key → `API_KEY`,IdC → `SSO_OIDC`;Social 不加。
 pub fn ide_runtime_token_type(cred: &Credential) -> Option<&'static str> {
     if cred.is_api_key() {
@@ -214,7 +209,7 @@ pub fn ide_runtime_token_type(cred: &Credential) -> Option<&'static str> {
     }
 }
 
-/// IDE 新服务的数据面头。头的集合与取值照官方 1.4.178 代码;次序沿用 IDE 旧路径。
+/// IDE 新服务的数据面头。次序沿用 IDE 旧路径。
 fn ide_runtime_headers(
     cred: &Credential,
     imp: &Impersonation,
@@ -233,7 +228,7 @@ fn ide_runtime_headers(
     if let Ok(name) = HeaderName::from_bytes(b"x-amz-user-agent") {
         h.insert(name, hv(&format!("aws-sdk-js/1.0.0 {suffix}")));
     }
-    // `m/N`:显式指定了 endpoint;重试由 agent 自己的包装器管,外层没有 retry mode 特性位。
+    // 新服务这条链路的特性位是 `m/N`,与旧路径的 `m/E` 不同。
     h.insert(
         reqwest::header::USER_AGENT,
         hv(&format!(
@@ -257,7 +252,7 @@ fn ide_runtime_headers(
     h
 }
 
-/// 构造一次数据面请求的头(照观测,契约 §3)。
+/// 构造一次数据面请求的头(契约 §3)。
 pub fn build_headers(
     cred: &Credential,
     imp: &Impersonation,
@@ -278,25 +273,12 @@ pub fn build_headers(
     if imp.endpoint == "ide-runtime" {
         return ide_runtime_headers(cred, imp, ep, invocation_id);
     }
-    // **插入顺序即线上顺序**(HeaderMap 按插入序迭代),故这里的次序不是风格问题。
-    //
-    // HTTP 头顺序是与 TLS 指纹并列的一个标准识别维度:同一个客户端库发出的头次序是固定的。
-    // 此前我们的次序与真实客户端不同,且 `host` 因为没有显式设置、被 hyper 追加到了倒数
-    // 第二位(真实客户端把它排在中间)。本函数的次序照真实客户端逐项对齐,改动前请先用
-    // 探针抓一遍真实字节再动。
+    // 头次序固定,不能随意调整。`HeaderMap` 不保证迭代次序,实际发出的字节由
+    // tests/upstream_snapshots.rs 按当前依赖组合锁定:改动这里的插入次序或升级相关依赖前,
+    // 先跑该测试。
     let mut h = HeaderMap::new();
     h.insert("content-type", HeaderValue::from_static("application/json"));
-    // 每请求一条新连接,**绝不复用**。
-    //
-    // 我们本来走 reqwest 连接池(idle 90s),于是同一条 TCP/TLS 连接上会依次发出不同账号的
-    // 令牌,而每个账号还各自声称是不同的机器(user-agent 里的 machineId 各不相同)。
-    // 真实的 Kiro 客户端不可能这样 —— 一台机器、一个账号、一条连接。「同一条连接上轮换
-    // 多个身份」是账号共享/盗用最直接的证据,比「同 IP 多账号」强得多:后者还能用 NAT 或
-    // 公司网络解释,前者解释不了。
-    //
-    // 线上症状与此吻合:账号在**没经过中转时是活的**(直查上游余额正常),一旦被中转用过就
-    // 被以 `security precaution` 封停。真实客户端每个请求都显式
-    // 带 `Connection: close`。这是两边在 wire 上最实质的差异,故对齐。
+    // 不复用连接:每个请求都显式带 `connection: close`。
     h.insert("connection", HeaderValue::from_static("close"));
     h.insert(
         "x-amzn-codewhisperer-optout",
@@ -319,8 +301,7 @@ pub fn build_headers(
             imp.system_version, imp.node_version, imp.kiro_version, imp.machine_id
         )),
     );
-    // 显式设 host。不设的话 hyper 会在序列化时把它补到末尾,位置与真实客户端不同;
-    // 取值本身一样,但"在头序列里的落位"同样是可观测的。
+    // 显式设 host。不设的话 hyper 会在序列化时把它补到末尾,头次序就变了。
     if let Some(host) = host_of(&ep.url) {
         h.insert("host", hv(&host));
     }
@@ -331,7 +312,7 @@ pub fn build_headers(
     );
     h.insert("authorization", hv(&format!("Bearer {}", cred.bearer())));
     // API Key 凭据必须显式声明令牌类型,否则上游按 OAuth 令牌解析这枚 ksk 并拒绝。
-    // 该头为功能必需的 wire 事实(照观测,无公开文档),与 bearer 取值必须同时成立。
+    // 该头与 bearer 取值必须同时成立。
     if cred.is_api_key() {
         h.insert("tokentype", HeaderValue::from_static("API_KEY"));
     }
@@ -343,7 +324,7 @@ pub fn build_headers(
     h
 }
 
-/// CLI 的 Rust SDK 身份:服务版本和 app 标识依据①,头部结构依据②③。
+/// CLI 身份的请求头:控制面与数据面共用,服务标识由 `service` 传入。
 pub fn cli_headers(
     cred: &Credential,
     imp: &Impersonation,
@@ -363,7 +344,7 @@ pub fn cli_headers(
         imp.cli_version
     );
     h.insert(reqwest::header::USER_AGENT, hv(&ua));
-    // 官方 3.3.0 抓包:`x-amz-user-agent` 与 UA 同值(依据①+实测)。
+    // `x-amz-user-agent` 与 UA 同值。
     if let Ok(name) = HeaderName::from_bytes(b"x-amz-user-agent") {
         h.insert(name, hv(&ua));
     }
@@ -371,8 +352,7 @@ pub fn cli_headers(
         h.insert("host", hv(&host));
     }
     h.insert("amz-sdk-invocation-id", hv(&new_invocation_id()));
-    // Rust SDK 标准重试档默认最多 3 次;官方 CLI 另有 `AttemptHeaderInterceptor`
-    // 加 `x-amzn-kiro-attempt`(依据①+抓包,取值 `1;max=3`)。
+    // 头里声明的重试上限是 3 次;另带 `x-amzn-kiro-attempt`,取值 `1;max=3`。
     h.insert(
         "amz-sdk-request",
         HeaderValue::from_static("attempt=1; max=3"),
@@ -401,8 +381,8 @@ fn body_for(imp: &Impersonation, body: &[u8]) -> Vec<u8> {
     }
 }
 
-/// 官方 IDE 新服务的请求构造器总会带 `rootConversationId`(会话元数据里没有时等于
-/// `conversationId`)。其余字段与旧路径相同。
+/// IDE 新服务的请求体总要带 `rootConversationId`,缺失时取 `conversationId`。
+/// 其余字段与旧路径相同。
 fn ide_runtime_body(body: &[u8]) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return body.to_vec();
@@ -418,7 +398,7 @@ fn ide_runtime_body(body: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&value).unwrap_or_else(|_| body.to_vec())
 }
 
-/// CLI 对话中的 origin 和续写字段(依据③)。
+/// CLI 对话中的 origin 和续写字段。
 fn cli_body(body: &[u8]) -> Vec<u8> {
     let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(body) else {
         return body.to_vec();
@@ -470,14 +450,12 @@ pub async fn call(
     if resp.status().is_success() {
         Ok(resp)
     } else {
-        // #2 body capture:非 2xx 必须**先读响应体**再返回,否则真 AWS/OIDC 错误信息
-        //(如 "The security token included in the request is invalid.")被丢弃,body-aware
-        // classify_with_body 永远看不到失效信号 → AuthInvalid(永久禁用)不可达。
+        // #2:非 2xx 必须**先读响应体**再返回:永久禁用(AuthInvalid)要靠体里的失效信号确证,
+        // 丢掉体 classify_with_body 就判不出来。
         // #3:有界读取(≤ERROR_BODY_CAP),避免无界缓冲超大/恶意错误体。
-        // #6:此 body 会被调用方(handler 的 override 路径)直接喂给 classify_with_body,
-        // 故这里携带**完整原始体**(仅做有界截断),**不**再走 extract_upstream_message 的
-        // 单字段有损摘要——否则活在 `__type` 的机器稳定异常名(ExpiredTokenException/
-        // InvalidGrantException)会被丢,分类退化。`call` 的唯一生产调用点即刻分类、不作展示。
+        // #6:携带**完整原始体**(仅做有界截断),**不**走 extract_upstream_message 的单字段
+        // 摘要——它会丢掉 `__type` 里的异常名(ExpiredTokenException/InvalidGrantException),
+        // 使分类退化。
         let body = read_body_capped(resp).await;
         Err(LoginError::UpstreamHttp { status, body })
     }
@@ -485,16 +463,17 @@ pub async fn call(
 
 /// 失败分类的"信号强度":数字越大,证据越硬。
 ///
-/// - `Transient`:无 HTTP 应答的传输层错误,证据最弱;
+/// - `Transient`:传输层错误、429 限流等瞬时失败,证据最弱;
 /// - `AuthAmbiguous`:401/403 但体里没有确证;
-/// - `Quota`:上游明确的 429/402(该账号本轮已撞配额墙,应吃长冷却);
-/// - `AuthInvalid`/`InvalidRequest`:上游明确回了作废/确定性拒绝的机器稳定信号。
+/// - `Quota`:额度耗尽(402,或响应体带配额标记);
+/// - 其余(`AuthInvalid`/`InvalidRequest`/`ModelUnavailable`/`AccountConfig`):上游明确回了
+///   作废或确定性拒绝。
 fn signal_strength(kind: FailureKind) -> u8 {
     match kind {
         FailureKind::Transient => 0,
         FailureKind::AuthAmbiguous => 1,
         FailureKind::Quota => 2,
-        // 模型不可用与确定性请求错误同为"机器稳定信号":都不该被后续端点的传输错误盖掉。
+        // 确定性结论都不该被后续端点的传输错误盖掉。
         FailureKind::AuthInvalid
         | FailureKind::InvalidRequest
         | FailureKind::ModelUnavailable
@@ -504,8 +483,8 @@ fn signal_strength(kind: FailureKind) -> u8 {
 
 /// 多端点回退时合并两次失败的分类:保留**信号更强**的那个。
 ///
-/// 先收到的 429(配额,应触发长冷却)若被后一个端点的传输层错误覆盖成 `Transient`,账号就会
-/// 错过长冷却、继续去撞配额墙;故回退过程中只允许分类向上升级,不允许被更弱的信号冲掉。
+/// 先收到的 402(额度耗尽)若被后一个端点的传输层错误覆盖成 `Transient`,账号就只记一个
+/// strike、继续被选中;故回退过程中只允许分类向上升级,不允许被更弱的信号冲掉。
 fn strongest(a: FailureKind, b: FailureKind) -> FailureKind {
     if signal_strength(b) > signal_strength(a) {
         b
@@ -514,11 +493,10 @@ fn strongest(a: FailureKind, b: FailureKind) -> FailureKind {
     }
 }
 
-/// 数据面失败:分类 + **上游原始响应体**(可能为空:传输层失败或 429 端点回退时没读体)。
+/// 数据面失败:分类 + **上游原始响应体**(可能为空:传输层失败,或 402 时不读体)。
 ///
-/// 之前只回 `FailureKind`,响应体分类完就丢,于是失败日志里的"详情"列在生产恒为空 ——
-/// 运维点开只看到一个 `—`,真正的上游错误信息(权限不足?模型不可用?令牌失效?)只存在于
-/// 进程日志里,面板上查不到。这里把它一并带上来,落进失败/限流日志。
+/// 响应体随分类一并带回,供上层写进失败/限流日志的"详情"列;只回 `FailureKind` 的话,
+/// 面板上看不到上游的错误原文。
 #[derive(Debug, Clone)]
 pub struct DataPlaneFailure {
     pub kind: FailureKind,
@@ -535,7 +513,8 @@ impl DataPlaneFailure {
     }
 }
 
-/// 内部:按给定端点列表尝试,429 回退下一个;返回 Response 或分类失败(带响应体)。
+/// 内部:按给定端点列表尝试。402 与传输层错误试下一个;其余非 2xx(含 429)按响应体分类后
+/// 立即返回,不再试别的端点。
 async fn try_endpoints(
     client: &reqwest::Client,
     eps: &[Endpoint],
@@ -556,20 +535,18 @@ async fn try_endpoints(
             Ok(r) if r.status().is_success() => return Ok(r),
             Ok(r) => {
                 let status = r.status().as_u16();
-                // #2 body capture(端点回退路径):429 是配额、直接换下个端点、无需读体;
-                // 其余终态(尤其 401/403)必须**读响应体**再分类,否则真凭据失效信号被丢弃、
-                // AuthInvalid(永久禁用)在生产回退路径同样不可达。读体做单行化 + 截断。
+                // #2:402(额度耗尽)只凭状态码即可定性,不读体、试下一个端点。429 是临时限流,
+                // 不换端点重放,与其余终态(尤其 401/403)一样**读响应体**后分类返回。
                 if classify(status) == FailureKind::Quota {
                     last = strongest(last, FailureKind::Quota);
-                    continue; // 429 → 试下一个端点
+                    continue; // 402 → 试下一个端点
                 }
-                // #6:分类必须喂**完整原始体**,而非 extract_upstream_message 的有损摘要
-                //(摘要只挑一个字段,会丢掉活在 `__type` 里的机器稳定异常名,例如
-                // ExpiredTokenException/InvalidGrantException → 分类退化)。
+                // #6:分类必须喂**完整原始体**,而非 extract_upstream_message 的单字段摘要
+                //(会丢掉 `__type` 里的异常名,使分类退化)。
                 // #3:有界读取(≤ERROR_BODY_CAP),避免无界缓冲超大/恶意错误体。
                 let raw = read_body_capped(r).await;
-                // 记录真实上游状态码与响应体摘要——否则分类后二者被丢弃,上层只见合成的
-                // status=0,无从判断是模型不支持/权限不足/上游异常。响应体截断避免日志过长。
+                // 记录真实上游状态码:它不随返回值带回,上层只能由分类反推一个代表值。
+                // 响应体截断避免日志过长。
                 tracing::warn!(
                     event = "upstream_http_error",
                     endpoint = %ep.url,
@@ -607,8 +584,8 @@ async fn try_endpoints(
 
 /// 选出的账号 + 端点回退 + 反馈池。成功返回 Response;失败已 report 并返回 `(LoginError, FailureKind)`。
 ///
-/// 错误里附带 [`FailureKind`],使上层(统计接线)无需重新解析状态码即可把失败归类到
-/// 失败日志(Auth=401/403)/限流日志(Quota=429)/瞬时,而不改变既有反馈池语义。
+/// 错误里附带 [`FailureKind`],使上层(统计接线)无需重新解析状态码即可归类这次失败,
+/// 而不改变既有反馈池语义。
 // 参数个数由任务约定的公开接口形状决定(client/pool/region/preferred/fallback/cred/imp/body/now_unix),
 // 拆分成 struct 会偏离既定接口签名,故按需放行该 lint。
 #[allow(clippy::too_many_arguments)]
@@ -648,8 +625,9 @@ pub async fn call_with_fallback(
 /// 由调用方决定是否 report_success / report_failure。
 ///
 /// 动机:relay 需在数据面 401/403(Auth)时**先强制刷新令牌重试一次**,只有重试仍失败才
-/// 反馈池(禁用账号)。若沿用会内部 report_failure 的 [`call_with_fallback`],首个 Auth
-/// 失败就会立即禁用一个其实可刷新自愈的好账号。成功返回 Response;失败返回 [`FailureKind`]。
+/// 反馈池。若沿用会内部 report_failure 的 [`call_with_fallback`],首次 401/403 就会记到账号
+/// 头上(带失效信号时直接禁用),而换新令牌后它可能本可恢复。成功返回 Response;失败返回
+/// [`DataPlaneFailure`]。
 #[allow(clippy::too_many_arguments)]
 pub async fn call_with_fallback_no_report(
     client: &reqwest::Client,
@@ -670,10 +648,7 @@ pub async fn call_with_fallback_no_report(
 
 #[cfg(test)]
 mod tests {
-    /// `amz-sdk-invocation-id` 必须是 UUID v4 的标准写法。
-    ///
-    /// 回归:此前发的是 32 位无连字符十六进制。aws-sdk-js 这个头**永远**是 UUID v4,
-    /// 而它出现在每一个请求上 —— 格式不对就是个零成本、100% 命中的判别器。
+    /// `amz-sdk-invocation-id` 必须是 UUID v4 的标准写法(带连字符)。
     #[test]
     fn invocation_id_is_a_uuid_v4() {
         let id = super::new_invocation_id();
@@ -716,8 +691,7 @@ mod tests {
     }
 
     /// ksk 凭据的两件事必须同时成立:bearer 是 ksk 本身,且带 `tokentype: API_KEY`。
-    /// 只做前者会让上游按 OAuth 令牌去解析这枚 key 并拒绝——而错误信息不会提到令牌类型,
-    /// 排查时看起来就像"这个 key 是坏的"。
+    /// 只做前者,上游会按 OAuth 令牌去解析这枚 key 并拒绝。
     #[test]
     fn api_key_credential_sends_ksk_and_declares_token_type() {
         let ep = Endpoint {
@@ -733,7 +707,7 @@ mod tests {
         assert_eq!(h.get("tokentype").unwrap(), "API_KEY");
     }
 
-    /// OAuth 凭据不得带 `tokentype`:多一个上游没预期的头,风险不对称(有害无益)。
+    /// `ide` 身份下 OAuth 凭据不带 `tokentype`(`ide-runtime` 见 [`super::ide_runtime_token_type`])。
     #[test]
     fn oauth_credential_does_not_declare_token_type() {
         let ep = Endpoint {
@@ -1023,9 +997,7 @@ mod tests {
             },
         ];
         let r = try_endpoints(&client, &eps, &cred(), &imp(), b"body").await;
-        // **不再**因为 429 就换端点重放。此前一次限流会被放大成对多个入口的连续请求,
-        // 而那两个入口真实客户端根本不用——"被限流的账号紧接着去探别的服务入口"是探测
-        // 行为的形状。现在限流就只是限流,原地返回、由上层退避。
+        // 429 不换端点重放:一次限流不得被放大成对多个入口的连续请求,原地返回、由上层退避。
         assert!(
             matches!(&r, Err(f) if f.kind == FailureKind::Transient),
             "429 不该被回退到下一个端点,got {r:?}"
@@ -1058,7 +1030,7 @@ mod tests {
             },
         ];
         let r = try_endpoints(&client, &eps, &cred(), &imp(), b"body").await;
-        // 429 是限流,不是配额:归 Transient,由上层退避重试,账号不吃长罚。
+        // 429 是限流,不是配额:归 Transient,由上层退避重试,不停用账号。
         assert!(
             matches!(&r, Err(f) if f.kind == FailureKind::Transient),
             "got {r:?}"
@@ -1068,8 +1040,7 @@ mod tests {
     #[tokio::test]
     async fn try_endpoints_keeps_quota_over_later_transport_error() {
         // 先收到 402(额度真的耗尽),再在下一个端点上撞传输层错误:分类必须仍是 Quota。
-        // 若被最后一个错误覆盖成 Transient,这个已经没额度的号只记 1 个 strike,
-        // 会立刻被重新选中继续撞同一堵墙。
+        // 若被最后一个错误覆盖成 Transient,这个已经没额度的号只记 1 个 strike,仍可被选中。
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(402))
@@ -1143,7 +1114,7 @@ mod tests {
             },
         ];
         let r = try_endpoints(&client, &eps, &cred(), &imp(), b"body").await;
-        // 数据面拿不到响应体,裸 403 保守归类为 AuthAmbiguous(冷却,不永久禁用)。
+        // 响应体为空的裸 403 保守归类为 AuthAmbiguous(不永久禁用)。
         assert!(matches!(&r, Err(f) if f.kind == FailureKind::AuthAmbiguous));
     }
 
@@ -1185,8 +1156,8 @@ mod tests {
     #[tokio::test]
     async fn expired_token_exception_via_call_is_ambiguous_not_permanent_disable() {
         // #1+#6 端到端:AWS ExpiredTokenException 真实体经 call → 完整体 → classify_with_body。
-        // "expired" 触发 body_signals_recoverable 短路 → AuthAmbiguous(冷却,可刷新自愈),
-        // 绝不永久禁用一个 refreshable 令牌。
+        // "expired" 触发 body_signals_recoverable 短路 → AuthAmbiguous(可刷新自愈),
+        // 不得永久禁用。
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(403).set_body_string(
@@ -1240,7 +1211,7 @@ mod tests {
 
     #[tokio::test]
     async fn try_endpoints_403_expired_token_is_ambiguous_not_invalid() {
-        // #1+#6 端点回退路径:ExpiredTokenException(__type)→ 完整体分类 → AuthAmbiguous(冷却)。
+        // #1+#6 端点回退路径:ExpiredTokenException(__type)→ 完整体分类 → AuthAmbiguous。
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(403).set_body_string(
@@ -1301,7 +1272,7 @@ mod tests {
         }];
         let r = try_endpoints(&client, &eps, &cred(), &imp(), b"body").await;
         // 裸 403 → AuthAmbiguous:上报一次只记 1 个 strike(未达 AUTH_AMBIGUOUS_STRIKES=2),
-        // 不进冷却、不永久禁用,账号仍然可用(与旧的"Auth 一次即永久禁用"契约相区分)。
+        // 不停用、不永久禁用,账号仍然可用。
         assert!(matches!(&r, Err(f) if f.kind == FailureKind::AuthAmbiguous));
         if let Err(f) = r {
             pool.report_failure("a", f.kind, 0);
@@ -1310,12 +1281,6 @@ mod tests {
     }
 
     /// 每请求一条新连接:数据面头必须带 `Connection: close`。
-    ///
-    /// 复用连接会让同一条 TCP/TLS 上依次出现几十个不同账号的令牌,而每个账号还各自声称
-    /// 是不同的机器(user-agent 里的 machineId 各不相同)。真实客户端不可能这样,
-    /// 而「同一条连接上轮换多个身份」是账号共享最直接的证据 —— 同 IP 还能用 NAT 解释,
-    /// 同一条连接解释不了。线上症状吻合:账号没经过中转时是活的,用过就被 security
-    /// precaution 封停;真实客户端每请求都带这个头。
     #[test]
     fn every_request_asks_the_connection_to_close() {
         let ep = Endpoint {
@@ -1327,12 +1292,11 @@ mod tests {
         assert_eq!(
             h.get("connection").unwrap(),
             "close",
-            "缺这个头连接就会被复用,整池账号暴露在同一条连接上"
+            "数据面每个请求都必须显式带 connection: close"
         );
     }
 
-    /// user-agent 里的 SDK 版本与被观测的真实客户端对齐。
-    /// 版本号本身就是指纹的一部分,长期停在旧版是可识别的差异。
+    /// user-agent 里的 SDK 版本与 API 版本必须是当前固定值,不得残留旧版本号。
     #[test]
     fn sdk_version_matches_the_observed_client() {
         let ep = Endpoint {
@@ -1342,10 +1306,10 @@ mod tests {
         };
         let h = build_headers(&cred(), &imp(), &ep, "inv");
         let ua = h.get("user-agent").unwrap().to_str().unwrap();
-        assert!(ua.contains("aws-sdk-js/1.0.44"), "UA 版本未对齐: {ua}");
+        assert!(ua.contains("aws-sdk-js/1.0.44"), "SDK 版本不对: {ua}");
         assert!(
             ua.contains("codewhispererstreaming#1.0.44"),
-            "API 版本未对齐: {ua}"
+            "API 版本不对: {ua}"
         );
         assert!(!ua.contains("1.0.27"), "仍残留旧版本号: {ua}");
     }

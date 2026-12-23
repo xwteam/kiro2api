@@ -91,10 +91,8 @@
     //
     // 403 在 /api/admin 下是**业务拒绝**,唯一来源是登录流程:用户在 AWS 设备页
     // 点了「拒绝」(或上游回 access_denied)→ LoginError::Denied →
-    // login_upstream_error 回 403 +「授权被拒绝」(src/admin/handler.rs)。老写法
-    // 把 403 也当成掉线:清掉本地钥匙、弹登录浮层、拆掉当前分区,还把真正的原因
-    // 替换成「管理员密钥无效」——管理员只是拒绝了一次授权,却被踢出后台并被告知
-    // 钥匙坏了。所以 403 一律往下走普通错误分支,把后端的 error 文案原样抛给调用方。
+    // login_upstream_error 回 403 +「授权被拒绝」(src/admin/handler.rs)。所以 403
+    // 不能当成掉线,一律往下走普通错误分支,把后端的 error 文案原样抛给调用方。
     if (res.status === 401) {
       setAdminKey('');
       if (typeof Api.onUnauthorized === 'function') Api.onUnauthorized();
@@ -174,6 +172,6 @@
   window.K = window.K || {};
   window.K.api = Api;
 
-  // Section-agent contract alias requested by the coordinating spec.
+  // Global alias of K.api.
   window.api = Api;
 })();

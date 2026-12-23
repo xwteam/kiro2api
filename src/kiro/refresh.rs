@@ -1,21 +1,17 @@
 //! Kiro token 刷新。Social 走 Kiro auth 端点;IdC 走 AWS SSO-OIDC refresh_token grant。
-//! 端点为照观测的 wire 事实;请求/响应处理为本项目自写。
 use crate::kiro::credential::{AuthMethod, Credential};
 use crate::kiro::login::LoginError;
 use serde::Deserialize;
 
-/// 刷新端点(照观测)。region 走全项目唯一入口
+/// 刷新端点。region 走全项目唯一入口
 /// [`crate::kiro::endpoint::effective_region`](profileArn > `cred.region` > `us-east-1`)。
 ///
-/// 这里曾经自己算过一份 region:同样是"profileArn 优先",但回落时把 `cred.region` **原样**
-/// 拼进主机名。于是一枚 `region` 为空串/只剩空白、又没有 profileArn 的凭据,数据面照唯一
-/// 入口回落到 us-east-1 正常收发,刷新却拼出 `https://oidc..amazonaws.com/token` —— 主机名
-/// 里少了一段,DNS 根本解不出来,该账号每次续期都失败、还会被记成账号故障。
+/// 不要把 `cred.region` 原样拼进主机名:它可能是空串或只剩空白,会拼出
+/// `https://oidc..amazonaws.com/token` 这种解析不了的主机名。
 ///
 /// 本函数是刷新 region 的**唯一**产出口:[`refresh`] 用它,[`crate::kiro::ensure_fresh`]
-/// 的全部刷新路径经 [`refresh`] 用它,keepalive 的提前续期又经 `ensure_fresh` 用它。
-/// 所以这里不能再留第二份实现 —— 两份只要有一份改了口径,同一枚凭据就会在同一分钟命中
-/// 两个 region。
+/// 的刷新路径经 [`refresh`] 用它,keepalive 的提前续期又经 `ensure_fresh` 用它。
+/// 不要另写第二份实现,否则同一枚凭据的刷新与数据面可能落到不同的 region。
 pub fn endpoint(cred: &Credential) -> String {
     let region = crate::kiro::endpoint::effective_region(cred);
     match cred.auth {
@@ -36,28 +32,23 @@ struct RefreshResp {
     refresh_token: Option<String>,
     #[serde(rename = "expiresIn", default)]
     expires_in: u64,
-    /// 若刷新响应回带 profileArn 则采纳(通常缺省)。
+    /// 若刷新响应回带 profileArn 则采纳(可缺省)。
     #[serde(rename = "profileArn", default)]
     profile_arn: Option<String>,
 }
 
-/// 令牌刷新请求的伪装头。
+/// 令牌刷新请求的客户端身份头。
 ///
-/// 此前这条链路**一个头都不带** —— 连 User-Agent 都没有。而 Social 的刷新端点
-/// `prod.{region}.auth.desktop.kiro.dev` 是 Kiro **自家**的服务,日志完全在他们手里,
-/// 一个没有 UA 的请求几乎等于自报家门;更要命的是刷新是**每个账号都必然走**的路径,
-/// 数据面伪装得再像,这里先把身份交代了。
+/// 两条链路的头形态完全不同,不能合并:
+/// - Social:带 `Accept: application/json, text/plain, */*` 与
+///   `Accept-Encoding: gzip, compress, deflate, br`,UA 是 `KiroIDE-{版本}-{machineId}`
+///   这种自定义短串,**不是** aws-sdk 那套。
+/// - IdC:走 AWS SSO-OIDC,带 `x-amz-user-agent` / `amz-sdk-invocation-id` /
+///   `amz-sdk-request`,且 SDK 版本是 sso-oidc 自己的 3.980.0(不是数据面那个),
+///   尾部也**不带** machineId。
 ///
-/// 两条链路在真实客户端里由**不同的库**发出,故形态完全不同,不能合并:
-/// - Social:桌面端用 axios 打自家 auth 服务。`Accept: application/json, text/plain, */*`
-///   与 `Accept-Encoding: gzip, compress, deflate, br` 都是 axios 的默认值,UA 是
-///   `KiroIDE-{版本}-{machineId}` 这种自定义短串,**不是** aws-sdk 那套。
-/// - IdC:走 AWS SSO-OIDC,是标准 aws-sdk-js 请求,故带 `x-amz-user-agent` /
-///   `amz-sdk-invocation-id` / `amz-sdk-request`,且 SDK 版本是 sso-oidc 自己的 3.980.0
-///   (不是数据面那个 1.0.34),尾部也**不带** machineId。
-///
-/// 注意 `Accept-Encoding`:声明了就必须真解得开,故 reqwest 必须开着 gzip/brotli/deflate
-/// 特性(见 Cargo.toml)。声明了却解不开,每次刷新都会拿到一堆压缩字节。
+/// 注意 `Accept-Encoding`:响应由 reqwest 自动解压,故它的 gzip/brotli/deflate 特性必须开着
+/// (见 Cargo.toml)。声明的四种编码里,`compress` 不在自动解压范围内。
 fn refresh_headers(
     cred: &Credential,
     imp: &crate::kiro::provider::Impersonation,
@@ -65,7 +56,7 @@ fn refresh_headers(
 ) -> reqwest::header::HeaderMap {
     use reqwest::header::{HeaderMap, HeaderValue};
     let hv = |s: &str| HeaderValue::from_str(s).unwrap_or_else(|_| HeaderValue::from_static(""));
-    // 插入顺序即线上顺序,照真实客户端排。
+    // 插入次序固定,不要随意调整。`HeaderMap` 不保证按插入次序迭代,本链路也没有字节快照测试。
     let mut h = HeaderMap::new();
     match cred.auth {
         AuthMethod::Social => {
@@ -95,7 +86,8 @@ fn refresh_headers(
             "amz-sdk-invocation-id",
             hv(&crate::kiro::provider::new_invocation_id()),
         );
-        // 刷新链路的重试上限与数据面不同(真实客户端如此):数据面 max=3,刷新 max=4。
+        // 只是请求头里的声明值(刷新为 max=4,数据面为 max=3),不代表实际重试次数:
+        // [`refresh_at`] 只发送一次。
         h.insert(
             "amz-sdk-request",
             HeaderValue::from_static("attempt=1; max=4"),
@@ -123,10 +115,9 @@ pub async fn refresh_at(
         // 明确报错而不是拿着空 body 去打上游——后者会得到一个与真实病因无关的 4xx。
         AuthMethod::ApiKey => return Err(LoginError::Http),
     };
-    // Social 走 axios 形态、要声明 Accept-Encoding,故必须用开着解压的那个客户端;
-    // 其余(IdC)沿用调用方传入的控制面客户端(不带该头,与真实 aws-sdk-js 一致)。
-    // 两者都按该账号自己的代理取,出口与它的数据面一致 —— 数据面走代理而刷新走主 IP,
-    // 比不配代理更糟。
+    // Social 要声明 Accept-Encoding,故必须用开着解压的那个客户端;
+    // 其余(IdC)沿用调用方传入的控制面客户端(不带该头)。
+    // 两者都按该账号自己的代理取,出口与它的数据面一致。
     let axios;
     let client = match cred.auth {
         AuthMethod::Social => {
@@ -153,12 +144,13 @@ pub async fn refresh_at(
     }
     let r: RefreshResp = resp.json().await.map_err(|_| LoginError::Http)?;
     let mut out = cred.clone();
-    // 官方客户端与参照实现均保存 accessToken,IdC 和 Social 使用相同的令牌字段。
+    // IdC 和 Social 使用相同的令牌字段,都保存 accessToken。
     out.access_token = r.access_token;
+    // 响应带了新的 refreshToken 才替换,没带则沿用旧值。
     if let Some(rt) = r.refresh_token {
         out.refresh_token = rt;
     }
-    // 刷新响应若回带 profileArn 且与当前不同,则采纳(通常缺省,保留旧值)。
+    // 刷新响应若回带 profileArn 且与当前不同,则采纳;缺省时保留旧值。
     if let Some(pa) = r.profile_arn
         && out.profile_arn.as_deref() != Some(pa.as_str())
     {
@@ -186,10 +178,7 @@ mod tests {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// Social 刷新必须带齐 axios 那套头。
-    ///
-    /// 回归:这条链路曾经**一个头都不带**——连 User-Agent 都没有。而它打的
-    /// `auth.desktop.kiro.dev` 是 Kiro 自家服务,且每个账号都必然走这条路。
+    /// Social 刷新必须带齐它自己那套头(含 User-Agent、`Accept`、`Accept-Encoding`)。
     #[tokio::test]
     async fn social_refresh_sends_the_axios_headers() {
         let server = MockServer::start().await;
@@ -215,8 +204,7 @@ mod tests {
         // 逐条核实际发出的头。
         //
         // 不用 wiremock 的 `header()` 匹配器:它把逗号分隔的取值拆成多个值再比,而
-        // axios 那两个头(`Accept`、`Accept-Encoding`)本来就是**一行里带逗号**的单值,
-        // 匹配器永远对不上 —— 那是匹配器的语义问题,不是我们发错了。
+        // `Accept`、`Accept-Encoding` 这两个头本来就是**一行里带逗号**的单值,匹配器对不上。
         let reqs = server.received_requests().await.unwrap();
         let h = &reqs[0].headers;
         let get = |k: &str| h[k].to_str().unwrap().to_string();
@@ -229,7 +217,7 @@ mod tests {
         // UA 从实际请求里核。**不**拿 imp_for 现算的值去比:那份读的是进程级 OnceLock,
         // 而并行跑的 server 测试可能在两次读之间把它灌上,比对就会随执行顺序飘。
         // 这里只钉住形状 —— 必须是 `KiroIDE-<版本>-<64 位十六进制 machineId>`,
-        // 且**绝不能**是 aws-sdk 那套(刷新链路由 axios 发出,不是 SDK)。
+        // 且**绝不能**是 aws-sdk 那套。
         let reqs = server.received_requests().await.unwrap();
         let ua = reqs[0].headers["user-agent"].to_str().unwrap();
         assert!(ua.starts_with("KiroIDE-"), "UA 形态不对: {ua}");
@@ -242,11 +230,9 @@ mod tests {
         assert!(mid.chars().all(|c| c.is_ascii_hexdigit()), "{ua}");
     }
 
-    /// 声明了 `Accept-Encoding` 就必须真解得开。
+    /// Social 刷新声明了 `Accept-Encoding`,上游回 gzip 压缩的响应时必须能解开。
     ///
-    /// 这条不是形式主义:我们照真实客户端声明了 `gzip, compress, deflate, br`,上游据此
-    /// 压缩响应是完全合法的。若 reqwest 没开解压特性,拿到的就是一堆压缩字节,
-    /// **每一次刷新都会失败**——而刷新失败会被记成账号故障。
+    /// 只验证 gzip;deflate / br 没有对应用例,`compress` 不支持自动解压。
     #[tokio::test]
     async fn social_refresh_decodes_a_gzipped_response() {
         // {"accessToken":"AT2","expiresIn":3600} 的 gzip 字节(固定,便于确定性重放)
@@ -280,7 +266,7 @@ mod tests {
         assert_eq!(out.expires_at_unix, 1000 + 3600);
     }
 
-    /// 测试夹具:按被测凭据取伪装身份(生产同一入口)。
+    /// 测试夹具:按被测凭据取客户端身份(生产同一入口)。
     fn imp_for(c: &Credential) -> crate::kiro::provider::Impersonation {
         crate::kiro::provider::Impersonation::for_credential_global(c)
     }
@@ -631,10 +617,8 @@ mod tests {
 
     /// 刷新端点的 region 必须与数据面**同一个来源**。
     ///
-    /// 回归:这里曾经自己算过一份 region,回落时把 `cred.region` 原样拼进主机名。于是一枚
-    /// `region` 是空串/只剩空白、又没有 profileArn 的凭据,数据面照唯一入口回落 us-east-1
-    /// 正常收发,刷新却拼出 `https://oidc..amazonaws.com/token` —— 主机名少了一段,DNS 直接
-    /// 解不出来,该账号每次续期都失败并被记成账号故障。
+    /// 重点是 `region` 为空串/只剩空白、又没有 profileArn 的凭据:两边都要回落 us-east-1,
+    /// 不能拼出 `https://oidc..amazonaws.com/token` 这种少一段的主机名。
     #[test]
     fn refresh_endpoint_region_comes_from_the_single_source() {
         // 同一枚凭据,刷新端点与数据面端点的 region 段必须逐字相同。
@@ -655,7 +639,7 @@ mod tests {
         };
 
         for auth in [AuthMethod::Social, AuthMethod::Idc] {
-            // region 空/只剩空白且无 profileArn:唯一入口回落 us-east-1,自算那份回落空串。
+            // region 空/只剩空白且无 profileArn:回落 us-east-1。
             let mut c = cred(auth);
             c.profile_arn = None;
             c.region = "   ".into();

@@ -1,7 +1,7 @@
 /* kiro2api Admin UI v2 — sec-modeltest.js
    Renders the Model Test / Playground section (<section id="sec-modeltest">).
 
-   A chat-style playground modelled on gemini2api's playground:
+   A chat-style playground:
      • LEFT panel  — request config: API-key select, model select, endpoint,
                      stream toggle, prompt textarea, image attach, actions.
      • RIGHT panel — a scrolling CONVERSATION of user / assistant bubbles.
@@ -15,7 +15,7 @@
    On every Send we append the user turn, POST the FULL history to
    /v1/chat/completions (or the Anthropic-shaped equivalent to /v1/messages),
    then append the assistant reply — so context is preserved across turns.
-   "New conversation" (and Send with no history rebuilt) clears state.history.
+   "New conversation" clears state.history.
 
    ── IMAGE SUPPORT ──────────────────────────────────────────────────────────
    Attached images are read as base64 data URLs and included as OpenAI vision
@@ -30,10 +30,11 @@
    /v1/messages). Relay auth needs a valid API key as
    `Authorization: Bearer <key>`. We fetch existing keys from the ADMIN endpoint
    GET /api/admin/api-keys (full key in `key`) and offer them in a <select>;
-   the option VALUE is the full key. The admin key (localStorage
-   'kiro2api_admin_key') is only ever used to read the models catalog and the
-   api-keys list — never sent to /v1/*. The chosen relay key is only sent to
-   /v1/* — never to /api/admin/*.
+   the option VALUE is the full key. The master API key (GET
+   /api/admin/server-info), when configured, is offered first. The admin key
+   (localStorage 'kiro2api_admin_key') is only used for these /api/admin/* reads
+   — never sent to /v1/*. The chosen relay key is only sent to /v1/* — never to
+   /api/admin/*.
 
    Model list is pulled from GET /api/admin/models
    ({object:"list", data:[{id, display_name,...}]}) via K.api.
@@ -573,9 +574,7 @@
   // Anthropic: input_tokens/output_tokens). Missing fields show as “—”.
   function setMeta(latencyMs, usage, usedModel) {
     els.meta.hidden = false;
-    // Show the model the RESPONSE actually reports it was served by, so routing
-    // is transparent (dropdown selection vs. what really answered). Dynamic value
-    // via textContent — XSS-safe.
+    // Show the `model` field reported by the response. textContent — XSS-safe.
     els.usedModel.textContent = usedModel ? String(usedModel) : '—';
     els.latency.textContent = (latencyMs != null) ? fmtMs(latencyMs) : '—';
 
@@ -642,10 +641,8 @@
     els.prompt.disabled = on;
     els.imageBtn.disabled = on;
     els.newChatBtn.disabled = on;
-    // 只在"确实没有任何凭证"时才保持禁用。老写法只看 state.keys.length:只配了
-    // 主 API Key、一个密钥都没创建的实例(fillKeySelect 明确支持这种情况),
-    // 发完第一条消息后 setSending(false) 会把下拉框重新锁死,此后整场会话都
-    // 点不开、也看不出当前用的是哪把钥匙,只能去点 ↻ 重新加载才解锁。
+    // 只在"确实没有任何凭证"时才保持禁用。不能只看 state.keys.length:只配了主 API Key、
+    // 没创建密钥也是支持的用法(见 fillKeySelect),那样会在发送结束后把下拉框锁死。
     els.key.disabled = on || !hasAnyKey();
     els.model.disabled = on || !state.models.length;
   }
@@ -759,12 +756,11 @@
     }
   }
 
-  // If the very first request is aborted before any reply, drop the user turn
-  // we optimistically pushed so history stays consistent.
+  // Request aborted before any reply: the user turn stays in history on purpose.
   function rollbackUserTurn() {
     if (state.history.length && state.history[state.history.length - 1].role === 'user') {
-      // keep it — user still sees their message; do NOT pop so a retry keeps
-      // context. (No-op kept intentionally; see finishAbort for cursor cleanup.)
+      // no-op: the user still sees their message, so do NOT pop it.
+      // (See finishAbort for cursor cleanup.)
     }
   }
 
@@ -791,7 +787,7 @@
     appendMessage('assistant', text || '');
     state.history.push({ role: 'assistant', content: text || '' });
     // TOKEN STATS: read straight off response.usage.
-    // MODEL: response echoes the model that actually served the request.
+    // MODEL: the response's own `model` field.
     setMeta(latency, data && data.usage, data && data.model);
   }
 
@@ -833,7 +829,7 @@
     finalizeStream(typing, acc, usage, t0, usedModel);
   }
 
-  // Pull the served model id out of stream events. OpenAI chunks carry a
+  // Pull the `model` field out of stream events. OpenAI chunks carry a
   // top-level `model`; Anthropic reports it inside the message_start event.
   function extractModel(current, evt, isAnthropic) {
     if (current) return current;

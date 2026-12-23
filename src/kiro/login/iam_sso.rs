@@ -152,9 +152,9 @@ pub async fn complete(
         .await
         .map_err(|_| LoginError::Http)?;
     let t: TokenResp = read_upstream_json(resp).await?;
-    // 没有 refreshToken 的凭据永远刷不动:轮到它就换号重试,池里只有它时请求直接失败;
-    // 且空串会让按 refresh_token 去重失效,重复登录会堆出多条死账号。授权码此刻已被上游
-    // 消费,重试也换不回来,故按终态报错而不是落库。
+    // 没有 refreshToken 的凭据在 accessToken 过期后就无法续期;且空串会让按 refresh_token
+    // 去重失效,重复登录会堆出多条死账号。授权码此刻已被上游消费,重试也换不回来,
+    // 故按终态报错而不是落库。
     if t.refresh_token.trim().is_empty() {
         return Err(LoginError::Upstream(
             "upstream returned no refreshToken".to_string(),
@@ -162,7 +162,7 @@ pub async fn complete(
     }
     Ok(MintedCredential {
         provider: crate::kiro::credential::Provider::Idc,
-        // 官方客户端与参照实现均保存 accessToken。
+        // 保存 accessToken,响应同时带 idToken 时也不用后者。
         access_token: t.access_token,
         refresh_token: t.refresh_token,
         expires_in_secs: effective_expires_in(t.expires_in),
@@ -249,10 +249,8 @@ mod tests {
 
     /// IdC 授权码登录**实际发出去**的请求头必须带进程级配置的版本号。
     ///
-    /// 回归:登录流的伪装身份曾经取编译期默认值,而同一台 `oidc.{region}.amazonaws.com`
-    /// 上的令牌刷新取的是进程级真值 —— 同一个 clientId 注册时报一套版本、几分钟后刷新时
-    /// 报另一套。IdC 这条路自己拼头(`oidc_headers`),必须单独钉住,不能靠设备码那条路的
-    /// 用例代管。
+    /// 登录流与令牌刷新打的是同一台 `oidc.{region}.amazonaws.com`,两边必须报同一套版本。
+    /// IdC 这条路自己拼头(`oidc_headers`),必须单独钉住,不能靠设备码那条路的用例代管。
     #[tokio::test]
     async fn register_request_carries_the_process_level_versions() {
         let effective = crate::kiro::login::install_test_process_config();
@@ -345,7 +343,7 @@ mod tests {
         assert_eq!(cred.client_secret, "csec");
     }
 
-    /// 上游漏回 refreshToken 时必须报错,而不是铸出一条永远刷不动、且因空串去重失效
+    /// 上游漏回 refreshToken 时必须报错,而不是铸出一条无法续期、且因空串去重失效
     /// 会被重复堆积的死凭据。
     #[tokio::test]
     async fn complete_requires_refresh_token() {
@@ -374,8 +372,8 @@ mod tests {
         }
     }
 
-    /// `expiresIn` 缺失时 serde 默认得到 0——直接落库会让凭据一写盘就判过期,每个请求
-    /// 触发一次刷新。须回落到保守短有效期。
+    /// `expiresIn` 缺失时 serde 默认得到 0——直接落库等于凭据一写盘就已过期。
+    /// 须回落到保守短有效期。
     #[tokio::test]
     async fn complete_missing_expires_in_falls_back_to_short_ttl() {
         let server = MockServer::start().await;

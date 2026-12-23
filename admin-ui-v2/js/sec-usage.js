@@ -1,7 +1,6 @@
 /* kiro2api Admin UI v2 — sec-usage.js
-   Renders the Usage Stats section (<section id="sec-usage">), restyled to
-   faithfully match the reference usage-stats layout (summary stat cards +
-   chart panel with range controls + daily table + drill-down).
+   Renders the Usage Stats section (<section id="sec-usage">): summary stat cards +
+   chart panel with range controls + daily table + drill-down.
 
    Registers K.sections.usage = { init, onShow, onHide } and exposes
    window.renderUsageStats() for the app router / manual refresh.
@@ -13,10 +12,10 @@
      GET /api/admin/usage/daily/{date}/records?page&page_size -> per-day records (drill)
 
    The summary endpoint drives the top stat cards + chart for the selected
-   range (6小时/24小时/3天/7天/30天, matching the reference panel). The daily rollup
+   range (6小时/24小时/3天/7天/30天). The daily rollup
    still powers the daily-breakdown table + drill-down below.
 
-   Precision: totals are shown with the reference panel precision (cost & credits to 4
+   Precision: totals are shown with fixed precision (cost & credits to 4
    decimals; requests as grouped integers) — dynamic values are NOT over-rounded.
 
    The chart is a hand-rolled inline SVG (same-origin, no external lib),
@@ -41,7 +40,7 @@
   var els = {};
   var inited = false;
 
-  // The five ranges match the reference panel's selector, bound 1:1 to the backend's
+  // The five ranges are bound 1:1 to the backend's
   // `range` query param values.
   var RANGES = ['6h', '24h', '3d', '7d', '30d'];
   var RANGE_I18N = {
@@ -66,7 +65,7 @@
   // ---------------- helpers ----------------
   function t(key, vars) { return K.i18n ? K.i18n.t(key, vars) : key; }
   function fmtInt(n) { return (Math.round(Number(n) || 0)).toLocaleString(); }
-  // Cost/credits shown with the reference panel precision (4 decimals; not over-rounded).
+  // Cost/credits shown with 4 decimals (not over-rounded).
   function fmtCost(n) { return '$' + (Number(n) || 0).toFixed(4); }
   function fmtCredits(n) { return (Number(n) || 0).toFixed(4); }
   // errorRate / rotationSuccessRate arrive as [0,1] floats -> percent (1 decimal).
@@ -86,14 +85,14 @@
     return Number(row.totalRequests) || 0;
   }
 
-  // ---------------- static template (reference-style) ----------------
+  // ---------------- static template ----------------
   function template() {
     return '' +
       '<div class="section-header">' +
         '<h2 class="section-title" data-i18n="us.title">Usage Statistics</h2>' +
       '</div>' +
 
-      // ---- summary stat cards (reference layout .stats-grid / .stat-card) ----
+      // ---- summary stat cards (.stats-grid / .stat-card) ----
       '<div class="stats-grid usage-summary-grid" id="usSummary">' +
         statCard('usSumRequests', 'us.totalRequests', '📨', 'primary') +
         statCard('usSumCost', 'us.totalCost', '💵', 'warning') +
@@ -103,7 +102,7 @@
         statCard('usSumRotation', 'us.rotationSuccessRate', '🔄', 'success') +
       '</div>' +
 
-      // ---- chart panel (reference layout .usage-chart-panel) ----
+      // ---- chart panel (.usage-chart-panel) ----
       '<div class="usage-chart-panel">' +
         '<div class="chart-controls">' +
           '<div class="control-group">' +
@@ -140,7 +139,7 @@
         '</div>' +
       '</div>' +
 
-      // ---- daily breakdown table (reference-styled) ----
+      // ---- daily breakdown table ----
       '<div class="usage-table-panel">' +
         '<h3 class="usage-panel-title" data-i18n="us.dailyTable">Daily Breakdown</h3>' +
         '<div class="usage-table-wrap">' +
@@ -268,10 +267,8 @@
     renderChart();
   }
 
-  // 汇总请求失败时的卡片状态:**全部**回落 '—'。
-  // 老写法只有请求数/错误率/延迟回落 '—',费用和积分却印 fmtCost(0)/fmtCredits(0)
-  // ——「$0.0000 / 0.0000」和真实的"这段窗口没有花费"长得一模一样,统计接口挂掉
-  // 会被读成"没花钱"。没数据就要明说没数据,不能替后端编一个 0 出来。
+  // 汇总请求失败时的卡片状态:**全部**回落 '—'。费用和积分也不能印 0,否则和真实的
+  // "这段窗口没有花费"分不清。
   function renderSummaryError() {
     els.sumRequests.textContent = '—';
     els.sumCost.textContent = '—';
@@ -311,7 +308,7 @@
     if (els.fallbackNote) els.fallbackNote.hidden = !s.dailyFallbackApplied;
   }
 
-  // ---------------- chart (hand-rolled inline SVG, reference layout style) ----------------
+  // ---------------- chart (hand-rolled inline SVG) ----------------
   function setChartLoading() {
     els.chart.innerHTML =
       '<div class="chart-loading"><span class="stats-spinner"></span><span>' + escapeText(t('common.loading')) + '</span></div>';
@@ -320,7 +317,7 @@
     els.chart.innerHTML = '';
     els.chart.appendChild(emptyChart('us.noData'));
   }
-  // reference-style empty placeholder: big glyph + caption
+  // empty placeholder: big glyph + caption
   function emptyChart(msgKey) {
     var box = document.createElement('div');
     box.className = 'empty-chart';
@@ -339,7 +336,7 @@
     var rows = seriesArr();
     if (!rows.length) { setChartEmpty(); return; }
 
-    // viewBox geometry (responsive; scales to container width) — mirrors reference layout
+    // viewBox geometry (responsive; scales to container width)
     var W = 720, H = 320;
     var padL = 55, padR = 24, padT = 24, padB = 40;
     var plotW = W - padL - padR;
@@ -361,7 +358,7 @@
     svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
     svg.setAttribute('role', 'img');
 
-    // y gridlines + labels (4 steps), dashed like reference layout
+    // y gridlines + labels (4 steps), dashed
     var steps = 4;
     for (var g = 0; g <= steps; g++) {
       var yv = ceil * (g / steps);
@@ -380,7 +377,7 @@
       svg.appendChild(yl);
     }
 
-    // bars (reference layout uses primary fill, opacity 0.7, rx 2)
+    // bars (primary fill, opacity 0.7, rx 2)
     var labelEvery = Math.max(1, Math.ceil(n / 8));
 
     rows.forEach(function (r, i) {

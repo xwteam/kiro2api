@@ -8,8 +8,8 @@
 //! (前端读 `response.data.error` 作 toast 文案)。
 //!
 //! 输出一律 camelCase(与 user-ui `src/types/api.ts` 的 TS 接口逐字对齐);
-//! 内部 `DateTime<Utc>` → RFC3339(秒精度、Z 后缀);credits = cost / 0.72
-//! (与前端 detail 页、admin 面同规约)。
+//! 内部 `DateTime<Utc>` → RFC3339(秒精度、Z 后缀);credits 取用量记录里的真实值,
+//! 不由 cost 反算(与 admin 面同规约)。
 //!
 //! 本模块**只读**用量、**不写**任何状态(登录不下发 cookie/session,前端自持 key)。
 
