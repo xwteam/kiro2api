@@ -309,7 +309,7 @@ Precedence: **command-line flags > environment variables > `config.json` > built
 ```
 
 - `logCapacity`: size (in lines) of the live-log ring buffer. `> 0` enables log capture (replayed/streamed by the admin panel's Logs page); `0` disables it (log endpoints return `503`). Default `5000`.
-- `kiroVersion` / `systemVersion` / `nodeVersion`: spoofed UA version numbers injected from config.
+- `kiroVersion` / `systemVersion` / `nodeVersion`: client version numbers used for upstream requests, injected from config.
 
 ## Docker Compose Reference
 

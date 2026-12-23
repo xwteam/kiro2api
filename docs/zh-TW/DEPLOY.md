@@ -318,7 +318,7 @@ docker compose down && docker compose up -d
 ```
 
 - `logCapacity`：即時日誌環形緩衝條數，`> 0` 啟用日誌捕獲（管理面板日誌頁回放/SSE），`0` 關閉（日誌端點回傳 `503`）；預設 `5000`。
-- `kiroVersion`/`systemVersion`/`nodeVersion`：偽裝 UA 版本號，從配置注入。
+- `kiroVersion`/`systemVersion`/`nodeVersion`：請求上游時使用的用戶端版本號，從配置注入。
 
 ## Docker Compose 參考
 

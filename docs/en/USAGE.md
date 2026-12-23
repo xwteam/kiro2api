@@ -32,7 +32,7 @@ Manage your Kiro (CodeWhisperer) accounts:
 
 1. Click **Credentials** in the sidebar
 2. View all configured accounts with their status (health, weight, failure/throttle counts, balance)
-3. **Add Account**: Bring in accounts without touching `credentials.json` — interactive **Builder ID** (device code), **IAM Identity Center (SSO)** login, **social token** import, or **batch import**. Batch import accepts one bearer/SSO token per line, or a pasted credentials array / `{accounts}` object, and processes accounts **one by one with a live display**: a progress bar and a "processing account i/N" line, running **success / duplicate / failed** counts, and a per-account status list where each row updates in real time (pending → checking → verifying → verified with that account's usage / duplicate / failed-excluded). For each account it queries the balance once (a real upstream `getUsageLimits` call) to **verify it is alive** — a live account is kept, a dead one is automatically rolled back/deleted and filtered out. It also **dedupes by `refreshToken`**: an account already in the pool is skipped, so the same account is never imported twice (which would make two credentials race the same rotating token — mutual invalidation, wasted quota, upstream risk-control). Verified accounts are saved immediately, so interrupting mid-import keeps whatever already succeeded, and the dialog cannot be closed while importing
+3. **Add Account**: Bring in accounts without touching `credentials.json` — interactive **Builder ID** (device code), **IAM Identity Center (SSO)** login, **social token** import, or **batch import**. Batch import accepts one bearer/SSO token per line, or a pasted credentials array / `{accounts}` object, and processes accounts **one by one with a live display**: a progress bar and a "processing account i/N" line, running **success / duplicate / failed** counts, and a per-account status list where each row updates in real time (pending → checking → verifying → verified with that account's usage / duplicate / failed-excluded). For each account it queries the balance once (a real upstream `getUsageLimits` call) to **verify it is alive** — a live account is kept, a dead one is automatically rolled back/deleted and filtered out. It also **dedupes by `refreshToken`**: an account already in the pool is skipped, so the same account is never imported twice (which would make two credentials race the same rotating token — mutual invalidation and wasted quota). Verified accounts are saved immediately, so interrupting mid-import keeps whatever already succeeded, and the dialog cannot be closed while importing
 4. **Enable / Disable / Reset**: Toggle an account on/off or clear its cooldown state
 5. **Edit Priority / Weight**: Tune how the load balancer rotates the account
 6. **Check Balance**: Query the remaining credits for an account
@@ -224,7 +224,7 @@ Both are deterministic: the service does not blindly retry them and neither harm
 ## Third-Party Client Integration
 
 > [!NOTE]
-> Base URLs use the **standard bare prefixes**: OpenAI = `{host}/v1`, Anthropic = `{host}` (the SDK appends `/v1/messages`), Gemini = `{host}/v1beta`. Explicit vendor prefixes `/openai/v1`, `/claude/v1`, `/gemini/v1beta` also work.
+> Base URLs use the **standard bare prefixes**: OpenAI = `{host}/v1`, Anthropic = `{host}` (the SDK appends `/v1/messages`), Gemini = `{host}` with the API version set to `v1beta` (see the example below). Explicit vendor prefixes `/openai/v1`, `/claude/v1`, `/gemini/v1beta` also work.
 
 ### ChatGPT-Next-Web
 
@@ -307,7 +307,7 @@ from google import genai
 
 client = genai.Client(
     api_key="sk-your-api-key",
-    http_options={"base_url": "http://localhost:8080/v1beta"}
+    http_options={"base_url": "http://localhost:8080", "api_version": "v1beta"}
 )
 
 response = client.models.generate_content(

@@ -697,18 +697,17 @@ curl http://localhost:8080/api/admin/credentials \
 
 
 
-> **v0.21.0: IDE 새 주소 식별(기본값)**
+> **v0.21.0: IDE 새 주소 엔드포인트(기본값)**
 >
-> - 공식 Kiro IDE 1.4.x는 기본적으로 새 서비스 `runtime` / `management.{region}.kiro.dev`를 사용하며, 이전 `q.{region}.amazonaws.com`은 공식 IDE에서 「엔드포인트 재정의」 프리셋으로만 남습니다. 새 업스트림 식별 `ide-runtime`(공식 IDE 1.4.x와 동일)을 추가하고 기본값으로 지정했습니다. `upstreamEndpoint`는 세 값: `ide`(이전 q 호스트, 폴백 전용), `ide-runtime`(기본), `cli`(공식 CLI).
-> - IDE 새 주소: 대화 `POST runtime/generateAssistantResponse`(JSON, `x-amz-target` 없음, 본문 `origin`은 `AI_EDITOR`, `rootConversationId` 포함); 모델 목록 `GET management/List-Available-Models?origin=AI_EDITOR`(본문 없음, 최대 10페이지); 잔액 `GET management/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST`; 웹 검색 `POST runtime/mcp`(profileArn은 헤더 `x-amzn-kiro-profile-arn`). UA는 `aws-sdk-js/1.0.0 … api/kiroruntime#1.0.0 m/N KiroIDE-<버전>-<machineId>-KAS/<agent 버전> acp-client/kiro-ide`이며 `x-amzn-kiro-attempt: 1;max=3` 포함. API 키 계정은 `tokentype: API_KEY`, IdC 계정은 `tokentype: SSO_OIDC`, Social은 없음. 토큰 갱신은 그대로입니다.
-> - `upstreamEndpoint`를 명시하지 않은 설정은 업그레이드 후 `ide-runtime`을 사용합니다. 이전 q 호스트를 유지하려면 `"ide"`, 공식 CLI 식별에는 `"cli"`를 설정하세요.
+> - 업스트림의 이전 호스트 `q.{region}.amazonaws.com`이 중단되어 이제 새 서비스 `runtime` / `management.{region}.kiro.dev`를 사용합니다. `upstreamEndpoint`는 세 값: `ide`(이전 q 호스트, 폴백 전용), `ide-runtime`(기본), `cli`. 토큰 갱신은 그대로입니다.
+> - `upstreamEndpoint`를 명시하지 않은 설정은 업그레이드 후 `ide-runtime`을 사용합니다. 이전 q 호스트를 유지하려면 `"ide"`, CLI 엔드포인트를 쓰려면 `"cli"`를 설정하세요.
 >
 > **v0.20.0: 클라이언트 식별 정보**
 >
 > - 기존 IDE 클라이언트 버전이 업스트림에서 중단되어 업그레이드가 필수입니다. 기본값은 IDE `1.7.25`, Node `24.22.1`, 대화 SDK `1.0.44`입니다. `config.json`에 `"kiroVersion": "0.11.107"`을 명시했다면 수정하거나 삭제하세요.
 > - Social / Builder ID는 시작 시 기본 `profileArn`을 오프라인으로 채웁니다. 기업 IAM Identity Center에 없으면 `ListAvailableProfiles`로 조회해 1개면 사용, 여러 개면 경고 후 첫 번째 사용, 0개면 설정 오류를 반환합니다. 결과는 자격 증명에 저장되며 관리자가 직접 설정할 수 있습니다.
 > - 지원되지 않는 클라이언트 버전은 전역 오류입니다. 재시도·계정 전환·실패 기록 없이 프로토콜별 형식으로 400을 반환하고, error 로그에 기록하며 이번 실행의 최근 시각을 패널에 표시합니다. `profileArn`이 없거나 무효이거나 조회되지 않으면 해당 계정만의 문제로 보고 실패로 기록하지 않은 채 다음 계정으로 재시도하며, 모든 계정이 실패할 때만 400을 반환합니다. 「조회 결과 없음」은 10분, 조회 네트워크 실패는 30초 동안 재사용하고(계정을 수정하면 무효화), 조회 중 401/403이 오면 먼저 토큰을 강제 갱신한 뒤 한 번 더 조회합니다.
-> - 선택적 CLI 식별 엔드포인트의 기본값은 `ide`입니다. `cli`에서는 대화·웹 검색·모델 목록·잔액이 공식 CLI 3.10.2과 같은 방식으로 새 서비스를 사용합니다(잔액은 `management.{region}.kiro.dev`에 `POST /?origin=KIRO_CLI&isEmailRequired=false`, 본문에 `profileArn`). 요청 헤더에는 `x-amz-user-agent`와 `x-amzn-kiro-attempt`가 포함되며 토큰 갱신은 그대로입니다. 실제 계정으로 대화·모델 목록·잔액을 검증했습니다.
+> - 선택적 CLI 엔드포인트입니다. `upstreamEndpoint` 기본값은 `ide`이며, `cli`로 설정하면 대화·웹 검색·모델 목록·잔액이 새 서비스를 사용합니다. 토큰 갱신은 그대로입니다. 대화·모델 목록·잔액은 정상 동작을 확인했습니다.
 > - 관리 패널에서 공식 IDE / CLI 최신 버전 확인, 구버전 강조, 식별 설정 저장이 가능하며 재시작 후 적용됩니다. API는 실행 중인 값과 재시작 대기 중인 저장값(`saved`, `restartRequired`)을 함께 반환하고, 패널은 저장값을 편집해 바뀐 항목만 전송합니다. IDE 버전만 바꿔서는 서비스가 전환되지 않습니다.
 >
 > **v0.19.0: 스트리밍 재시도, 계정 상태와 사용량 기록**
@@ -740,7 +739,7 @@ curl http://localhost:8080/api/admin/credentials \
 >   모르는 클라이언트는 그냥 무시), Gemini는 `thought: true`인 part, Responses는 `reasoning` 출력 항목과
 >   `response.reasoning_summary_text.delta`. **켜기만 하고 분리하지 않으면 해롭습니다** —
 >   사고 내용이 본문에 섞이므로 둘은 반드시 함께 씁니다.
-> - **이 세 프로토콜에 세션 식별자가 붙습니다.** 다중 턴 대화가 상류에서 매번 새 세션으로 보이지 않습니다.
+> - **이 세 프로토콜에 세션 식별자가 붙습니다.**
 > - **Gemini 스트리밍에 SSE 킵얼라이브**: 상류 첫 바이트가 느릴 때 중간 프록시가 연결을 끊지 않습니다.
 > - **CORS 계층 추가**: 브라우저의 교차 출처 클라이언트가 프로토콜 엔드포인트를 직접 호출할 수 있습니다.
 > - **`KIRO_API_KEY` 환경 변수 추가**: Kiro API 키 하나만으로 서비스를 기동합니다(마운트 볼륨에 자격 증명
@@ -791,9 +790,8 @@ curl http://localhost:8080/api/admin/credentials \
 > 출구**를 사용합니다.
 > **v0.10.0부터, 사용 불가로 판정된 계정은 스스로 풀에 복귀하지 않습니다.** 이전에는 `banned`만
 > 그러했습니다: 한도 소진(402)은 30분, 명확한 무효화 신호가 없는 401/403이 두 번 연속되면 5분의
-> 쿨다운을 거쳐 모두 로테이션으로 돌아왔습니다. 그 결과 **이미 업스트림에서 정지된** 계정이
-> 5분마다 다시 사용되기를 멈추지 않았고, 한도를 소진한 계정은 하루 48번 반드시 실패하는 벽에
-> 부딪혔습니다. 이제 이 두 종류는 `banned`와 마찬가지로 사용이 중단됩니다.
+> 쿨다운을 거쳐 모두 로테이션으로 돌아와, 반드시 실패할 계정을 반복해서 재시도했습니다.
+> 이제 이 두 종류는 `banned`와 마찬가지로 사용이 중단됩니다.
 > `banned`와의 차이는 **지속성**입니다: 이쪽은 메모리 상태여서 재시작하거나 「초기화」하면
 > 복구되며, 업스트림의 일시적 권한 흔들림이 영구 손실이 되지 않습니다. `banned`는
 > `statusReason`으로 디스크에 저장됩니다. 429는 이 대상이 아닙니다 — 일시적 스로틀링으로
@@ -1301,7 +1299,7 @@ curl http://localhost:8080/api/admin/config/auth-keys \
 
 ### GET /api/admin/server-info
 
-`{masterApiKey,version,kiroVersion,rustVersion,…}` 및 런타임 지표(`serverTime`, `serverTimeUnix`, `os`, `memoryUsedBytes`, `memoryTotalBytes`, `cpuPercent`, `runMode`, `pid`, `uptimeSecs`) 반환. `version`은 kiro2api 버전, `kiroVersion`은 위장 상류 UA 버전.
+`{masterApiKey,version,kiroVersion,rustVersion,…}` 및 런타임 지표(`serverTime`, `serverTimeUnix`, `os`, `memoryUsedBytes`, `memoryTotalBytes`, `cpuPercent`, `runMode`, `pid`, `uptimeSecs`) 반환. `version`은 kiro2api 버전, `kiroVersion`은 현재 사용 중인 Kiro IDE 버전.
 
 `masterApiKey`는 설정된 `apiKey`의 **완전한 평문**(미설정 시 `null`)이며 여기서는 **마스킹되지 않습니다** — 패널이 브라우저에서 마스킹해 보여주고 "복사" 버튼은 실제 값을 사용합니다. 마스킹된 값이 필요하면 `GET /api/admin/config/auth-keys`를 사용하십시오.
 
@@ -1663,7 +1661,7 @@ curl http://localhost:8080/v1/ping
 | 422 | 요청 본문 역직렬화 실패 (기본 `Json` 추출기가 그대로 거부 — 필수 필드 누락이나 타입 불일치. 예: `POST /api/admin/credentials/batch-import`를 `{"data": …}` 래퍼 없이 호출. `Json`을 직접 쓰는 `/api/admin/*`, `POST /api/user/login`에서 발생합니다. 반면 프로토콜 4종의 **대화** 엔드포인트(`/v1/chat/completions`, `/v1/responses`, `/v1/messages`, `/v1beta/models/{m}:generateContent`)와 `POST /v1/messages/count_tokens`는 같은 상황을 각 프로토콜 형태의 `400` 본문으로 변환해 돌려줍니다) |
 | 429 | 업스트림 Kiro의 스로틀링(`ThrottlingException` 예외 프레임 또는 `throttlingError` / `ThrottlingException` 오류 이벤트를 변환한 결과). `MAX_RPM_PER_CREDENTIAL` 초과는 이 코드가 되지 않습니다 — 해당 계정이 선택 대상에서 빠져 다른 계정으로 넘어가고, 전부 빠졌을 때만 `503`입니다 |
 | 500 | 서버 오류 (내부 오류) |
-| 502 | 업스트림 Kiro 실패. **모든 업스트림 요청에 `Connection: close`를 붙이고 클라이언트는 연결을 재사용하지 않습니다.** 각 요청은 *서로 다른 계정*의 토큰을 싣고 user-agent의 machineId도 계정마다 달라, 연결을 재사용하면 하나의 TCP/TLS 위에 수십 개의 신원이 차례로 나타납니다 —— 실제 클라이언트로는 불가능하며 계정 공유의 가장 직접적인 증거입니다. 일시적 실패(네트워크/5xx/스로틀링)는 계정 전환 전 200ms→2s 지수 백오프+지터, 계정 수준 실패는 대기하지 않습니다 업스트림 연결은 **HTTP/1.1**로 고정됩니다(실제 클라이언트는 h2로 올리지 않으며, `Connection: close`는 1.1 헤더로 h2에서는 금지되어 고정하지 않으면 장식일 뿐입니다). TLS 백엔드는 기본값이 **native-tls(OpenSSL)**로, 실제 클라이언트의 ClientHello 지문에 맞춥니다 —— 이 지문은 HTTP 내용이 전송되기 **전에** 노출됩니다. |
+| 502 | 업스트림 Kiro 실패. 업스트림 연결은 재사용하지 않으며(`Connection: close`) 항상 HTTP/1.1을 사용합니다. TLS 백엔드 기본값은 native-tls입니다(`tlsBackend`로 전환 가능). 일시적 실패(네트워크/5xx/스로틀링)는 계정 전환 전에 200ms→2s 지수 백오프+지터를 적용하고, 계정 수준 실패는 대기 없이 다음 계정으로 전환합니다. |
 | 503 | 서비스 사용 불가 (사용 가능한 계정 없음 — 전체 쿨다운/비활성화/RPM 초과, 또는 `logCapacity=0`인데 로그 엔드포인트 호출) |
 
 ## 에러 응답 형식
@@ -1739,7 +1737,7 @@ from google import genai
 
 client = genai.Client(
     api_key="sk-당신의키",
-    http_options={"base_url": "http://localhost:8080/v1beta"}
+    http_options={"base_url": "http://localhost:8080", "api_version": "v1beta"}
 )
 
 response = client.models.generate_content(

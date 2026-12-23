@@ -674,18 +674,17 @@ curl http://localhost:8080/api/admin/credentials \
 
 
 
-> **v0.21.0: IDE new-endpoint identity (default)**
+> **v0.21.0: IDE new endpoint (default)**
 >
-> - The official Kiro IDE 1.4.x now defaults to the new `runtime` / `management.{region}.kiro.dev` services; the old `q.{region}.amazonaws.com` survives only as an endpoint-override preset in the official IDE. A new upstream identity `ide-runtime` (matching the official IDE 1.4.x) is added and made the default. `upstreamEndpoint` now takes three values: `ide` (old q host, fallback only), `ide-runtime` (default), `cli` (official CLI).
-> - IDE new endpoint: conversation `POST runtime/generateAssistantResponse` (JSON, no `x-amz-target`, body `origin` is `AI_EDITOR`, with `rootConversationId`); models `GET management/List-Available-Models?origin=AI_EDITOR` (no body, up to 10 pages); balance `GET management/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST`; web search `POST runtime/mcp` (profileArn in the `x-amzn-kiro-profile-arn` header). UA is `aws-sdk-js/1.0.0 … api/kiroruntime#1.0.0 m/N KiroIDE-<version>-<machineId>-KAS/<agent version> acp-client/kiro-ide` with `x-amzn-kiro-attempt: 1;max=3`; API-key accounts send `tokentype: API_KEY`, IdC accounts `tokentype: SSO_OIDC`, Social none. Token refresh is unchanged.
-> - A config without an explicit `upstreamEndpoint` uses `ide-runtime` after upgrade. Set `"ide"` to keep the old q host, or `"cli"` for the official CLI identity.
+> - The old upstream host `q.{region}.amazonaws.com` has been disabled, so requests now go to the new `runtime` / `management.{region}.kiro.dev` services. `upstreamEndpoint` takes three values: `ide` (old q host, fallback only), `ide-runtime` (default), `cli`. Token refresh is unchanged.
+> - A config without an explicit `upstreamEndpoint` uses `ide-runtime` after upgrade. Set `"ide"` to keep the old q host, or `"cli"` for the CLI endpoint.
 >
 > **v0.20.0: Client identity**
 >
 > - The old IDE client version is disabled upstream; upgrading is required. Defaults are IDE `1.7.25`, Node `24.22.1` and conversation SDK `1.0.44`. Change or remove an explicit `"kiroVersion": "0.11.107"` in `config.json` or requests remain rejected.
 > - Social and Builder ID receive the default `profileArn` offline at startup. Missing enterprise IAM Identity Center profiles are looked up with `ListAvailableProfiles`: use the sole result, warn and use the first of several, or report a configuration error for none. The result is persisted; administrators can set it manually.
 > - An unsupported client version is a global error: no retries, no account switching, no failure penalty; 400 is returned in the protocol-native error shape, logged at error level, and the panel shows the latest occurrence in this run. A missing, invalid or undiscoverable `profileArn` only concerns the current account: it is not penalized, the request moves on to the next account, and 400 is returned only when every account fails. A "no profile found" result is cached for 10 minutes and a failed lookup backs off for 30 seconds (both reset when the account is edited); a 401/403 during lookup forces a token refresh and one retry first.
-> - The optional CLI identity endpoint is off by default (`ide`). With `cli`, conversations, web search, model listings and balance follow official CLI 3.10.2 on the new services (balance is `POST /?origin=KIRO_CLI&isEmailRequired=false` on `management.{region}.kiro.dev` with `profileArn` in the body), and requests carry `x-amz-user-agent` and `x-amzn-kiro-attempt`. Token refresh is unchanged. Conversation, model listing and balance were verified with real accounts.
+> - An optional CLI endpoint: `upstreamEndpoint` defaults to `ide` and can be set to `cli`, in which case conversations, web search, model listings and balance use the new services. Token refresh is unchanged. Conversation, model listing and balance are verified working.
 > - The panel checks current official IDE / CLI versions, highlights outdated versions and saves identity settings for the next restart. The API returns both the running values and the saved values pending restart (`saved`, `restartRequired`); the panel edits the saved values and submits only changed fields. Changing only the IDE version does not switch services.
 >
 > **v0.19.0: streaming retries, account status and usage records**
@@ -718,8 +717,7 @@ curl http://localhost:8080/api/admin/credentials \
 >   `thought: true`; Responses emits a `reasoning` output item plus
 >   `response.reasoning_summary_text.delta`. **Enabling thinking without stripping it is harmful** —
 >   the reasoning text would otherwise land in the body, so the two sides go together.
-> - **Those three protocols now carry session identity**, so a multi-turn conversation is no longer
->   seen upstream as a series of brand-new sessions.
+> - **Those three protocols now carry session identity.**
 > - **SSE keep-alive for Gemini streaming**: intermediate proxies no longer drop the connection
 >   while upstream is slow to first byte.
 > - **A CORS layer** — browser-based cross-origin clients can now call the protocol endpoints.
@@ -811,9 +809,8 @@ curl http://localhost:8080/api/admin/credentials \
 > **Since v0.10.0, an account judged unusable never returns to the pool on its own.** Previously
 > only `banned` behaved that way: quota exhaustion (402) took a 30-minute cooldown and two
 > consecutive 401/403s without a clear invalidation signal took a 5-minute one, after which both
-> rejoined the rotation. The consequence was that an account **already suspended upstream** got
-> picked up and used again every five minutes, forever, and a quota-exhausted account hit a wall
-> it could not clear 48 times a day. Both now stop being used, like `banned`.
+> rejoined the rotation, so accounts that were certain to fail were retried over and over. Both now
+> stop being used, like `banned`.
 > The difference from `banned` is **persistence**: these are in-memory only, so a restart or a
 > reset revives them and one upstream permission blip never becomes a permanent loss, whereas
 > `banned` is persisted via `statusReason`. 429 is not in this group — it is now classified as
@@ -1344,7 +1341,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/models/refresh \
 
 `id` is echoed as the **string** from the path and `count` is how many models that account reported. An id that is not in the pool returns `404` `{"error": "account not found", "id": "…"}` (a disabled account is still refreshable — being disabled is not a `404`). An upstream failure returns `502` `{"success": false, "id": "…", "error": "<upstream message>"}`, where `error` carries the real reason (status code plus the upstream's own text) rather than a generic string.
 
-`POST /api/admin/credentials/models/refresh` refreshes the pool, but **not account by account**: it groups enabled accounts by subscription tier, refreshes one representative per known tier, then probes accounts of unknown tier until the union stops growing (3 consecutive no-growth successes), 12 successful probes are reached, or they run out. That is deliberate — a pool of hundreds would otherwise mean hundreds of upstream calls per click.
+`POST /api/admin/credentials/models/refresh` refreshes the pool, but **not account by account**: it groups enabled accounts by subscription tier, refreshes one representative per known tier, then probes accounts of unknown tier until the union stops growing (3 consecutive no-growth successes), 12 successful probes are reached, or they run out. That is deliberate — refreshing every account would otherwise mean one upstream call per account on each click.
 
 **Request:**
 ```bash
@@ -1393,7 +1390,7 @@ curl -X PUT http://localhost:8080/api/admin/config/auth-keys \
 
 ### GET /api/admin/server-info
 
-`{masterApiKey,version,kiroVersion,rustVersion,…}` plus runtime metrics (`serverTime`, `serverTimeUnix`, `os`, `memoryUsedBytes`, `memoryTotalBytes`, `cpuPercent`, `runMode`, `pid`, `uptimeSecs`). `version` is the kiro2api version, `kiroVersion` is the spoofed upstream UA version.
+`{masterApiKey,version,kiroVersion,rustVersion,…}` plus runtime metrics (`serverTime`, `serverTimeUnix`, `os`, `memoryUsedBytes`, `memoryTotalBytes`, `cpuPercent`, `runMode`, `pid`, `uptimeSecs`). `version` is the kiro2api version, `kiroVersion` is the Kiro IDE version in use.
 
 `masterApiKey` is the configured `apiKey` in **full plaintext** (`null` when unset) — it is **not** masked here; the panel masks it in the browser but its copy button needs the real value. Use `GET /api/admin/config/auth-keys` when you want the masked form.
 
@@ -1664,7 +1661,7 @@ The error body shape varies by protocol:
 | 402 | Payment Required | A store-managed key has reached its spending limit (`{"type":"error","error":{"type":"billing_error",…}}`) |
 | 404 | Not Found | Admin endpoints only: unknown account / API-KEY / login-session id |
 | 422 | Unprocessable Entity | Admin endpoints and `/api/user/login` only: the body does not deserialize into the expected shape (missing or wrongly typed required field). The body is axum's `text/plain` diagnostic, not any of the three JSON error shapes above. The relay endpoints (the four conversational ones plus `/v1/messages/count_tokens`) never answer `422` — they convert the same failure into a `400` carrying their protocol's error shape |
-| 502 | Bad Gateway | Upstream Kiro / CodeWhisperer failure. **Every upstream request carries `Connection: close` and the clients never reuse connections.** Each request bears a *different account's* token and a machineId that varies with it, so a reused connection would present dozens of identities in sequence on one TCP/TLS session — something a real client cannot do, and the most direct evidence of account sharing there is. Transient failures (network, 5xx, throttling) back off exponentially from 200ms to 2s with jitter before switching accounts; account-level failures do not back off, since another account can succeed immediately The upstream connection is pinned to **HTTP/1.1** (the real client does not upgrade to h2, and `Connection: close` is a 1.1 header that h2 forbids outright — without pinning it is merely decorative), and the TLS backend defaults to **native-tls (OpenSSL)** to match the real client's ClientHello fingerprint, which is exposed before any HTTP content is sent. |
+| 502 | Bad Gateway | Upstream Kiro / CodeWhisperer failure. Upstream connections are not reused (`Connection: close`) and always use HTTP/1.1; the TLS backend defaults to native-tls (switchable via `tlsBackend`). Transient failures (network, 5xx, throttling) back off exponentially from 200ms to 2s with jitter before switching accounts; account-level failures move straight to the next account without backoff. |
 | 503 | Service Unavailable | No account available (all in cooldown / disabled / over RPM); also the log endpoints when `logCapacity` is `0` |
 
 ### Common Error Causes

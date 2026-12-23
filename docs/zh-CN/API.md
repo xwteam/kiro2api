@@ -106,18 +106,17 @@ cat data/config.json | grep apiKey
 | 422 | 请求体反序列化失败（缺必填字段 / 类型不符），axum 默认拒收，`text/plain` 纯文本。出现在带 body 提取器的端点上：`/api/admin/*` 与 `POST /api/user/login`（四个协议对话端点与 `/v1/messages/count_tokens` 已自行接管拒收、改回各自形状的 `400`）（`/api/user/*` 的其余端点只收 query，参数类型不符是 `400` 而非 `422`） |
 
 
-> **v0.21.0: IDE 新地址身份(默认)**
+> **v0.21.0: IDE 新地址端点(默认)**
 >
-> - 官方 Kiro IDE 1.4.x 默认已改走新服务 `runtime` / `management.{region}.kiro.dev`,旧 `q.{region}.amazonaws.com` 在官方 IDE 里只剩「端点覆盖」预设。新增上游身份 `ide-runtime`(与官方 IDE 1.4.x 一致)并设为默认;`upstreamEndpoint` 现有三值:`ide`(旧 q 地址,仅兜底)、`ide-runtime`(默认)、`cli`(官方 CLI)。
-> - IDE 新地址:对话 `POST runtime/generateAssistantResponse`(JSON、不带 `x-amz-target`,请求体 `origin` 为 `AI_EDITOR`、带 `rootConversationId`);模型列表 `GET management/List-Available-Models?origin=AI_EDITOR`(无体,最多翻 10 页);余额 `GET management/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST`;联网搜索 `POST runtime/mcp`(profileArn 走头 `x-amzn-kiro-profile-arn`)。UA 为 `aws-sdk-js/1.0.0 … api/kiroruntime#1.0.0 m/N KiroIDE-<版本>-<机器码>-KAS/<agent 版本> acp-client/kiro-ide`,带 `x-amzn-kiro-attempt: 1;max=3`;API Key 账号带 `tokentype: API_KEY`、IdC 账号带 `tokentype: SSO_OIDC`、Social 不带。令牌刷新不变。
-> - 未显式设置 `upstreamEndpoint` 的配置升级后自动走 `ide-runtime`。要保留旧 q 地址设 `"ide"`,要用官方 CLI 身份设 `"cli"`。
+> - 上游旧地址 `q.{region}.amazonaws.com` 已停用,现在改走新服务 `runtime` / `management.{region}.kiro.dev`。`upstreamEndpoint` 现有三个取值:`ide`(旧 q 地址,仅作兜底)、`ide-runtime`(默认)、`cli`。令牌刷新不变。
+> - 未显式设置 `upstreamEndpoint` 的配置升级后自动走 `ide-runtime`。要保留旧 q 地址设 `"ide"`,要用 CLI 端点设 `"cli"`。
 >
 > **v0.20.0: 客户端身份**
 >
 > - 旧 IDE 客户端版本已被上游停用，必须升级；默认 IDE 为 `1.7.25`、Node 为 `24.22.1`、对话 SDK 为 `1.0.44`。若 `config.json` 显式设置 `"kiroVersion": "0.11.107"`，请修改或删除，否则仍被拒绝。
 > - Social / Builder ID 启动时离线补默认 `profileArn`；企业 IAM Identity Center 缺失时调用 `ListAvailableProfiles`，一个直接使用、多个取第一个并告警、零个报告配置错误；结果写回凭据。管理员可手动设置。
 > - 上游版本不受支持：全局错误，不重试、不换号、不计账号失败，直接以协议原生形状返回 400；记录 error 日志，面板显示本次运行最近一次时间。`profileArn` 缺失、无效或查不到：只关当前账号，不罚号、换下一个账号再试，全池都不行才返回 400；「查不到」的结论缓存 10 分钟、查询网络失败退避 30 秒，账号被修改即失效；查询遇到 401/403 先强制刷新令牌再查一次。
-> - 可选 CLI 身份端点，默认 `ide`；`cli` 时对话、联网搜索、模型列表和余额都按官方 CLI 3.10.2 的方式走新服务（余额为 `management.{region}.kiro.dev` 上的 `POST /?origin=KIRO_CLI&isEmailRequired=false`，请求体带 `profileArn`），请求头含 `x-amz-user-agent`、`x-amzn-kiro-attempt`；令牌刷新不变。真实账号已验证对话、模型列表和余额。
+> - 可选 CLI 端点，`upstreamEndpoint` 默认 `ide`，可设为 `cli`；设为 `cli` 时对话、联网搜索、模型列表和余额都走新服务，令牌刷新不变。对话、模型列表和余额已验证可用。
 > - 管理面板可查询官方最新 IDE / CLI 版本、显示落后状态并保存客户端身份；重启生效。接口同时返回运行中的值和已保存待重启的值（`saved`、`restartRequired`），面板编辑已保存的值、只提交改动的字段。仅更新 IDE 版本号不会切换服务。
 >
 > **v0.19.0:流式重试、账号状态与用量记录**
@@ -149,7 +148,7 @@ cat data/config.json | grep apiKey
 >   并列的独立字段,客户端不认得时按缺省忽略);Gemini 走 `parts[].thought: true` 的 part;
 >   Responses 走 `reasoning` 输出项与 `response.reasoning_summary_text.delta` 事件。
 >   **只开启而不切分是有害的** —— 思考内容会混进正文,所以两侧必须一起用。
-> - **这三个协议现在也带会话标识**,同一场多轮对话在上游不再被当成一场场全新会话。
+> - **这三个协议现在也带会话标识。**
 > - **Gemini 流式补上 SSE 保活**:上游首字节慢时,中间的反代不会再把连接掐掉。
 > - **新增 CORS 层**:浏览器里的跨源客户端现在可以直接调协议端点。
 > - **新增 `KIRO_API_KEY` 环境变量**:用一个 Kiro API Key 即可起服务,挂载卷里不必先准备
@@ -217,7 +216,7 @@ cat data/config.json | grep apiKey
 > 同一个账号的**数据面、令牌刷新、余额查询、模型清单、后台续期一律走同一个出口**。
 > 代理地址无法解析时会记 `error` 日志并退回直连(不静默吞掉)。
 | 429 | **只来自上游限流**，包括上游于 HTTP 200 事件流开局或中途下发 `ThrottlingException` 异常帧或 `throttlingError` / `ThrottlingException` 错误事件时映射。本地的 `MAX_RPM_PER_CREDENTIAL` **不会**产生 `429`：超过该上限只是让这个账号本轮选不中，全部账号都选不中才落到 `503`（见下行）。上游在 HTTP 层直接回的 `429` 也**不**原样透出——自 v0.10.0 起它被判为**瞬时限流**(退避后重试,不惩罚账号;此前被误判为配额耗尽并让账号吃长冷却),重试用尽后以 `502` 收尾。据自己设的 RPM 上限去监控 `429` 是等不到的 |
-| 502 | 上游 Kiro 失败（含跨账号重试用尽后的最后一个账号级错误）。**每个上游请求都带 `Connection: close`、且客户端不复用连接**:本中转每个请求携带**不同账号**的令牌,user-agent 里的 machineId 也随账号变化,复用连接会让同一条 TCP/TLS 上依次出现几十个不同身份 —— 真实客户端不可能如此,而这是账号共享最直接的证据。瞬态失败(网络抖动/5xx/限流)换账号前指数退避 200ms→2s + 抖动;账号级失败(令牌失效/额度耗尽)不退避,换个账号立刻可成上游连接锁 **HTTP/1.1**(真实客户端不主动升 h2;且 `Connection: close` 是 1.1 的头,h2 明确禁止它,不锁就只是摆设),TLS 后端默认 **native-tls(OpenSSL)** 以贴合真实客户端的 ClientHello 指纹 —— 该指纹在任何 HTTP 内容发出**之前**就暴露。 |
+| 502 | 上游 Kiro 失败（含跨账号重试用尽后的最后一个账号级错误）。上游连接不复用（`Connection: close`），固定使用 HTTP/1.1，TLS 后端默认 native-tls（可用 `tlsBackend` 切换）。瞬态失败（网络抖动/5xx/限流）换账号前指数退避 200ms→2s + 抖动；账号级失败（令牌失效/额度耗尽）不退避，直接换下一个账号。 |
 | 503 | 无可用账号（全部冷却 / 禁用 / **超本地 RPM 上限**），或日志端点未启用（`logCapacity=0`） |
 
 ## 模型名映射
@@ -838,9 +837,8 @@ curl http://localhost:8080/api/admin/credentials \
 > **`banned` 会真正把账号挡在池外**,其余原因只影响展示。冷却是计时器,到点自动回池;封禁是上游给的结论(原话为「账号已锁定,请联系客服验证身份」),不随时间解除。若只按计时器放行,冷却一过账号就重新入选、再失败、再冷却,循环烧真实请求,而 `available` 还把它算作可用——面板一边挂着「封禁」、计数一边说没事,两个数字互相矛盾。因此封禁账号不被选中、不计入 `available`、`healthStatus` 报 `unhealthy`。它不会自愈(永远等不到那次成功来清标签),**唯一出口是面板的「重置」**(`POST /api/admin/credentials/{id}/reset`,会一并清掉该结论)。其余原因仍在账号下次成功时自动清空。该结论随 `credentials.json` 落盘(`statusReason` 键)、重启后还原——只活在内存里的话,每次发版都会把它抹掉、账号悄悄回池。**strike 计数与冷却截止时刻仍不落盘**:那两个是计时器,重启从零开始无非早重试一次;结论不同,它决定账号能不能进池。
 
 > **v0.10.0 起,被判不可用的账号一律不再自行回池。** 此前只有 `banned` 是这样;额度耗尽(402)
-> 走 30 分钟冷却、连续两次无明确失效信号的 401/403 走 5 分钟冷却,到点都会自动回到轮转里。
-> 后果是一个**已被上游封停**的账号每 5 分钟被重新拿去打一次、永不停止,一个额度耗尽的账号
-> 每 30 分钟去撞一次必然失败的墙(一天 48 次)。现在这两类与 `banned` 一样停止使用。
+> 走 30 分钟冷却、连续两次无明确失效信号的 401/403 走 5 分钟冷却,到点都会自动回到轮转里,
+> 拿必然失败的账号反复重试。现在这两类与 `banned` 一样停止使用。
 > 与 `banned` 的区别在于**持久性**:它们只置内存态,重启或「重置」即复活,不把上游一次
 > 权限抖动变成永久损失;`banned` 则随 `statusReason` 落盘。
 > 429 不在此列——它已改判为瞬时限流(退避重试,不罚账号)。
@@ -1397,7 +1395,7 @@ curl http://localhost:8080/api/admin/server-info \
   -H "Authorization: Bearer sk-你的管理密钥"
 ```
 
-**响应**：`masterApiKey` 为所配置 `apiKey` 的**完整明文**（未配置则 `null`），此处**不脱敏**——前端在浏览器里自行脱敏显示、"复制"按钮取完整值；要脱敏形式请用 `GET /api/admin/config/auth-keys`。`version` 为 kiro2api 版本，`kiroVersion` 为伪装上游 UA 版本，`rustVersion` 为构建时 rustc 版本；其余为运行期指标（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）。
+**响应**：`masterApiKey` 为所配置 `apiKey` 的**完整明文**（未配置则 `null`），此处**不脱敏**——前端在浏览器里自行脱敏显示、"复制"按钮取完整值；要脱敏形式请用 `GET /api/admin/config/auth-keys`。`version` 为 kiro2api 版本，`kiroVersion` 为当前使用的 Kiro IDE 版本号，`rustVersion` 为构建时 rustc 版本；其余为运行期指标（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）。
 ```json
 {
   "masterApiKey": "sk-你的主密钥明文",
@@ -1614,7 +1612,7 @@ curl http://localhost:8080/v1/ping
 
 ## 请求示例
 
-> base URL 用**标准裸前缀**：OpenAI = `{host}/v1`，Anthropic = `{host}`（SDK 自动补 `/v1/messages`），Gemini = `{host}/v1beta`。也可用显式厂商前缀 `/openai/v1`、`/claude/v1`、`/gemini/v1beta`。
+> base URL 用**标准裸前缀**：OpenAI = `{host}/v1`，Anthropic = `{host}`（SDK 自动补 `/v1/messages`），Gemini = `{host}` 并把接口版本指定为 `v1beta`（见下方示例）。也可用显式厂商前缀 `/openai/v1`、`/claude/v1`、`/gemini/v1beta`。
 
 ### Python - OpenAI SDK
 
@@ -1668,7 +1666,7 @@ from google import genai
 
 client = genai.Client(
     api_key="sk-你的API密钥",
-    http_options={"base_url": "http://localhost:8080/v1beta"}
+    http_options={"base_url": "http://localhost:8080", "api_version": "v1beta"}
 )
 
 resp = client.models.generate_content(

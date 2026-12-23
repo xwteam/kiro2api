@@ -650,18 +650,17 @@ curl http://localhost:8080/api/admin/credentials \
 
 
 
-> **v0.21.0: IDE 新地址身分(預設)**
+> **v0.21.0: IDE 新地址端點(預設)**
 >
-> - 官方 Kiro IDE 1.4.x 預設已改走新服務 `runtime` / `management.{region}.kiro.dev`,舊 `q.{region}.amazonaws.com` 在官方 IDE 裡只剩「端點覆蓋」預設。新增上游身分 `ide-runtime`(與官方 IDE 1.4.x 一致)並設為預設;`upstreamEndpoint` 現有三值:`ide`(舊 q 地址,僅兜底)、`ide-runtime`(預設)、`cli`(官方 CLI)。
-> - IDE 新地址:對話 `POST runtime/generateAssistantResponse`(JSON、不帶 `x-amz-target`,請求本文 `origin` 為 `AI_EDITOR`、帶 `rootConversationId`);模型清單 `GET management/List-Available-Models?origin=AI_EDITOR`(無本文,最多翻 10 頁);餘額 `GET management/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST`;網路搜尋 `POST runtime/mcp`(profileArn 走標頭 `x-amzn-kiro-profile-arn`)。UA 為 `aws-sdk-js/1.0.0 … api/kiroruntime#1.0.0 m/N KiroIDE-<版本>-<機器碼>-KAS/<agent 版本> acp-client/kiro-ide`,帶 `x-amzn-kiro-attempt: 1;max=3`;API Key 帳號帶 `tokentype: API_KEY`、IdC 帳號帶 `tokentype: SSO_OIDC`、Social 不帶。令牌刷新不變。
-> - 未顯式設定 `upstreamEndpoint` 的設定升級後自動走 `ide-runtime`。要保留舊 q 地址設 `"ide"`,要用官方 CLI 身分設 `"cli"`。
+> - 上游舊地址 `q.{region}.amazonaws.com` 已停用,現在改走新服務 `runtime` / `management.{region}.kiro.dev`。`upstreamEndpoint` 現有三個取值:`ide`(舊 q 地址,僅作兜底)、`ide-runtime`(預設)、`cli`。令牌刷新不變。
+> - 未顯式設定 `upstreamEndpoint` 的設定升級後自動走 `ide-runtime`。要保留舊 q 地址設 `"ide"`,要用 CLI 端點設 `"cli"`。
 >
 > **v0.20.0: 用戶端身分**
 >
 > - 舊 IDE 用戶端版本已被上游停用，必須升級。預設 IDE 為 `1.7.25`、Node 為 `24.22.1`、對話 SDK 為 `1.0.44`；若 `config.json` 明確設定 `"kiroVersion": "0.11.107"`，請修改或刪除，否則仍被拒絕。
 > - Social / Builder ID 在啟動時離線補上預設 `profileArn`；企業 IAM Identity Center 缺失時呼叫 `ListAvailableProfiles`，一個直接使用、多個取第一個並告警、零個回報設定錯誤；結果寫回憑據，管理員也可手動設定。
 > - 上游版本不受支援：全域錯誤，不重試、不換帳號、不計帳號失敗，直接以協定原生格式回傳 400；記錄 error 日誌，面板顯示本次執行中最近一次的時間。`profileArn` 缺失、無效或查不到：只關乎目前帳號，不懲罰帳號、換下一個帳號再試，全池都不行才回傳 400；「查不到」的結論快取 10 分鐘、查詢網路失敗退避 30 秒，帳號被修改即失效；查詢遇到 401/403 先強制刷新令牌再查一次。
-> - 可選 CLI 身分端點，預設為 `ide`；`cli` 時對話、網路搜尋、模型清單和餘額都依官方 CLI 3.10.2 的方式走新服務（餘額為 `management.{region}.kiro.dev` 上的 `POST /?origin=KIRO_CLI&isEmailRequired=false`，請求本文帶 `profileArn`），請求標頭含 `x-amz-user-agent`、`x-amzn-kiro-attempt`；令牌刷新不變。已用真實帳號驗證對話、模型清單及餘額。
+> - 可選 CLI 端點，`upstreamEndpoint` 預設為 `ide`，可設為 `cli`；設為 `cli` 時對話、網路搜尋、模型清單和餘額都走新服務，令牌刷新不變。對話、模型清單和餘額已驗證可用。
 > - 管理面板可查詢官方最新 IDE / CLI 版本、凸顯落後版本並儲存身分設定，重啟後生效。介面同時回傳執行中的值和已儲存待重啟的值（`saved`、`restartRequired`），面板編輯已儲存的值、只送出改動過的欄位。只修改 IDE 版本號不會切換服務。
 >
 > **v0.19.0:串流重試、帳號狀態與用量記錄**
@@ -693,7 +692,7 @@ curl http://localhost:8080/api/admin/credentials \
 >   並列的獨立欄位,用戶端不認得時按預設忽略);Gemini 走 `parts[].thought: true` 的 part;
 >   Responses 走 `reasoning` 輸出項與 `response.reasoning_summary_text.delta` 事件。
 >   **只開啟而不切分是有害的** —— 思考內容會混進正文,所以兩側必須一起用。
-> - **這三個協定現在也帶工作階段識別**,同一場多輪對話在上游不再被當成一場場全新工作階段。
+> - **這三個協定現在也帶工作階段識別。**
 > - **Gemini 串流補上 SSE 保活**:上游首位元組慢時,中間的反代不會再把連線掐掉。
 > - **新增 CORS 層**:瀏覽器裡的跨來源用戶端現在可以直接呼叫協定端點。
 > - **新增 `KIRO_API_KEY` 環境變數**:用一個 Kiro API Key 即可起服務,掛載卷裡不必先準備
@@ -733,9 +732,8 @@ curl http://localhost:8080/api/admin/credentials \
 > 憑證級填 `"direct"` 表示該帳號顯式直連。支援 `http://` / `https://` / `socks5://`。
 > 同一帳號的**資料面、權杖重新整理、餘額查詢、模型清單、背景續期一律走同一個出口**。
 > **v0.10.0 起,被判不可用的帳號一律不再自行回池。** 此前只有 `banned` 是這樣;額度耗盡(402)
-> 走 30 分鐘冷卻、連續兩次無明確失效訊號的 401/403 走 5 分鐘冷卻,到點都會自動回到輪轉裡。
-> 後果是一個**已被上游封禁**的帳號每 5 分鐘被重新拿去打一次、永不停止,一個額度耗盡的帳號
-> 每 30 分鐘去撞一次必然失敗的牆(一天 48 次)。現在這兩類與 `banned` 一樣停止使用。
+> 走 30 分鐘冷卻、連續兩次無明確失效訊號的 401/403 走 5 分鐘冷卻,到點都會自動回到輪轉裡,
+> 拿必然失敗的帳號反覆重試。現在這兩類與 `banned` 一樣停止使用。
 > 與 `banned` 的差別在於**持久性**:它們只置記憶體態,重啟或「重設」即復活;`banned` 則隨
 > `statusReason` 落盤。429 不在此列——它已改判為瞬時限流(退避重試,不罰帳號)。
 
@@ -871,7 +869,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/models/refresh \
 |--------|------|--------|
 | 200 | 拉取成功 | `{"success":true,"id":"…","count":N}` |
 | 404 | 池中沒有這個 id | `{"error":"account not found","id":"…"}` |
-| 502 | 上游拉取失敗 | `{"success":false,"id":"…","error":"models upstream HTTP 403: …"}`。**每個上游請求都帶 `Connection: close`、且客戶端不複用連線**:本中轉每個請求攜帶**不同帳號**的令牌,user-agent 裡的 machineId 也隨帳號變化,複用連線會讓同一條 TCP/TLS 上依次出現數十個不同身分 —— 真實客戶端不可能如此。瞬態失敗換帳號前指數退避 200ms→2s + 抖動;帳號級失敗不退避上游連線鎖 **HTTP/1.1**(真實客戶端不主動升 h2;且 `Connection: close` 是 1.1 的標頭,h2 明確禁止它),TLS 後端預設 **native-tls(OpenSSL)** 以貼合真實客戶端的 ClientHello 指紋 —— 該指紋在任何 HTTP 內容發出**之前**就暴露。 |
+| 502 | 上游拉取失敗 | `{"success":false,"id":"…","error":"models upstream HTTP 403: …"}`。上游連線不複用（`Connection: close`），固定使用 HTTP/1.1，TLS 後端預設 native-tls（可用 `tlsBackend` 切換）。瞬態失敗換帳號前指數退避 200ms→2s + 抖動；帳號級失敗不退避，直接換下一個帳號。 |
 
 > **注意：** 本端點**不跳過已停用的帳號**——`disabled: true` 的帳號一樣會被實拉（只有下面的批次版本才會跳過停用帳號）。`502` 的 `error` 直接透出上游的狀態碼與短說明（如 `HTTP 403: Your User ID ... suspended`），便於面板顯示真因；同一條真因另會以 WARN 進日誌緩衝。回應**絕不含**任何 token。
 
@@ -879,7 +877,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/models/refresh \
 
 **按訂閱檔位**批次刷新模型快取。不是「刷全池」：不同檔位服務不同模型（KIRO FREE 約 9 個、KIRO PRO+ 約 18 個），但同一檔位的帳號結果相同，故每個**已快取到檔位**的帳號群只挑**一個代表**去實拉，並集自然涵蓋全檔位。
 
-檔位還沒快取的帳號（例如冷啟動時餘額快取尚空）走**有界發現**：每刷成功一個就看並集有沒有變大，連續 3 次不再增長、或累計成功達 12 個、或未知帳號試完即停——避免冷啟動把上千帳號串行打一遍。已停用的帳號全程跳過。
+檔位還沒快取的帳號（例如冷啟動時餘額快取尚空）走**有界發現**：每刷成功一個就看並集有沒有變大，連續 3 次不再增長、或累計成功達 12 個、或未知帳號試完即停——避免冷啟動把所有帳號串行打一遍。已停用的帳號全程跳過。
 
 **無請求體、無查詢參數。**
 
@@ -1152,7 +1150,7 @@ curl http://localhost:8080/api/admin/credits/global \
 - `GET /api/admin/models` —— 帶 `display_name` / `type` / `max_tokens` 的模型列表，**同樣是 snake_case**。內容是各帳號上游 `ListAvailableModels` 的**動態並集**（快取命中即用；並集為空時回落到 17 條的靜態目錄，並在背景惰性回填，回填是單飛 + 有界 + 60 秒冷卻的）。**與協議端點的 `/models` 同源但取捨不同**：協議側一律直接用那份 17 條靜態目錄（模型發現要穩定可預期，不隨快取冷熱變動、也不為一次 `/models` 去打上游），本端點則**優先**回上游並集——那才反映各帳號檔位的真實可用性，靜態目錄只是它的回落項。
 - `GET /api/admin/config/load-balancing` · `PUT …` —— 執行期讀取 / 切換負載平衡模式（`priority` / `balanced`），落盤 `config.json`。
 - `GET /api/admin/config/auth-keys` · `PUT …` —— 執行期讀取（去敏）/ 輪換 `apiKey` 與 `adminApiKey`；即時生效（無需重啟）。
-- `GET /api/admin/server-info` —— `{masterApiKey,version,kiroVersion,rustVersion,…}` 外加執行期指標（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）；`masterApiKey` 為所設定 `apiKey` 的**完整明文**（未設定則 `null`），此處**不去敏**——前端在瀏覽器自行去敏顯示、「複製」按鈕取完整值；要去敏形式請用 `GET /api/admin/config/auth-keys`。`version` 為 kiro2api 版本，`kiroVersion` 為偽裝上游 UA 版本。
+- `GET /api/admin/server-info` —— `{masterApiKey,version,kiroVersion,rustVersion,…}` 外加執行期指標（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）；`masterApiKey` 為所設定 `apiKey` 的**完整明文**（未設定則 `null`），此處**不去敏**——前端在瀏覽器自行去敏顯示、「複製」按鈕取完整值；要去敏形式請用 `GET /api/admin/config/auth-keys`。`version` 為 kiro2api 版本，`kiroVersion` 為目前使用的 Kiro IDE 版本號。
 
 ### 即時日誌
 

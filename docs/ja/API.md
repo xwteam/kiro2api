@@ -728,18 +728,17 @@ curl http://localhost:8080/api/admin/credentials \
 
 
 
-> **v0.21.0: IDE 新接続先の識別(既定)**
+> **v0.21.0: IDE 新接続先エンドポイント(既定)**
 >
-> - 公式 Kiro IDE 1.4.x は既定で新サービス `runtime` / `management.{region}.kiro.dev` を使用し、旧 `q.{region}.amazonaws.com` は公式 IDE では「エンドポイント上書き」のプリセットとしてのみ残ります。新しい上流識別 `ide-runtime`(公式 IDE 1.4.x と同じ)を追加し既定にしました。`upstreamEndpoint` は 3 値:`ide`(旧 q ホスト・予備のみ)、`ide-runtime`(既定)、`cli`(公式 CLI)。
-> - IDE 新接続先:対話 `POST runtime/generateAssistantResponse`(JSON、`x-amz-target` なし、本文 `origin` は `AI_EDITOR`、`rootConversationId` 付き);モデル一覧 `GET management/List-Available-Models?origin=AI_EDITOR`(本文なし、最大 10 ページ);残高 `GET management/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST`;Web 検索 `POST runtime/mcp`(profileArn はヘッダー `x-amzn-kiro-profile-arn`)。UA は `aws-sdk-js/1.0.0 … api/kiroruntime#1.0.0 m/N KiroIDE-<版>-<machineId>-KAS/<agent 版> acp-client/kiro-ide`、`x-amzn-kiro-attempt: 1;max=3` 付き。API キーは `tokentype: API_KEY`、IdC は `tokentype: SSO_OIDC`、Social はなし。トークン更新は従来どおり。
-> - `upstreamEndpoint` 未設定の設定は更新後 `ide-runtime` を使用します。旧 q ホストを保つには `"ide"`、公式 CLI 識別には `"cli"` を設定してください。
+> - 上流の旧ホスト `q.{region}.amazonaws.com` は停止済みのため、新サービス `runtime` / `management.{region}.kiro.dev` を使用します。`upstreamEndpoint` は 3 値:`ide`(旧 q ホスト・予備のみ)、`ide-runtime`(既定)、`cli`。トークン更新は従来どおりです。
+> - `upstreamEndpoint` 未設定の設定は更新後 `ide-runtime` を使用します。旧 q ホストを保つには `"ide"`、CLI エンドポイントを使うには `"cli"` を設定してください。
 >
 > **v0.20.0: クライアント識別情報**
 >
 > - 旧 IDE クライアントは上流で無効化され、更新が必須です。既定値は IDE `1.7.25`、Node `24.22.1`、対話 SDK `1.0.44`。`config.json` に `"kiroVersion": "0.11.107"` を明示している場合は変更または削除してください。
 > - Social / Builder ID は起動時に既定の `profileArn` をオフラインで補完します。企業 IAM Identity Center で欠けている場合は `ListAvailableProfiles` で検索し、1 件なら採用、複数なら警告して先頭を採用、0 件なら設定エラーとします。結果は認証情報に保存され、管理者が手動設定することもできます。
 > - クライアントのバージョン非対応は全体のエラーです。再試行・アカウント切替・失敗加算をせず、各プロトコルの形式で 400 を返し、error ログに記録して今回の実行中の直近時刻をパネルに表示します。`profileArn` の欠落・無効・見つからない場合は、そのアカウントだけの問題として失敗に数えず次のアカウントで再試行し、全アカウントで失敗したときだけ 400 を返します。「見つからない」結果は 10 分間、照会の通信失敗は 30 秒間再利用し（アカウントを変更すると無効化）、照会で 401/403 が返ったらまずトークンを強制更新して 1 回だけ再照会します。
-> - CLI 識別の端点は任意で既定は `ide`。`cli` では対話、Web 検索、モデル一覧、残高が公式 CLI 3.10.2 と同じく新サービスを使います（残高は `management.{region}.kiro.dev` への `POST /?origin=KIRO_CLI&isEmailRequired=false`、本文に `profileArn`）。リクエストヘッダーには `x-amz-user-agent` と `x-amzn-kiro-attempt` が付き、トークン更新は従来どおりです。実アカウントで対話・モデル一覧・残高を確認済みです。
+> - CLI エンドポイントは任意です。`upstreamEndpoint` の既定は `ide` で、`cli` に設定すると対話、Web 検索、モデル一覧、残高が新サービスを使います。トークン更新は従来どおりです。対話・モデル一覧・残高は動作確認済みです。
 > - 管理パネルで公式 IDE / CLI 最新版の確認、古い版の強調表示、識別情報の保存が可能です。再起動後に反映されます。API は実行中の値と再起動待ちの保存値（`saved`、`restartRequired`）の両方を返し、パネルは保存値を編集して変更した項目だけを送信します。IDE の版番号だけではサービスは切り替わりません。
 >
 > **v0.19.0:ストリーミングの再試行、アカウント状態と使用量記録**
@@ -772,8 +771,7 @@ curl http://localhost:8080/api/admin/credentials \
 >   フィールド。知らないクライアントは無視するだけ)、Gemini は `thought: true` の part、
 >   Responses は `reasoning` 出力項目と `response.reasoning_summary_text.delta`。
 >   **有効化だけして除去しないのは有害です** —— 思考が本文に混入するため、両者は必ず一組で。
-> - **この 3 プロトコルにセッション識別子が付きました**。多輪の対話が上流から見て毎回
->   新規セッションに見えることはなくなります。
+> - **この 3 プロトコルにセッション識別子が付きました。**
 > - **Gemini ストリームに SSE キープアライブ**:上流の初回バイトが遅いときに中間のリバース
 >   プロキシへ切断されなくなります。
 > - **CORS 層を追加**:ブラウザ上のクロスオリジンクライアントから各プロトコル端点を直接
@@ -828,8 +826,7 @@ curl http://localhost:8080/api/admin/credentials \
 > **v0.10.0 以降、使用不可と判定されたアカウントは自動的にはプールへ戻りません。** 以前は
 > `banned` のみがそうでした:枠の使い切り(402)は 30 分、明確な失効シグナルのない 401/403 が
 > 2 回続いた場合は 5 分のクールダウンを経て、いずれもローテーションへ復帰していました。
-> その結果、**すでに上流で停止された**アカウントが 5 分ごとに再び使われ続け、枠を使い切った
-> アカウントは 1 日 48 回、必ず失敗する壁に当たっていました。現在この 2 種類は `banned` と
+> そのため、必ず失敗するアカウントを繰り返し再試行していました。現在この 2 種類は `banned` と
 > 同様に使用を停止します。`banned` との違いは**永続性**です:こちらはメモリ上のみで、再起動
 > または「リセット」で復活します(上流の一時的な権限の揺らぎを恒久的な損失にしないため)。
 > `banned` は `statusReason` としてディスクに保存されます。
@@ -1374,7 +1371,7 @@ curl -X PUT http://localhost:8080/api/admin/config/auth-keys \
 }
 ```
 
-`masterApiKey` は設定済み `apiKey` の**完全な平文**（未設定なら `null`）で、ここでは**マスキングされません**——パネルがブラウザ側でマスクして表示し、コピーボタンは実値を使います。マスキング済みの値が必要なら `GET /api/admin/config/auth-keys` を使ってください。`version` は kiro2api のバージョン、`kiroVersion` は偽装した上流 UA のバージョン、`rustVersion` はビルド時の rustc バージョンです。ほかに実行時メトリクス（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）も含まれます。
+`masterApiKey` は設定済み `apiKey` の**完全な平文**（未設定なら `null`）で、ここでは**マスキングされません**——パネルがブラウザ側でマスクして表示し、コピーボタンは実値を使います。マスキング済みの値が必要なら `GET /api/admin/config/auth-keys` を使ってください。`version` は kiro2api のバージョン、`kiroVersion` は使用中の Kiro IDE バージョン、`rustVersion` はビルド時の rustc バージョンです。ほかに実行時メトリクス（`serverTime`、`serverTimeUnix`、`os`、`memoryUsedBytes`、`memoryTotalBytes`、`cpuPercent`、`runMode`、`pid`、`uptimeSecs`）も含まれます。
 
 ### GET /api/admin/check-update
 
@@ -1632,7 +1629,7 @@ API エラーは以下のコードで返されます。
 | 404 | 見つからない（パスが存在しない。または管理エンドポイントにプールへ存在しないアカウント / API-KEY / ログインセッションの id を渡した） | id とパスを確認 |
 | 422 | リクエストボディのデシリアライズ失敗（必須フィールドの欠落や型不一致）。4 プロトコルの対話エンドポイントと `/v1/messages/count_tokens` は自前で拒否を受け取り、それぞれの形状の `400` に変換するため、`422` は主に `/api/admin/*` と `/api/user/login` のように `Json` 抽出器を直接使うエンドポイントで発生します | ボディの形状を確認 |
 | 429 | 上流 Kiro のスロットリング（`ThrottlingException` の例外フレームまたは `throttlingError` / `ThrottlingException` のエラーイベントを変換）。`MAX_RPM_PER_CREDENTIAL` の超過はこのコードにはならず、他アカウントへローテーションされ、全滅した場合のみ `503` になります | しばらく待機 |
-| 502 | 上流エラー | 上流の Kiro が失敗。**すべての上流リクエストに `Connection: close` を付与し、クライアントは接続を再利用しません。** 各リクエストは**異なるアカウント**のトークンを運び、user-agent 内の machineId もアカウントごとに変わるため、接続を再利用すると一つの TCP/TLS 上に数十の異なる身元が順に現れます —— 実際のクライアントには不可能であり、アカウント共有の最も直接的な証拠です。一時的失敗(ネットワーク/5xx/スロットリング)はアカウント切替前に 200ms→2s の指数バックオフ+ジッタ、アカウント級の失敗は待機しません 上流接続は **HTTP/1.1** に固定します(実クライアントは h2 へ昇格せず、`Connection: close` は 1.1 のヘッダで h2 では禁止されているため、固定しなければ飾りにすぎません)。TLS バックエンドは既定で **native-tls(OpenSSL)** とし、実クライアントの ClientHello 指紋に合わせます —— この指紋は HTTP の内容が送られる**前**に露出します。 |
+| 502 | 上流エラー | 上流の Kiro が失敗。上流への接続は再利用せず（`Connection: close`）、常に HTTP/1.1 を使用します。TLS バックエンドの既定は native-tls です（`tlsBackend` で切り替え可能）。一時的な失敗（ネットワーク/5xx/スロットリング）はアカウント切替前に 200ms→2s の指数バックオフ+ジッタを入れ、アカウント級の失敗は待機せず次のアカウントへ切り替えます。 |
 | 503 | 利用不可 | 利用可能なアカウントがない（全てクールダウン中/無効化/RPM 超過）、またはログ機能無効 |
 
 **エラーレスポンス例:**
