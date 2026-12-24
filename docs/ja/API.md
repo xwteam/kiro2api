@@ -712,6 +712,8 @@ curl http://localhost:8080/api/admin/credentials \
       "hasProfileArn": true,
       "successCount": 150,
       "lastUsedAt": "2026-07-25T10:30:00Z",
+      "hasProxy": false,
+      "hasProxyPassword": false,
       "healthStatus": "healthy",
       "statusReason": "none",
       "throttleCount": 0
@@ -895,6 +897,22 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 追加・変更・一括インポートでは `provider`（`social`、`builder_id`、`idc`、`api_key`）と `profileArn` を任意で指定できます。一括インポートは内部の `credentials` が外側より優先され、未知の `provider` は無視されます。アカウント単位の `endpoint`（`ide` / `cli`）は認証情報ファイルのみで指定でき、全体設定より優先されます。これらの管理 API は受け付けません。一覧の `hasProfileArn` は有無のみを示します。
 
 既存のアカウント認証情報を更新します。
+
+**プロキシの変更**：`proxyUrl`、`proxyUsername`、`proxyPassword` はそれぞれ任意で、省略した項目は変更されません（v0.23.2 から有効。以前このエンドポイントは 3 項目とも無視していました）。
+
+- `proxyUrl` は `http://`、`https://`、`socks4://`、`socks4a://`、`socks5://`、`socks5h://` に対応します。`host:port` だけの場合は `http://` として扱い、URL に埋め込まれた `user:password@` は残りの 2 項目に分けて保存します。空文字列はアカウント単位のプロキシを解除してグローバル設定に戻し、`"direct"` はプロキシを使いません。どちらの場合もユーザー名とパスワードは消去されます。
+- `proxyUsername` の空文字列は認証なしを意味し、パスワードも消去されます。`proxyPassword` の空文字列はパスワードだけを消去します。
+- `"direct"` は `HTTPS_PROXY` などの環境変数で指定されたプロキシも使いません。SOCKS4 プロキシはユーザー名とパスワードに対応していないため、SOCKS4 の URL に変更すると保存済みのユーザー名とパスワードも消去されます。
+- 使用できない URL、または使えないユーザー名・パスワード（プロキシ URL がない、または SOCKS4）には `400` を返し、リクエスト全体を適用しません。`POST /api/admin/credentials` の検証も同じです。
+
+保存後の新しいリクエストからすぐに新しいプロキシを使い、処理中のリクエストには影響しません。`GET /api/admin/credentials` は `proxyUrl` と `proxyUsername`（アカウント単位で未設定なら省略）および `hasProxyPassword` を返します。パスワード自体は返しません。以前のバージョンで保存された URL が対応形式でない場合、`proxyUrl` は元の文字列ではなく `unrecognized` を返します。
+
+```bash
+curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-あなたの管理キー" \
+  -d '{"proxyUrl": "socks5://127.0.0.1:1080"}'
+```
 
 ### DELETE /api/admin/credentials/{id}
 
@@ -1363,7 +1381,7 @@ curl -X PUT http://localhost:8080/api/admin/config/auth-keys \
 ```json
 {
   "masterApiKey": "sk-マスターキーの平文",
-  "version": "0.23.1",
+  "version": "0.23.2",
   "kiroVersion": "1.7.25",
   "rustVersion": "1.90.0",
   "runMode": "Docker",
@@ -1594,7 +1612,7 @@ curl http://localhost:8080/health
 {
   "service": "kiro2api",
   "status": "ok",
-  "version": "0.23.1"
+  "version": "0.23.2"
 }
 ```
 

@@ -11,6 +11,7 @@
  *   ③c 账号页:离开再进来会开出并发的第二轮余额扇出(扇出必须严格串行);
  *   ④ 账号页:失败/限流日志的"详情"列显示成「—」;
  *   ⑤ 账号页:清空昵称提示"已保存",实际后端根本没改;
+ *   ⑤b 账号页:编辑框看不到账号当前的代理,也没法清除;
  *   ⑥ API 管理:编辑保存失败也弹"API 密钥已保存";
  *   ⑦ 仪表盘 / 使用统计:统计接口挂了却印出 0.0000、$0.0000 冒充真实零流量;
  *   ⑧ 模型测试:只有主 API Key 时,发完第一条消息密钥下拉框被锁死;
@@ -556,6 +557,105 @@ test('accounts: 清空昵称不能谎报"已保存"(后端把空串当作不修�
   const msgs = api._stats.toasts.map((x) => x.msg);
   assert.ok(msgs.indexOf('edit.cannotClear') >= 0, '应当明确告诉用户昵称无法清空');
   assert.ok(msgs.indexOf('acc.saved') < 0, '什么都没改却弹了"已保存"');
+});
+
+// 打开第一行账号的编辑框,返回代理相关的输入框和保存按钮。
+async function openEdit(dom) {
+  const btn = () => dom.document.querySelectorAll('.account-row [data-i18n-title="common.edit"]')[0];
+  assert.ok(await waitFor(() => !!btn()), '账号行应当已经渲染');
+  fire(btn(), 'click');
+  const input = (id) => dom.document.getElementById(id);
+  return {
+    url: input('accProxyUrl'), user: input('accProxyUser'), pass: input('accProxyPass'),
+    save: dom.document.querySelectorAll('.modal-footer button').filter((b) => b.textContent === 'common.save')[0]
+  };
+}
+function proxyHandler(onPut, username = 'u1') {
+  const base = accountsHandler();
+  return (p, method, body) => {
+    if (p === '/credentials') {
+      return { credentials: [{
+        id: 1, nickname: 'acct-1', email: 'a@x.com', disabled: false,
+        hasProxy: true, proxyUrl: 'http://p.example:8080', proxyUsername: username, hasProxyPassword: true
+      }] };
+    }
+    if (method === 'PUT' && onPut) return onPut();
+    return base(p, method, body);
+  };
+}
+
+test('accounts: 编辑框回填当前代理,密码只提示已配置;没改就不提交', async () => {
+  const { api, dom, sections } = bootAccounts(proxyHandler());
+  sections.accounts.onShow();
+  const f = await openEdit(dom);
+  assert.equal(f.url.value, 'http://p.example:8080');
+  assert.equal(f.user.value, 'u1');
+  assert.equal(f.pass.value || '', '');
+  assert.equal(f.pass.getAttribute('placeholder'), 'edit.profileArnConfigured');
+  // 浏览器自动填充会把后台登录密码塞进来,跟着一起存下。
+  assert.equal(f.pass.getAttribute('autocomplete'), 'new-password');
+  fire(f.save, 'click');
+  await settle(10);
+  assert.deepEqual(api._stats.puts, []);
+});
+
+test('accounts: 旧用户名带首尾空格时,只改昵称不能把用户名一起提交', async () => {
+  const { api, dom, sections } = bootAccounts(proxyHandler(null, ' u1 '));
+  sections.accounts.onShow();
+  const f = await openEdit(dom);
+  dom.document.getElementById('accNick').value = 'renamed';
+  fire(f.save, 'click');
+  assert.ok(await waitFor(() => api._stats.puts.length > 0));
+  assert.deepEqual(api._stats.puts[0].body, { nickname: 'renamed' });
+});
+
+for (const [name, edit, body] of [
+  ['只改地址', (f) => { f.url.value = 'socks5://n.example:1080'; }, { proxyUrl: 'socks5://n.example:1080' }],
+  ['清空地址', (f) => { f.url.value = ''; }, { proxyUrl: '' }],
+  ['清空用户名', (f) => { f.user.value = ''; }, { proxyUsername: '' }],
+  ['只改密码', (f) => { f.pass.value = 'pw2'; }, { proxyPassword: 'pw2' }]
+]) {
+  test('accounts: 编辑代理时只提交改动的部分 —— ' + name, async () => {
+    const { api, dom, sections } = bootAccounts(proxyHandler());
+    sections.accounts.onShow();
+    const f = await openEdit(dom);
+    edit(f);
+    fire(f.save, 'click');
+    assert.ok(await waitFor(() => api._stats.puts.length > 0), '改了代理却没有提交');
+    assert.deepEqual(api._stats.puts[0], { path: '/credentials/1', body });
+  });
+}
+
+test('i18n: 代理相关文案五种语言齐全', () => {
+  const win = {};
+  new Function('window', readFileSync(path.join(JS_DIR, 'i18n-dict.js'), 'utf8'))(win);
+  for (const key of ['edit.onlyChanged', 'edit.proxyHint', 'edit.profileArnConfigured', 'accForm.proxyUrlInvalid',
+    'accForm.proxyNeedsUrl', 'accForm.proxyNeedsUser', 'accForm.proxySocks4NoAuth']) {
+    for (const lang of ['zh-CN', 'zh-TW', 'en', 'ja', 'ko']) {
+      assert.ok(win.I18N[key] && win.I18N[key][lang], key + ' 缺 ' + lang);
+    }
+  }
+});
+
+test('accounts: 代理被后端拒绝时显示本地化原因,且与后端常量对得上', async () => {
+  const rust = readFileSync(path.join(JS_DIR, '../../src/kiro/credential.rs'), 'utf8');
+  for (const [name, key] of [
+    ['PROXY_URL_HINT', 'accForm.proxyUrlInvalid'],
+    ['PROXY_NEEDS_URL', 'accForm.proxyNeedsUrl'],
+    ['PROXY_NEEDS_USERNAME', 'accForm.proxyNeedsUser'],
+    ['PROXY_SOCKS4_NO_AUTH', 'accForm.proxySocks4NoAuth']
+  ]) {
+    const m = new RegExp('pub const ' + name + String.raw`: &str =\s*("(?:[^"\\]|\\.)*")`).exec(rust);
+    assert.ok(m, 'credential.rs 里找不到 ' + name);
+    const { api, dom, sections } = bootAccounts(proxyHandler(() => { throw apiError(400, JSON.parse(m[1])); }));
+    sections.accounts.onShow();
+    const f = await openEdit(dom);
+    f.url.value = 'x';
+    fire(f.save, 'click');
+    assert.ok(await waitFor(() => api._stats.toasts.length > 0));
+    assert.equal(api._stats.toasts[0].msg, key);
+    assert.ok(!f.save.disabled, '被拒后应当能改了再存');
+  }
 });
 
 // -------------------------------------------------------------- API 管理 ----

@@ -82,6 +82,13 @@ pub struct CredentialStatusItem {
     pub success_count: u64,
     pub last_used_at: Option<String>,
     pub has_proxy: bool,
+    /// 账号级代理地址(不含内嵌的用户名密码);没单独设置时不返回。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_username: Option<String>,
+    /// 是否设了代理密码。密码本身绝不返回。
+    pub has_proxy_password: bool,
     pub health_status: &'static str,
     /// 最近一次失败的具体原因:`none` / `banned` / `quota` / `token_expired` / `throttled` /
     /// `refresh_denied`。`healthStatus` 答"能不能用",本字段答"为什么不能用"
@@ -121,6 +128,9 @@ fn account_to_item(a: &AccountStat, throttles: u64) -> CredentialStatusItem {
         success_count: a.successes,
         last_used_at: unix_to_rfc3339(a.last_used_unix),
         has_proxy: a.has_proxy,
+        proxy_url: a.proxy_url.clone(),
+        proxy_username: a.proxy_username.clone(),
+        has_proxy_password: a.has_proxy_password,
         health_status: health_status(a),
         status_reason: a.status_reason,
         throttle_count: throttles,
@@ -2697,7 +2707,7 @@ pub async fn rpm_snapshot(State(state): State<MessagesState>) -> Json<RpmSnapsho
 
 // ============ Phase 3 凭据 CRUD + 活池变更 + 持久化 ============
 
-use crate::kiro::credential::{AuthMethod, Credential};
+use crate::kiro::credential::{AuthMethod, Credential, ProxySettings};
 use crate::kiro::pool::CredentialUpdate;
 
 /// `POST /api/admin/credentials` 请求体,对齐前端 `AddCredentialRequest`(camelCase)。
@@ -2758,7 +2768,8 @@ pub struct AddCredentialResponse {
 }
 
 /// `PUT /api/admin/credentials/{id}` 请求体,对齐前端 `UpdateCredentialRequest`。
-/// 字段缺省=不改;proxy* 字段只接收、不写入,本端点改不了代理。
+/// 字段缺省=不改。proxy* 三项的空串表示清除,规则见 `ProxySettings::patched`;
+/// 其余字段的空串同样视为不改。
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateCredentialRequest {
@@ -2928,6 +2939,17 @@ pub async fn add_credential(
         Err(msg) => return bad_request(msg),
     };
 
+    // 代理同样走写入闸:地址用不了就当场回 400。收下的话会退回全局代理或直连出去,
+    // 而界面显示保存成功。
+    let proxy = match ProxySettings::default().patched(
+        req.proxy_url,
+        req.proxy_username,
+        req.proxy_password,
+    ) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(msg) => return bad_request(msg),
+    };
+
     // region:优先 apiRegion(数据面),回落 authRegion,再回落 us-east-1。
     let region = req
         .api_region
@@ -2969,10 +2991,9 @@ pub async fn add_credential(
         label: None,
         disabled: false,
         status_reason: None,
-        // 代理三件套随凭据落库,不能丢:丢了会按全局代理或直连出去,而界面显示保存成功。
-        proxy_url: req.proxy_url.filter(|s| !s.is_empty()),
-        proxy_username: req.proxy_username.filter(|s| !s.is_empty()),
-        proxy_password: req.proxy_password.filter(|s| !s.is_empty()),
+        proxy_url: proxy.url,
+        proxy_username: proxy.username,
+        proxy_password: proxy.password,
     };
 
     match add_credential_to_pool_and_persist(&state, cred).await {
@@ -3015,7 +3036,7 @@ pub async fn update_credential(
         Err(msg) => return bad_request(msg),
     };
 
-    let upd = CredentialUpdate {
+    let mut upd = CredentialUpdate {
         refresh_token: req.refresh_token.filter(|s| !s.is_empty()),
         auth,
         provider: req.provider,
@@ -3027,14 +3048,24 @@ pub async fn update_credential(
         machine_id,
         weight: req.weight,
         region,
+        proxy: None,
     };
 
-    let found = {
+    {
         let mut pool = state.pool.lock().await;
-        pool.update_credential(&id, upd)
-    };
-    if !found {
-        return not_found(&id);
+        // 代理三项互相依赖,只给了其中一项时要叠加在当前设置上,故读和写在同一次持锁内完成。
+        let Some(current) = pool.credential(&id) else {
+            return not_found(&id);
+        };
+        upd.proxy = match current.proxy_settings().patched(
+            req.proxy_url,
+            req.proxy_username,
+            req.proxy_password,
+        ) {
+            Ok(v) => v,
+            Err(msg) => return bad_request(msg),
+        };
+        pool.update_credential(&id, upd);
     }
     // #13:经共享 persist_lock 重新快照 + 原子落盘(与刷新/其它 admin 写盘序列化)。
     if let Err(e) = persist_pool_credentials(&state).await {
@@ -7326,5 +7357,524 @@ mod tests {
             crate::kiro::machine_id::derive("rt-import-mid"),
             "该按凭据自己派生一个稳定的"
         );
+    }
+
+    // ============ 编辑账号代理 ============
+
+    fn on_disk_proxy(path: &str, id: &str) -> (Option<String>, Option<String>, Option<String>) {
+        let saved = crate::kiro::credential::load(path).expect("凭据文件应可读");
+        let c = saved.into_iter().find(|c| c.id == id).expect("账号应在");
+        (c.proxy_url, c.proxy_username, c.proxy_password)
+    }
+
+    fn some(s: &str) -> Option<String> {
+        Some(s.to_string())
+    }
+
+    /// 回归:更新端点曾收下代理字段又丢弃,却回「成功」。改完必须真的落盘,活池里也要立即生效。
+    #[tokio::test]
+    async fn update_credential_saves_the_proxy() {
+        let cfg = cfg_with_temp_creds();
+        let path = cfg.credentials_path.clone();
+        let state = state_with(vec![cred("7")], cfg);
+        let pool = state.pool.clone();
+        let app = admin_api_router(state);
+        let (status, _) = put(
+            &app,
+            "/api/admin/credentials/7",
+            r#"{"proxyUrl":"socks5://p.example:1080","proxyUsername":"u","proxyPassword":"pw"}"#,
+        )
+        .await;
+        assert_eq!(status, HttpStatusCode::OK);
+        let want = (some("socks5://p.example:1080"), some("u"), some("pw"));
+        assert_eq!(
+            on_disk_proxy(&path, "7"),
+            want,
+            "回了成功就必须真的存下代理"
+        );
+        assert_eq!(
+            pool.lock().await.snapshot_credentials()[0].effective_proxy(None),
+            Some(("socks5://p.example:1080".into(), some("u"), some("pw"))),
+            "活池里也要立即换成新代理"
+        );
+    }
+
+    /// 只改其中一项时其余不动;不提代理的更新完全不碰代理。
+    #[tokio::test]
+    async fn update_credential_changes_only_the_proxy_parts_given() {
+        let cfg = cfg_with_temp_creds();
+        let path = cfg.credentials_path.clone();
+        let mut c = cred("7");
+        c.proxy_url = some("http://old.example:8080");
+        c.proxy_username = some("u");
+        c.proxy_password = some("pw");
+        let app = admin_api_router(state_with(vec![c], cfg));
+        let uri = "/api/admin/credentials/7";
+
+        let (st, _) = put(&app, uri, r#"{"nickname":"n"}"#).await;
+        assert_eq!(st, HttpStatusCode::OK);
+        assert_eq!(
+            on_disk_proxy(&path, "7"),
+            (some("http://old.example:8080"), some("u"), some("pw"))
+        );
+
+        let (st, _) = put(&app, uri, r#"{"proxyUrl":"http://new.example:8080"}"#).await;
+        assert_eq!(st, HttpStatusCode::OK);
+        assert_eq!(
+            on_disk_proxy(&path, "7"),
+            (some("http://new.example:8080"), some("u"), some("pw"))
+        );
+
+        let (st, _) = put(&app, uri, r#"{"proxyPassword":""}"#).await;
+        assert_eq!(st, HttpStatusCode::OK);
+        assert_eq!(
+            on_disk_proxy(&path, "7"),
+            (some("http://new.example:8080"), some("u"), None)
+        );
+
+        let (st, _) = put(&app, uri, r#"{"proxyPassword":"pw2"}"#).await;
+        assert_eq!(st, HttpStatusCode::OK);
+        assert_eq!(
+            on_disk_proxy(&path, "7"),
+            (some("http://new.example:8080"), some("u"), some("pw2"))
+        );
+
+        // 清空用户名 = 这个代理不需要认证,密码一并清掉。
+        let (st, _) = put(&app, uri, r#"{"proxyUsername":""}"#).await;
+        assert_eq!(st, HttpStatusCode::OK);
+        assert_eq!(
+            on_disk_proxy(&path, "7"),
+            (some("http://new.example:8080"), None, None)
+        );
+    }
+
+    /// 清空地址 = 退回全局代理;`direct` = 这个账号不走代理。两种都不留旧的用户名和密码。
+    #[tokio::test]
+    async fn update_credential_can_clear_the_proxy_or_force_direct() {
+        for (body, want_url, want_effective) in [
+            (r#"{"proxyUrl":""}"#, None, some("http://global:1")),
+            (r#"{"proxyUrl":"  Direct "}"#, some("direct"), None),
+        ] {
+            let cfg = cfg_with_temp_creds();
+            let path = cfg.credentials_path.clone();
+            let mut c = cred("7");
+            c.proxy_url = some("http://old.example:8080");
+            c.proxy_username = some("u");
+            c.proxy_password = some("pw");
+            let state = state_with(vec![c], cfg);
+            let pool = state.pool.clone();
+            let app = admin_api_router(state);
+            let (st, _) = put(&app, "/api/admin/credentials/7", body).await;
+            assert_eq!(st, HttpStatusCode::OK, "{body}");
+            assert_eq!(on_disk_proxy(&path, "7"), (want_url, None, None), "{body}");
+            let got = pool.lock().await.snapshot_credentials()[0]
+                .effective_proxy(Some("http://global:1"))
+                .map(|p| p.0);
+            assert_eq!(got, want_effective, "{body}");
+        }
+    }
+
+    /// 不会生效的代理必须当场拒绝:收下的话界面显示保存成功,流量却按直连或全局代理出去。
+    /// 被拒的请求整条不生效,一起提交的其他字段也不能改。
+    #[tokio::test]
+    async fn unusable_proxy_is_rejected_on_update_and_add() {
+        let bad = [
+            r#""proxyUrl":"ftp://p.example:21""#,
+            r#""proxyUrl":"1.2.3.4:8080:user:pw""#,
+            r#""proxyUrl":"http://p.example:99999""#,
+            r#""proxyUrl":"http://p.example:8080/path""#,
+            r#""proxyUrl":"http://p.example:8080/path@other.example:3128""#,
+            r#""proxyUrl":"http://p.example:0""#,
+            r#""proxyUrl":"http://p.example:8080/x/..""#,
+            r#""proxyUrl":"https:/p.example:8080""#,
+            r#""proxyUrl":"http://""#,
+            r#""proxyUsername":"u","proxyPassword":"pw""#,
+            r#""proxyUrl":"direct","proxyUsername":"u""#,
+            r#""proxyUrl":"","proxyPassword":"pw""#,
+            r#""proxyUrl":"http://p.example:8080","proxyPassword":"pw""#,
+            r#""proxyUrl":"socks4://p.example:1080","proxyUsername":"u""#,
+            r#""proxyUrl":"SOCKS4A://u:pw@p.example:1080""#,
+        ];
+        for fields in bad {
+            let cfg = cfg_with_temp_creds();
+            let path = cfg.credentials_path.clone();
+            let state = state_with(vec![cred("7")], cfg);
+            let pool = state.pool.clone();
+            let app = admin_api_router(state);
+            let (st, v) = put(
+                &app,
+                "/api/admin/credentials/7",
+                &format!(r#"{{"nickname":"changed",{fields}}}"#),
+            )
+            .await;
+            assert_eq!(st, HttpStatusCode::BAD_REQUEST, "更新应拒绝 {fields}:{v}");
+            let c = pool.lock().await.snapshot_credentials().remove(0);
+            assert_eq!((c.nickname, c.proxy_url), (None, None), "{fields}");
+
+            let (st, v) = send(
+                &app,
+                Method::POST,
+                "/api/admin/credentials",
+                Some(&format!(r#"{{"refreshToken":"rt-new",{fields}}}"#)),
+            )
+            .await;
+            assert_eq!(st, HttpStatusCode::BAD_REQUEST, "新增应拒绝 {fields}:{v}");
+            assert_eq!(pool.lock().await.snapshot_credentials().len(), 1);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// 没有协议头按 http 处理;地址里内嵌的用户名和密码拆到各自字段,新增与更新一致。
+    #[tokio::test]
+    async fn proxy_address_is_normalized_on_update_and_add() {
+        let cases = [
+            ("1.2.3.4:8080", "http://1.2.3.4:8080", None, None),
+            (
+                " http://p.example:8080/ ",
+                "http://p.example:8080",
+                None,
+                None,
+            ),
+            (
+                "http://u:pw@p.example:8080",
+                "http://p.example:8080",
+                some("u"),
+                some("pw"),
+            ),
+            (
+                "socks5h://u@p.example:1080",
+                "socks5h://p.example:1080",
+                some("u"),
+                None,
+            ),
+            (
+                "http://:pw@p.example:8080",
+                "http://p.example:8080",
+                some(""),
+                some("pw"),
+            ),
+        ];
+        for (input, url, user, pass) in cases {
+            let cfg = cfg_with_temp_creds();
+            let path = cfg.credentials_path.clone();
+            let app = admin_api_router(state_with(vec![cred("7")], cfg));
+            let want = (some(url), user, pass);
+            let (st, v) = put(
+                &app,
+                "/api/admin/credentials/7",
+                &json!({ "proxyUrl": input }).to_string(),
+            )
+            .await;
+            assert_eq!(st, HttpStatusCode::OK, "{input}:{v}");
+            assert_eq!(on_disk_proxy(&path, "7"), want, "更新 {input}");
+            let (st, v) = send(
+                &app,
+                Method::POST,
+                "/api/admin/credentials",
+                Some(&json!({ "refreshToken": "rt-new", "proxyUrl": input }).to_string()),
+            )
+            .await;
+            assert_eq!(st, HttpStatusCode::OK, "{input}:{v}");
+            assert_eq!(on_disk_proxy(&path, "8"), want, "新增 {input}");
+        }
+    }
+
+    /// 编辑框要能看到当前代理,故列表返回地址和用户名;密码只说有没有,内嵌在地址里的也不例外。
+    #[tokio::test]
+    async fn credentials_list_shows_the_proxy_without_its_password() {
+        let mut a = cred("1");
+        a.proxy_url = some("http://p.example:8080");
+        a.proxy_username = some("u1");
+        a.proxy_password = some("SEKRET-PW");
+        let mut b = cred("2");
+        b.proxy_url = some("socks5://u2:SEKRET-PW@p2.example:1080");
+        let app = admin_api_router(state_with(vec![a, b, cred("3")], Config::default()));
+        let (st, v) = get(&app, "/api/admin/credentials").await;
+        assert_eq!(st, HttpStatusCode::OK);
+        let c = &v["credentials"];
+        assert_eq!(c[0]["proxyUrl"], "http://p.example:8080");
+        assert_eq!(c[0]["proxyUsername"], "u1");
+        assert_eq!(c[0]["hasProxyPassword"], true);
+        assert_eq!(c[1]["proxyUrl"], "socks5://p2.example:1080");
+        assert_eq!(c[1]["proxyUsername"], "u2");
+        assert_eq!(c[1]["hasProxyPassword"], true);
+        assert!(c[2].get("proxyUrl").is_none());
+        assert_eq!(c[2]["hasProxyPassword"], false);
+        assert!(!v.to_string().contains("SEKRET-PW"), "密码不得出现:{v}");
+        let (_, stats) = get(&app, "/admin/api/stats").await;
+        assert!(!stats.to_string().contains("p.example"), "{stats}");
+    }
+
+    /// 旧版本不校验地址,文件里可能存着认不出的写法。它们夹带的密码不能随地址回显;
+    /// 改别的字段不受影响,也不改写原来的代理;要改代理就得换成能用的地址。
+    #[tokio::test]
+    async fn unrecognized_stored_proxy_is_not_echoed_but_stays_editable() {
+        for raw in [
+            "1.2.3.4:8080:user:SEKRET-PW",
+            "http://user:SEKRET-PW/x@p.example:8080",
+            "ftp://user:SEKRET-PW@p.example:21",
+            "http://p.example:99999/SEKRET-PW",
+            "http://p.example:8080/user:SEKRET-PW@other.example/..",
+            "http://user:SEKRET-PW@/p.example:8080",
+            "file://user:SEKRET-PW@p.example/",
+        ] {
+            let cfg = cfg_with_temp_creds();
+            let path = cfg.credentials_path.clone();
+            let mut c = cred("7");
+            c.proxy_url = some(raw);
+            let app = admin_api_router(state_with(vec![c], cfg));
+            let uri = "/api/admin/credentials/7";
+            let (_, v) = get(&app, "/api/admin/credentials").await;
+            assert_eq!(v["credentials"][0]["proxyUrl"], "unrecognized", "{raw}");
+            assert!(!v.to_string().contains("SEKRET-PW"), "{raw}:{v}");
+
+            let (st, _) = put(&app, uri, r#"{"nickname":"n"}"#).await;
+            assert_eq!(st, HttpStatusCode::OK, "{raw}");
+            assert_eq!(on_disk_proxy(&path, "7"), (some(raw), None, None));
+            let (st, _) = put(&app, uri, r#"{"proxyUsername":"u"}"#).await;
+            assert_eq!(st, HttpStatusCode::BAD_REQUEST, "{raw}");
+            let (st, _) = put(&app, uri, r#"{"proxyUrl":""}"#).await;
+            assert_eq!(st, HttpStatusCode::OK, "{raw}");
+            assert_eq!(on_disk_proxy(&path, "7"), (None, None, None));
+        }
+    }
+
+    /// 一次提交里既有内嵌认证又有单独字段时以字段为准;SOCKS4 用不上原有认证时只清掉。
+    #[tokio::test]
+    async fn explicit_proxy_fields_win_and_leftover_auth_is_dropped() {
+        for (body, want) in [
+            (
+                r#"{"proxyUrl":"http://e:epw@n.example:1","proxyUsername":"","proxyPassword":""}"#,
+                (some("http://n.example:1"), None, None),
+            ),
+            (
+                r#"{"proxyUrl":"http://e:epw@n.example:1","proxyUsername":"x","proxyPassword":"xpw"}"#,
+                (some("http://n.example:1"), some("x"), some("xpw")),
+            ),
+            (
+                r#"{"proxyUrl":"socks4://n.example:1"}"#,
+                (some("socks4://n.example:1"), None, None),
+            ),
+        ] {
+            let cfg = cfg_with_temp_creds();
+            let path = cfg.credentials_path.clone();
+            let mut c = cred("7");
+            c.proxy_url = some("http://old.example:8080");
+            c.proxy_username = some("u");
+            c.proxy_password = some("pw");
+            let app = admin_api_router(state_with(vec![c], cfg));
+            let (st, v) = put(&app, "/api/admin/credentials/7", body).await;
+            assert_eq!(st, HttpStatusCode::OK, "{body}:{v}");
+            assert_eq!(on_disk_proxy(&path, "7"), want, "{body}");
+        }
+    }
+
+    /// 旧数据里只有密码、缺用户名时,补上用户名就能用,不能把没提到的密码弄丢。
+    #[tokio::test]
+    async fn adding_the_missing_username_keeps_the_stored_password() {
+        let cfg = cfg_with_temp_creds();
+        let path = cfg.credentials_path.clone();
+        let mut c = cred("7");
+        c.proxy_url = some("http://p.example:8080");
+        c.proxy_password = some("old");
+        let app = admin_api_router(state_with(vec![c], cfg));
+        for (body, user) in [
+            (r#"{"proxyUrl":"http://q.example:8080"}"#, None),
+            (r#"{"proxyUsername":"alice"}"#, some("alice")),
+        ] {
+            let (st, _) = put(&app, "/api/admin/credentials/7", body).await;
+            assert_eq!(st, HttpStatusCode::OK, "{body}");
+            assert_eq!(
+                on_disk_proxy(&path, "7"),
+                (some("http://q.example:8080"), user, some("old")),
+                "{body}"
+            );
+        }
+    }
+
+    /// 旧数据的认证写在地址里时,只改其中一项,其余的认证信息都要留下并继续发送。
+    #[tokio::test]
+    async fn editing_one_part_keeps_the_rest_of_the_embedded_auth() {
+        use base64::Engine as _;
+        let (addr, rx) = recording_proxy();
+        for (stored, stored_pass, body, want) in [
+            // 只有密码、没有用户名的认证,换地址后照样发送。
+            (
+                "http://:pw@old.example:8080",
+                None,
+                format!(r#"{{"proxyUrl":"http://{addr}"}}"#),
+                ":pw",
+            ),
+            // 用户名在地址里、密码单独存着:改用户名时密码不能丢。
+            (
+                format!("http://alice@{addr}").as_str(),
+                some("old"),
+                r#"{"proxyUsername":"bob"}"#.to_string(),
+                "bob:old",
+            ),
+            // 把列表给出的地址原样交回去等于没改,不能让原先没发送的密码开始发送。
+            (
+                format!("http://alice@{addr}").as_str(),
+                some("old"),
+                format!(r#"{{"proxyUrl":"http://{addr}/"}}"#),
+                "alice:",
+            ),
+        ] {
+            let mut c = cred("7");
+            c.proxy_url = some(stored);
+            c.proxy_password = stored_pass;
+            let cfg = cfg_with_temp_creds();
+            let path = cfg.credentials_path.clone();
+            let state = state_with(vec![c], cfg);
+            let app = admin_api_router(state);
+            let (_, v) = get(&app, "/api/admin/credentials").await;
+            assert_eq!(v["credentials"][0]["hasProxyPassword"], true, "{stored}");
+            let (st, v) = put(&app, "/api/admin/credentials/7", &body).await;
+            assert_eq!(st, HttpStatusCode::OK, "{body}:{v}");
+            // 从落盘的内容重新读,等于重启之后。
+            let c = crate::kiro::credential::load(&path).unwrap().remove(0);
+            crate::http::unary_for(&c)
+                .get("http://upstream.invalid/ping")
+                .send()
+                .await
+                .expect("请求应当由代理应答");
+            let head = rx.try_recv().expect("请求应当经过代理");
+            let b64 = base64::engine::general_purpose::STANDARD.encode(want);
+            assert_eq!(proxy_auth_of(&head), Some(format!("Basic {b64}")), "{body}");
+        }
+    }
+
+    /// 旧数据不经编辑,出站时的认证与原来一致;不支持的协议带着用户名也不能让进程崩掉。
+    #[tokio::test]
+    async fn stored_proxy_auth_is_sent_as_before() {
+        use base64::Engine as _;
+        let (addr, rx) = recording_proxy();
+        for (auth_in_url, user, pass, want) in [
+            ("alice:pw@", some("alice"), None, Some("alice:pw")),
+            ("alice:pw@", None, None, Some("alice:pw")),
+            ("alice:pw@", some("bob"), some("b"), Some("bob:b")),
+            (":token@", None, None, Some(":token")),
+            ("alice@", None, some("unused"), Some("alice:")),
+            ("", None, some("orphan"), None),
+            ("", some("solo"), None, Some("solo:")),
+        ] {
+            let mut c = cred("7");
+            c.proxy_url = Some(format!("http://{auth_in_url}{addr}"));
+            (c.proxy_username, c.proxy_password) = (user, pass);
+            crate::http::unary_for(&c)
+                .get("http://upstream.invalid/ping")
+                .send()
+                .await
+                .expect("请求应当由代理应答");
+            let head = rx.try_recv().expect("请求应当经过代理");
+            let want = want.map(|up| {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(up);
+                format!("Basic {b64}")
+            });
+            assert_eq!(proxy_auth_of(&head), want, "{auth_in_url}:{head}");
+        }
+        for user in [None, some("u")] {
+            let mut c = cred("7");
+            c.proxy_url = some("file://u:pw@p.example/");
+            c.proxy_username = user;
+            let _ = crate::http::unary_for(&c);
+        }
+    }
+
+    fn proxy_auth_of(head: &str) -> Option<String> {
+        head.lines().find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.eq_ignore_ascii_case("proxy-authorization")
+                .then(|| value.trim().to_string())
+        })
+    }
+
+    /// 起一个本地 HTTP 代理,每条请求都回 204,并把收到的请求头依次送出来。
+    fn recording_proxy() -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                s.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let (mut buf, mut chunk) = (Vec::new(), [0u8; 1024]);
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut chunk).unwrap();
+                    assert!(n > 0, "代理没收到完整请求头");
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                // 先记录再应答:客户端一收到应答,测试就会来取记录。
+                if tx.send(String::from_utf8_lossy(&buf).into_owned()).is_err() {
+                    break;
+                }
+                s.write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        (addr, rx)
+    }
+
+    /// 端到端:在管理面改完代理,这个账号的下一条出站请求就真的从新代理走,并带上认证。
+    /// 地址不变、只换用户名或密码也一样,不能继续用按旧认证建好的客户端。
+    #[tokio::test]
+    async fn requests_leave_through_the_proxy_set_by_update() {
+        use base64::Engine as _;
+        let state = state_with(vec![cred("7")], cfg_with_temp_creds());
+        let pool = state.pool.clone();
+        let app = admin_api_router(state);
+        let (first, first_rx) = recording_proxy();
+        let (second, second_rx) = recording_proxy();
+        for (addr, rx, auth, want) in [
+            (
+                &first,
+                &first_rx,
+                r#","proxyUsername":"u","proxyPassword":"Pw1""#,
+                Some("u:Pw1"),
+            ),
+            (
+                &first,
+                &first_rx,
+                r#","proxyPassword":"pW2""#,
+                Some("u:pW2"),
+            ),
+            (&second, &second_rx, "", Some("u:pW2")),
+            (&second, &second_rx, r#","proxyPassword":"""#, Some("u:")),
+            (&second, &second_rx, r#","proxyUsername":"""#, None),
+            (
+                &first,
+                &first_rx,
+                r#","proxyUsername":"only-user""#,
+                Some("only-user:"),
+            ),
+        ] {
+            let (st, v) = put(
+                &app,
+                "/api/admin/credentials/7",
+                &format!(r#"{{"proxyUrl":"http://{addr}"{auth}}}"#),
+            )
+            .await;
+            assert_eq!(st, HttpStatusCode::OK, "{v}");
+            let c = pool.lock().await.snapshot_credentials().remove(0);
+            let resp = crate::http::unary_for(&c)
+                .get("http://upstream.invalid/ping")
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+                .expect("请求应当由代理应答");
+            assert_eq!(resp.status().as_u16(), 204);
+            let head = rx.try_recv().expect("请求应当经过这个代理");
+            assert!(
+                head.starts_with("GET http://upstream.invalid/ping"),
+                "{head}"
+            );
+            let want = want.map(|up| {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(up);
+                format!("Basic {b64}")
+            });
+            assert_eq!(proxy_auth_of(&head), want, "{head}");
+        }
     }
 }

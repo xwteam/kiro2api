@@ -349,18 +349,14 @@ pub async fn fetch_available_models_fresh(
     ctx: Option<&crate::kiro::ensure_fresh::RefreshCtx>,
 ) -> Result<AvailableModelsResponse, ModelsError> {
     // 出口按该账号自己的代理取:它的数据面走哪个出口,余额/模型清单就得走哪个。
-    // 只有配了代理才覆盖调用方传入的客户端。
+    // 账号没有自己的出口时才用调用方传入的客户端。
     let per_cred = {
         let g = pool.lock().await;
         g.snapshot_credentials()
             .into_iter()
             .find(|c| c.id == cred_id)
     }
-    .filter(|c| {
-        c.effective_proxy(crate::kiro::provider::config_proxy_url().as_deref())
-            .is_some()
-    })
-    .map(|c| crate::http::unary_for(&c));
+    .and_then(|c| crate::http::unary_if_own_exit(&c));
     let client = per_cred.as_ref().unwrap_or(client);
     crate::kiro::ensure_fresh::ensure_fresh(pool, cred_id, client, now_unix, 300, ctx)
         .await

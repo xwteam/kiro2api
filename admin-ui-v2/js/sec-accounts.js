@@ -1535,11 +1535,44 @@
     input.id = id;
     if (value != null) input.value = value;
     if (opts.phKey) { input.setAttribute('data-i18n-ph', opts.phKey); input.setAttribute('placeholder', t(opts.phKey)); }
+    if (opts.autocomplete) input.setAttribute('autocomplete', opts.autocomplete);
     g.appendChild(input);
     if (opts.hintKey) g.appendChild(elI18n('div', 'form-hint', opts.hintKey));
     return g;
   }
   function fval(id) { var e = document.getElementById(id); return e ? e.value.trim() : ''; }
+
+  // 代理配置(新增、编辑共用)。cur 为账号当前的代理:地址和用户名回填,密码后端不返回,
+  // 只提示「已配置」。关掉浏览器自动填充,免得把后台登录密码填进来一起存下。
+  function proxyFields(cur, urlPhKey, hintKey) {
+    var g = el('div', 'form-group');
+    g.appendChild(elI18n('label', 'form-label', 'accForm.proxyConfig'));
+    var url = el('input', 'form-control'); url.type = 'text'; url.id = 'accProxyUrl';
+    url.value = cur.proxyUrl || '';
+    url.setAttribute('autocomplete', 'off');
+    url.setAttribute('data-i18n-ph', urlPhKey); url.setAttribute('placeholder', t(urlPhKey));
+    g.appendChild(url);
+    var row = el('div', 'form-row');
+    row.appendChild(formField('accForm.proxyUsername', 'accProxyUser', 'text', cur.proxyUsername || '', { phKey: 'accForm.proxyUsername', autocomplete: 'off' }));
+    row.appendChild(formField('accForm.proxyPassword', 'accProxyPass', 'password', '', {
+      phKey: cur.hasProxyPassword ? 'edit.profileArnConfigured' : 'accForm.proxyPassword', autocomplete: 'new-password'
+    }));
+    g.appendChild(row);
+    g.appendChild(elI18n('div', 'form-hint', hintKey));
+    return g;
+  }
+
+  // 后端拒绝代理设置时回的英文说明(src/kiro/credential.rs 的 PROXY_* 常量)→ 本地化文案。
+  var PROXY_ERRORS = {
+    'proxyUrl must be "direct" or an http/https/socks4/socks5 address like http://host:port': 'accForm.proxyUrlInvalid',
+    'proxyUsername/proxyPassword require a proxyUrl other than "direct"': 'accForm.proxyNeedsUrl',
+    'proxyPassword requires proxyUsername': 'accForm.proxyNeedsUser',
+    'socks4 proxies do not support proxyUsername/proxyPassword; use socks5': 'accForm.proxySocks4NoAuth'
+  };
+  function saveErrorText(e) {
+    var key = PROXY_ERRORS[e.message];
+    return key ? t(key) : (e.message || t('common.error'));
+  }
 
   // ---------- add / edit form ----------
   // Two distinct dialogs:
@@ -1585,18 +1618,7 @@
     form.appendChild(formField('accForm.profileArn', 'accProfileArn', 'text', '', { phKey: acc.hasProfileArn ? 'edit.profileArnConfigured' : 'edit.keepBlank', hintKey: 'accForm.profileArnHint' }));
     form.appendChild(formField('accForm.machineId', 'accMachineId', 'text', '', { phKey: 'edit.keepBlank' }));
 
-    // 代理配置
-    var proxyG = el('div', 'form-group');
-    proxyG.appendChild(elI18n('label', 'form-label', 'accForm.proxyConfig'));
-    var proxyUrl = el('input', 'form-control'); proxyUrl.type = 'text'; proxyUrl.id = 'accProxyUrl';
-    proxyUrl.value = acc.proxyUrl || '';
-    proxyUrl.setAttribute('data-i18n-ph', 'accForm.proxyUrlPh'); proxyUrl.setAttribute('placeholder', t('accForm.proxyUrlPh'));
-    proxyG.appendChild(proxyUrl);
-    var proxyRow = el('div', 'form-row');
-    proxyRow.appendChild(formField('accForm.proxyUsername', 'accProxyUser', 'text', '', { phKey: 'accForm.proxyUsername' }));
-    proxyRow.appendChild(formField('accForm.proxyPassword', 'accProxyPass', 'password', '', { phKey: 'accForm.proxyPassword' }));
-    proxyG.appendChild(proxyRow);
-    form.appendChild(proxyG);
+    form.appendChild(proxyFields(acc, 'accForm.proxyUrlPh', 'edit.proxyHint'));
 
     var footer = el('div', 'modal-footer');
     var cancel = elI18n('button', 'btn btn-outline', 'common.cancel'); cancel.type = 'button';
@@ -1628,8 +1650,9 @@
       }
       var parn = fval('accProfileArn'); if (parn) payload.profileArn = parn;
       var mid = fval('accMachineId'); if (mid) payload.machineId = mid;
+      // 代理地址和用户名是回填的,清空就是真要清除,空串照发(后端按清除处理)。
       var purl = fval('accProxyUrl'); if (purl !== (acc.proxyUrl || '')) payload.proxyUrl = purl;
-      var puser = fval('accProxyUser'); if (puser) payload.proxyUsername = puser;
+      var puser = fval('accProxyUser'); if (puser !== (acc.proxyUsername || '').trim()) payload.proxyUsername = puser;
       var ppass = fval('accProxyPass'); if (ppass) payload.proxyPassword = ppass;
       var w = fval('accWeight');
       if (w !== '' && Number(w) !== (acc.weight != null ? acc.weight : (acc.priority != null ? acc.priority : 1))) {
@@ -1652,7 +1675,7 @@
           if (wantsClear) api.toast(t('edit.cannotClear'), 'info');
           m.close(); loadAccounts();
         })
-        .catch(function (e) { api.toast(e.message || t('common.error'), 'error'); save.disabled = false; });
+        .catch(function (e) { api.toast(saveErrorText(e), 'error'); save.disabled = false; });
     });
   }
 
@@ -1706,17 +1729,7 @@
     form.appendChild(formField('accForm.machineId', 'accMachineId', 'text', '', { phKey: 'add.machineIdPh', hintKey: 'add.machineIdHint' }));
 
     // 代理配置
-    var proxyG = el('div', 'form-group');
-    proxyG.appendChild(elI18n('label', 'form-label', 'accForm.proxyConfig'));
-    var proxyUrl = el('input', 'form-control'); proxyUrl.type = 'text'; proxyUrl.id = 'accProxyUrl';
-    proxyUrl.setAttribute('data-i18n-ph', 'add.proxyUrlPh'); proxyUrl.setAttribute('placeholder', t('add.proxyUrlPh'));
-    proxyG.appendChild(proxyUrl);
-    var proxyRow = el('div', 'form-row');
-    proxyRow.appendChild(formField('accForm.proxyUsername', 'accProxyUser', 'text', '', { phKey: 'accForm.proxyUsername' }));
-    proxyRow.appendChild(formField('accForm.proxyPassword', 'accProxyPass', 'password', '', { phKey: 'accForm.proxyPassword' }));
-    proxyG.appendChild(proxyRow);
-    proxyG.appendChild(elI18n('div', 'form-hint', 'add.proxyHint'));
-    form.appendChild(proxyG);
+    form.appendChild(proxyFields({}, 'add.proxyUrlPh', 'add.proxyHint'));
 
     function syncIdc() {
       var isApiKey = authSel.value === 'api_key';
@@ -1769,7 +1782,7 @@
       save.disabled = true;
       api.post('/credentials', payload)
         .then(function () { api.toast(t('acc.saved'), 'success'); m.close(); loadAccounts(); })
-        .catch(function (e) { api.toast(e.message || t('common.error'), 'error'); save.disabled = false; });
+        .catch(function (e) { api.toast(saveErrorText(e), 'error'); save.disabled = false; });
     });
   }
 

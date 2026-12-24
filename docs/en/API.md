@@ -658,6 +658,7 @@ curl http://localhost:8080/api/admin/credentials \
       "successCount": 128,
       "lastUsedAt": "2026-07-25T11:59:00Z",
       "hasProxy": false,
+      "hasProxyPassword": false,
       "healthStatus": "healthy",
       "statusReason": "none",
       "throttleCount": 0
@@ -801,11 +802,12 @@ curl http://localhost:8080/api/admin/credentials \
 > **credential `proxyUrl` > global `proxyUrl` > direct**; a credential value of `"direct"`
 > (case-insensitive) forces that account to bypass a configured global proxy. `http://`,
 > `https://` and `socks5://` are supported, and `hasProxy` reflects whether the account
-> actually exits through a proxy.
+> has an account-level or global proxy selected.
 >
 > One account's **data plane, token refresh, balance query, model list and background renewal
-> all share the same exit.** An unparseable proxy URL is logged at `error` level and falls back
-> to a direct connection rather than being swallowed silently.
+> all share the same exit.** An unparseable proxy URL in a config file is logged at `error` level
+> and the account uses the default exit, as if no proxy were configured; since v0.23.2 the
+> admin API rejects such a URL with `400`.
 > **Since v0.10.0, an account judged unusable never returns to the pool on its own.** Previously
 > only `banned` behaved that way: quota exhaustion (402) took a 30-minute cooldown and two
 > consecutive 401/403s without a clear invalidation signal took a 5-minute one, after which both
@@ -817,9 +819,9 @@ curl http://localhost:8080/api/admin/credentials \
 > transient throttling (backoff and retry, no penalty to the account).
 
 > [!NOTE]
-> Every field shown above always serializes. Two further fields, `email` and `nickname`, appear only when the account actually carries them. `expiresAt` and `lastUsedAt` are always present but hold `null` when the underlying timestamp is unset.
+> Every field shown above always serializes. Four further fields, `email`, `nickname`, `proxyUrl` and `proxyUsername`, appear only when the account actually carries them. `expiresAt` and `lastUsedAt` are always present but hold `null` when the underlying timestamp is unset.
 >
-> The pool picks an account per request, so there is no persistent "current" account: `currentId` is **always** `-1` and `isCurrent` is **always** `false`. Both fields are reserved for a possible sticky-selection mode — do not branch on them. `hasProxy` is the same kind of placeholder: it is hard-coded `false` for every account (the credential model carries no proxy field at all), so it never reports a per-account setting either.
+> The pool picks an account per request, so there is no persistent "current" account: `currentId` is **always** `-1` and `isCurrent` is **always** `false`. Both fields are reserved for a possible sticky-selection mode — do not branch on them. `hasProxy` tells whether an account-level or global `proxyUrl` is selected for the account; it is `false` for an account set to `"direct"`. It does not cover proxies from environment variables, nor does it mean the proxy has been verified.
 >
 > `priority` is not a separate value: it is echoed straight from `weight`, so the two are always equal. `healthStatus` is one of `disabled` | `unhealthy` (in cooldown, or banned upstream) | `warning` (has failure strikes) | `healthy`.
 
@@ -829,7 +831,7 @@ Add, update and batch import accept optional `provider` (`social`, `builder_id`,
 
 Add one credential to the pool and persist it.
 
-Only `refreshToken` is required (plus `clientId` + `clientSecret` when `authMethod` is `idc`). The access token and its expiry are **not accepted here** — they are left empty and filled in by the first automatic refresh. Unknown keys (including `accessToken` / `expiresAt`) are silently ignored, not rejected, so a request carrying them still returns `200` while those values are dropped. Other optional keys: `authMethod`, `email`, `nickname`, `profileArn`, `priority`, `weight`, `authRegion`, `apiRegion`, `machineId`.
+Only `refreshToken` is required (plus `clientId` + `clientSecret` when `authMethod` is `idc`). The access token and its expiry are **not accepted here** — they are left empty and filled in by the first automatic refresh. Unknown keys (including `accessToken` / `expiresAt`) are silently ignored, not rejected, so a request carrying them still returns `200` while those values are dropped. Other optional keys: `authMethod`, `email`, `nickname`, `profileArn`, `priority`, `weight`, `authRegion`, `apiRegion`, `machineId`, `proxyUrl`, `proxyUsername`, `proxyPassword`.
 
 **Importing with a Kiro API Key (`ksk_…`)** is the other route: send `kiroApiKey` (alias `ksk`) **instead of** `refreshToken`. For such a credential the key **is** the data-plane bearer — nothing is exchanged, refreshed or expires, and the OAuth path is bypassed entirely, so no `refreshToken`, `clientId`, `clientSecret` or `expiresAt` is needed.
 
@@ -875,6 +877,22 @@ curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-your-admin-key" \
   -d '{"nickname": "Primary"}'
+```
+
+**Changing the proxy:** `proxyUrl`, `proxyUsername` and `proxyPassword` are each optional, and an omitted field is left unchanged (effective since v0.23.2; this endpoint used to ignore all three).
+
+- `proxyUrl` accepts `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://` and `socks5h://`. A bare `host:port` is treated as `http://`, and an embedded `user:password@` is split into the other two fields. An empty string removes the account-level proxy and falls back to the global one; `"direct"` bypasses any proxy. Both also clear the username and password.
+- An empty `proxyUsername` means the proxy needs no authentication and clears the password too. An empty `proxyPassword` clears only the password.
+- `"direct"` also ignores proxies set in environment variables such as `HTTPS_PROXY`. SOCKS4 proxies do not support a username or password, so switching to a SOCKS4 URL also clears any stored ones.
+- An unusable URL, or a username or password that cannot be used (no proxy URL, or a SOCKS4 proxy), returns `400` and nothing in the request is applied. `POST /api/admin/credentials` validates the same way.
+
+New requests use the new proxy as soon as it is saved; requests already in flight are not affected. `GET /api/admin/credentials` returns `proxyUrl` and `proxyUsername` (omitted when not set on the account) plus `hasProxyPassword`; the password itself is never returned. If a URL saved by an earlier version is not in a supported format, `proxyUrl` is returned as `unrecognized` instead of the original text.
+
+```bash
+curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-your-admin-key" \
+  -d '{"proxyUrl": "socks5://127.0.0.1:1080"}'
 ```
 
 ### DELETE /api/admin/credentials/{id}
@@ -1404,7 +1422,7 @@ curl http://localhost:8080/api/admin/server-info \
 ```json
 {
   "masterApiKey": "sk-your-master-key",
-  "version": "0.23.1",
+  "version": "0.23.2",
   "kiroVersion": "1.7.25",
   "rustVersion": "1.90.0",
   "runMode": "Docker",
@@ -1623,7 +1641,7 @@ curl http://localhost:8080/health
 {
   "service": "kiro2api",
   "status": "ok",
-  "version": "0.23.1"
+  "version": "0.23.2"
 }
 ```
 

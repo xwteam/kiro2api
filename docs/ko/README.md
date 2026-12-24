@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.23.1-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.2-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -58,6 +58,7 @@
 
 | 날짜 | 업데이트 내용 |
 |------|----------|
+| 2026-12-24 | v0.23.2 - 🛠️ **계정 편집에서 프록시 변경이 저장되지 않던 문제 수정**. 변경 사항이 저장되고 새 요청부터 바로 적용됩니다. 편집 창에서 현재 프록시를 확인하고 해제할 수 있으며, 사용할 수 없는 프록시 URL은 저장 성공으로 표시하지 않고 오류를 반환합니다. |
 | 2026-12-24 | v0.23.1 - 🛠️ **관리 패널의 Gemini 통합 예제 수정**. 기존 예제를 그대로 복사하면 404가 반환되었습니다. 이제 base URL은 포트까지만 쓰고 API 버전은 `v1beta`로 따로 지정합니다. 소스 주석도 정리했으며, 그 외 동작은 변경 없음. |
 | 2026-12-12 | v0.23.0 - 🎯 **기본 Kiro CLI 버전을 3.10.2로 업데이트**. 기본 `kiroCliVersion` `3.3.0` → `3.10.2`, 그 외 동작은 변경 없음. 대화/모델 목록/잔액/웹 검색 모두 정상 동작을 확인했습니다. CLI 엔드포인트는 계속 선택 사항이며 기본은 여전히 ide-runtime. |
 | 2026-12-12 | v0.22.0 - 🎯 **기본 Kiro IDE 버전을 1.7.25로 업데이트**. 기본 `kiroVersion` `1.4.178` → `1.7.25`, 내장 agent 런타임(KAS) `0.66.102-hotfix.1` → `0.66.164`, 그 외 동작은 변경 없음. 대화/모델 목록/잔액/웹 검색 모두 정상 동작을 확인했습니다. |
@@ -220,7 +221,7 @@ docker compose logs -f
 ```bash
 # 헬스 체크
 curl http://localhost:8080/health
-# {"service":"kiro2api","status":"ok","version":"0.23.1"}
+# {"service":"kiro2api","status":"ok","version":"0.23.2"}
 
 # 프로토콜 고정 모델 목록 조회
 curl http://localhost:8080/v1/models \

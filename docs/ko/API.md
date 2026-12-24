@@ -681,6 +681,8 @@ curl http://localhost:8080/api/admin/credentials \
       "authMethod": "social",
       "hasProfileArn": true,
       "successCount": 150,
+      "hasProxy": false,
+      "hasProxyPassword": false,
       "healthStatus": "healthy",
       "statusReason": "none",
       "throttleCount": 0
@@ -856,6 +858,22 @@ curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-당신의키" \
   -d '{"weight": 2}'
+```
+
+**프록시 변경**: `proxyUrl`, `proxyUsername`, `proxyPassword`는 각각 선택 항목이며, 생략한 항목은 변경되지 않습니다(v0.23.2부터 적용되며, 이전에는 이 엔드포인트가 세 항목을 모두 무시했습니다).
+
+- `proxyUrl`은 `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://`를 지원합니다. `host:port`만 쓰면 `http://`로 처리하고, URL에 포함된 `user:password@`는 나머지 두 항목으로 나누어 저장합니다. 빈 문자열은 계정별 프록시를 해제하고 전역 프록시로 되돌리며, `"direct"`는 프록시를 사용하지 않습니다. 두 경우 모두 사용자 이름과 비밀번호도 지워집니다.
+- `proxyUsername`이 빈 문자열이면 인증이 필요 없다는 뜻이며 비밀번호도 함께 지워집니다. `proxyPassword`가 빈 문자열이면 비밀번호만 지워집니다.
+- `"direct"`는 `HTTPS_PROXY` 같은 환경 변수의 프록시도 사용하지 않습니다. SOCKS4 프록시는 사용자 이름과 비밀번호를 지원하지 않으므로, SOCKS4 URL로 바꾸면 저장된 사용자 이름과 비밀번호도 지워집니다.
+- 사용할 수 없는 URL이거나, 쓸 수 없는 사용자 이름·비밀번호(프록시 URL이 없거나 SOCKS4인 경우)이면 `400`을 반환하고 요청 전체를 적용하지 않습니다. `POST /api/admin/credentials`도 같은 방식으로 검증합니다.
+
+저장 후 새 요청부터 바로 새 프록시를 사용하며, 진행 중인 요청에는 영향이 없습니다. `GET /api/admin/credentials`는 `proxyUrl`과 `proxyUsername`(계정별로 설정하지 않았으면 생략), 그리고 `hasProxyPassword`를 반환합니다. 비밀번호 자체는 반환하지 않습니다. 이전 버전에서 저장한 URL이 지원되는 형식이 아니면 `proxyUrl`은 원문 대신 `unrecognized`를 반환합니다.
+
+```bash
+curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-당신의키" \
+  -d '{"proxyUrl": "socks5://127.0.0.1:1080"}'
 ```
 
 ### DELETE /api/admin/credentials/{id}
@@ -1630,7 +1648,7 @@ curl http://localhost:8080/health
 **응답**:
 
 ```json
-{"service":"kiro2api","status":"ok","version":"0.23.1"}
+{"service":"kiro2api","status":"ok","version":"0.23.2"}
 ```
 
 ### GET /v1/ping

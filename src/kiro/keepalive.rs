@@ -71,11 +71,7 @@ pub fn spawn(pool: Arc<Mutex<Pool>>, client: reqwest::Client, ctx: RefreshCtx) {
                     let g = pool.lock().await;
                     g.snapshot_credentials().into_iter().find(|c| c.id == id)
                 }
-                .filter(|c| {
-                    c.effective_proxy(crate::kiro::provider::config_proxy_url().as_deref())
-                        .is_some()
-                })
-                .map(|c| crate::http::unary_for(&c));
+                .and_then(|c| crate::http::unary_if_own_exit(&c));
                 let cl = per_cred.as_ref().unwrap_or(&client);
                 // 失败由 ensure_fresh 内部反馈池;这里只记录,不重复处置。
                 if let Err(e) =

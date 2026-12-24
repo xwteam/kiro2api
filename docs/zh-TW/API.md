@@ -634,6 +634,8 @@ curl http://localhost:8080/api/admin/credentials \
       "hasProfileArn": true,
       "successCount": 150,
       "lastUsedAt": "2026-07-25T10:30:00Z",
+      "hasProxy": false,
+      "hasProxyPassword": false,
       "healthStatus": "healthy",
       "statusReason": "none",
       "throttleCount": 0
@@ -770,6 +772,22 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 新增、修改及批次匯入可選 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批次匯入時巢狀 `credentials` 優先於外層，未知 `provider` 會被忽略。帳號級 `endpoint`（`ide` / `cli`）僅支援憑據檔案，覆蓋全域端點；這些管理介面不接收該欄位。帳號清單的 `hasProfileArn` 只顯示是否存在，不洩露 ARN。
 
 更新既有憑證。
+
+**修改代理**：`proxyUrl`、`proxyUsername`、`proxyPassword` 各自可選，不傳表示不改（自 v0.23.2 起生效，此前本端點會忽略這三項）。
+
+- `proxyUrl`：支援 `http://`、`https://`、`socks4://`、`socks4a://`、`socks5://`、`socks5h://`。寫成 `主機:連接埠` 時按 `http://` 處理；位址裡內嵌的 `使用者名稱:密碼@` 會拆到另外兩個欄位。空字串表示清除帳號級代理、改用全域代理，`"direct"` 表示不走代理，這兩種情況都會一併清除使用者名稱和密碼。
+- `proxyUsername`：空字串表示代理無需認證，密碼一併清除。`proxyPassword`：空字串只清除密碼。
+- `"direct"` 同時忽略 `HTTPS_PROXY` 等環境變數裡的代理。SOCKS4 代理不支援使用者名稱和密碼，換成 SOCKS4 位址時原有的使用者名稱和密碼會一併清除。
+- 位址無法使用，或給的使用者名稱、密碼用不上（沒有代理位址，或代理是 SOCKS4），回傳 `400`，整條請求不生效。`POST /api/admin/credentials` 的校驗相同。
+
+儲存後新請求立即走新代理，進行中的請求不受影響。`GET /api/admin/credentials` 回傳 `proxyUrl` 和 `proxyUsername`（沒單獨設定時省略），以及 `hasProxyPassword`；密碼不會回傳。舊版本存下的位址若不是受支援的格式，`proxyUrl` 回傳 `unrecognized`，不回顯原文。
+
+```bash
+curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-你的管理金鑰" \
+  -d '{"proxyUrl": "socks5://127.0.0.1:1080"}'
+```
 
 ### DELETE /api/admin/credentials/{id}
 
@@ -1374,7 +1392,7 @@ curl http://localhost:8080/health
 
 **回應：**
 ```json
-{"service":"kiro2api","status":"ok","version":"0.23.1"}
+{"service":"kiro2api","status":"ok","version":"0.23.2"}
 ```
 
 ### GET /v1/ping

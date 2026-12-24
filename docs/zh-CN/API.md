@@ -211,10 +211,12 @@ cat data/config.json | grep apiKey
 > 被接口收下但**不落库**,`hasProxy` 恒为 `false` —— 面板显示配置成功,流量照旧直连。
 > 现在:优先级 **凭据级 `proxyUrl` > 全局 `proxyUrl` > 直连**;凭据级填 `"direct"`(不分
 > 大小写)表示该账号显式直连,即便全局配了也不走。支持 `http://` / `https://` / `socks5://`。
-> `hasProxy` 现在反映的是**该账号最终是否真的经代理出站**(含经全局兜底的情况)。
+> `hasProxy` 表示该账号是否选中了账号级或全局的代理配置;不包含环境变量里的代理,也不代表
+> 代理已验证可用。
 >
 > 同一个账号的**数据面、令牌刷新、余额查询、模型清单、后台续期一律走同一个出口**。
-> 代理地址无法解析时会记 `error` 日志并退回直连(不静默吞掉)。
+> 配置文件里的代理地址无法解析时会记 `error` 日志,并改用没有配置代理时的默认出口;通过管理接口提交的,
+> 自 v0.23.2 起直接返回 `400`。
 | 429 | **只来自上游限流**，包括上游于 HTTP 200 事件流开局或中途下发 `ThrottlingException` 异常帧或 `throttlingError` / `ThrottlingException` 错误事件时映射。本地的 `MAX_RPM_PER_CREDENTIAL` **不会**产生 `429`：超过该上限只是让这个账号本轮选不中，全部账号都选不中才落到 `503`（见下行）。上游在 HTTP 层直接回的 `429` 也**不**原样透出——自 v0.10.0 起它被判为**瞬时限流**(退避后重试,不惩罚账号;此前被误判为配额耗尽并让账号吃长冷却),重试用尽后以 `502` 收尾。据自己设的 RPM 上限去监控 `429` 是等不到的 |
 | 502 | 上游 Kiro 失败（含跨账号重试用尽后的最后一个账号级错误）。上游连接不复用（`Connection: close`），固定使用 HTTP/1.1，TLS 后端默认 native-tls（可用 `tlsBackend` 切换）。瞬态失败（网络抖动/5xx/限流）换账号前指数退避 200ms→2s + 抖动；账号级失败（令牌失效/额度耗尽）不退避，直接换下一个账号。 |
 | 503 | 无可用账号（全部冷却 / 禁用 / **超本地 RPM 上限**），或日志端点未启用（`logCapacity=0`） |
@@ -819,6 +821,8 @@ curl http://localhost:8080/api/admin/credentials \
       "authMethod": "social",
       "hasProfileArn": true,
       "successCount": 10,
+      "hasProxy": false,
+      "hasProxyPassword": false,
       "healthStatus": "healthy",
       "statusReason": "none",
       "throttleCount": 0
@@ -895,6 +899,22 @@ curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer sk-你的管理密钥" \
   -d '{"weight": 2}'
+```
+
+**修改代理**：`proxyUrl`、`proxyUsername`、`proxyPassword` 各自可选，不传表示不改（自 v0.23.2 起生效，此前本端点会忽略这三项）。
+
+- `proxyUrl`：支持 `http://`、`https://`、`socks4://`、`socks4a://`、`socks5://`、`socks5h://`。写成 `主机:端口` 时按 `http://` 处理；地址里内嵌的 `用户名:密码@` 会拆到另外两个字段。空串表示清除账号级代理、改用全局代理，`"direct"` 表示不走代理，这两种情况都会一并清除用户名和密码。
+- `proxyUsername`：空串表示代理无需认证，密码一并清除。`proxyPassword`：空串只清除密码。
+- `"direct"` 同时忽略 `HTTPS_PROXY` 等环境变量里的代理。SOCKS4 代理不支持用户名和密码，换成 SOCKS4 地址时原有的用户名和密码会一并清除。
+- 地址无法使用，或给的用户名、密码用不上（没有代理地址，或代理是 SOCKS4），返回 `400`，整条请求不生效。`POST /api/admin/credentials` 的校验相同。
+
+保存后新请求立即走新代理，进行中的请求不受影响。`GET /api/admin/credentials` 返回 `proxyUrl` 和 `proxyUsername`（没单独设置时省略），以及 `hasProxyPassword`；密码不会返回。旧版本存下的地址若不是受支持的格式，`proxyUrl` 返回 `unrecognized`，不回显原文。
+
+```bash
+curl -X PUT http://localhost:8080/api/admin/credentials/12345 \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-你的管理密钥" \
+  -d '{"proxyUrl": "socks5://127.0.0.1:1080"}'
 ```
 
 ### DELETE /api/admin/credentials/{id}
@@ -1399,7 +1419,7 @@ curl http://localhost:8080/api/admin/server-info \
 ```json
 {
   "masterApiKey": "sk-你的主密钥明文",
-  "version": "0.23.1",
+  "version": "0.23.2",
   "kiroVersion": "1.7.25",
   "rustVersion": "1.90.0",
   "runMode": "Docker",
@@ -1590,7 +1610,7 @@ curl http://localhost:8080/health
 {
   "service": "kiro2api",
   "status": "ok",
-  "version": "0.23.1"
+  "version": "0.23.2"
 }
 ```
 

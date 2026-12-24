@@ -207,6 +207,164 @@ pub(crate) fn tests_support_cred() -> Credential {
 /// 凭据级 `proxyUrl` 的特殊值:显式直连。
 pub const PROXY_DIRECT: &str = "direct";
 
+/// 已保存的代理地址不是受支持的格式时,列表用它代替原文:认不出的地址里可能夹着密码。
+pub const PROXY_UNRECOGNIZED: &str = "unrecognized";
+
+/// 代理地址用不了时给调用方的说明。
+pub const PROXY_URL_HINT: &str =
+    "proxyUrl must be \"direct\" or an http/https/socks4/socks5 address like http://host:port";
+/// 给了代理用户名或密码,却没有可用的代理地址。
+pub const PROXY_NEEDS_URL: &str =
+    "proxyUsername/proxyPassword require a proxyUrl other than \"direct\"";
+/// 给了代理密码,却没有用户名。
+pub const PROXY_NEEDS_USERNAME: &str = "proxyPassword requires proxyUsername";
+/// SOCKS4 协议没有用户名密码认证,HTTP 客户端不会发送。
+pub const PROXY_SOCKS4_NO_AUTH: &str =
+    "socks4 proxies do not support proxyUsername/proxyPassword; use socks5";
+
+/// 凭据级代理三件套。地址、用户名、密码互相依赖,作为一个整体校验和替换。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxySettings {
+    pub url: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl ProxySettings {
+    /// 在当前设置上叠加一次修改,返回修改后的完整设置;三项都没给时返回 `Ok(None)`(不改)。
+    ///
+    /// - 某一项为 `None` = 保持原样,`url` 与当前地址相同也算没改;
+    /// - `url` 为空串 = 清除账号级代理(退回全局代理),为 `"direct"` = 显式直连,
+    ///   这两种情况都不保留用户名和密码;
+    /// - `username` 为空串 = 代理不需要认证,密码一并清除;`password` 为空串 = 只清除密码;
+    /// - `url` 里内嵌的 `用户名:密码@` 会拆到对应字段,同时单独给了字段时以字段为准。
+    ///
+    /// 结果不会生效时返回 `Err`,不能当作成功收下:地址用不了,或者本次给的用户名、密码
+    /// 用不上。换成直连或 SOCKS4 时,原先留下的用户名、密码只清掉,不算错误。
+    pub fn patched(
+        &self,
+        url: Option<String>,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Result<Option<Self>, &'static str> {
+        // 地址和现在的一样、又没带认证信息,等于没改,不能因此改写已存的写法。
+        let url = url.filter(|raw| {
+            !parse_proxy_url(raw).is_some_and(|p| p.username.is_none() && p.url == self.url)
+        });
+        if url.is_none() && username.is_none() && password.is_none() {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        // 最终的用户名、密码是不是本次请求给的。
+        let (mut new_username, mut new_password) = (false, false);
+        if let Some(raw) = url {
+            let raw = raw.trim();
+            if raw.is_empty() {
+                next.url = None;
+            } else if raw.eq_ignore_ascii_case(PROXY_DIRECT) {
+                next.url = Some(PROXY_DIRECT.to_string());
+            } else {
+                let given = parse_proxy_url(raw).ok_or(PROXY_URL_HINT)?;
+                next.url = given.url;
+                if given.username.is_some() {
+                    (new_username, new_password) = (true, given.password.is_some());
+                    (next.username, next.password) = (given.username, given.password);
+                }
+            }
+        }
+        if let Some(v) = username {
+            next.username = Some(v.trim().to_string()).filter(|s| !s.is_empty());
+            new_username = next.username.is_some();
+            if !new_username {
+                next.password = None;
+                new_password = false;
+            }
+        }
+        if let Some(v) = password {
+            next.password = Some(v).filter(|s| !s.trim().is_empty());
+            new_password = next.password.is_some();
+        }
+        let new_auth = new_username || new_password;
+
+        let address = match next.url.as_deref() {
+            Some(u) if u != PROXY_DIRECT => u,
+            _ if new_auth => return Err(PROXY_NEEDS_URL),
+            _ => {
+                return Ok(Some(Self {
+                    url: next.url,
+                    ..Self::default()
+                }));
+            }
+        };
+        // 没换地址时,原来的地址可能是认不出的旧写法。
+        if parse_proxy_url(address).is_none() {
+            return Err(PROXY_URL_HINT);
+        }
+        if address.starts_with("socks4") {
+            if new_auth {
+                return Err(PROXY_SOCKS4_NO_AUTH);
+            }
+            (next.username, next.password) = (None, None);
+        }
+        if new_password && next.username.is_none() {
+            return Err(PROXY_NEEDS_USERNAME);
+        }
+        Ok(Some(next))
+    }
+}
+
+/// 严格解析代理地址:认得出就返回规整后的地址和内嵌的用户名、密码,认不出返回 `None`。
+///
+/// 只接受 `[协议://][用户名:密码@]主机[:端口][/]`,没写协议按 `http` 处理,但这时必须写明
+/// 端口(否则随便一个词都会被当成主机名)。返回的地址只由协议、主机、端口拼成,不会夹带
+/// 别的内容。用户名和密码保持地址里的写法(不做百分号解码),交给 HTTP 客户端时与内嵌等价;
+/// 只写了密码时用户名是空串而不是 `None`,这种认证同样要发出去。
+///
+/// 用于管理面写入前的校验,以及列表展示已有的设置;出站用的是保存的原文,见
+/// [`Credential::effective_proxy`]。
+pub fn parse_proxy_url(raw: &str) -> Option<ProxySettings> {
+    let raw = raw.trim();
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, rest) = match raw.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, raw),
+    };
+    let has_scheme = scheme.is_some();
+    let scheme = scheme.unwrap_or_else(|| "http".to_string());
+    if !matches!(
+        scheme.as_str(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return None;
+    }
+    // 先去掉末尾单独的 `/`;再出现路径、参数的分隔符就不是一个单纯的代理地址。
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains(['/', '\\', '?', '#']) {
+        return None;
+    }
+    let (auth, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    let has_port = host
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if !has_scheme && !has_port {
+        return None;
+    }
+    let (username, password) = auth.split_once(':').unwrap_or((auth, ""));
+
+    let address = format!("{scheme}://{host}");
+    let parsed = url::Url::parse(&address).ok()?;
+    let usable = parsed.host_str().is_some_and(|h| !h.is_empty())
+        && parsed.port() != Some(0)
+        && reqwest::Proxy::all(&address).is_ok();
+    usable.then(|| ProxySettings {
+        url: Some(address),
+        username: (!auth.is_empty() && auth != ":").then(|| username.to_string()),
+        password: (!password.is_empty()).then(|| password.to_string()),
+    })
+}
+
 impl Credential {
     pub fn effective_provider(&self) -> Provider {
         if self.is_api_key() {
@@ -219,10 +377,59 @@ impl Credential {
         })
     }
 
+    /// 账号级代理设置,供列表展示和作为修改的起点。内嵌在地址里的用户名、密码已拆到对应
+    /// 字段;认不出的地址用 [`PROXY_UNRECOGNIZED`] 代替,不带出原文。
+    ///
+    /// 地址里和单独字段里都有认证信息时,按实际生效的取:单独的用户名和密码齐全就用它们,
+    /// 否则用内嵌的。内嵌的只有用户名时,单独存着的密码虽然没有生效也要带上,免得修改别的
+    /// 项时把它弄丢。
+    pub fn proxy_settings(&self) -> ProxySettings {
+        let own = ProxySettings {
+            url: None,
+            username: self.proxy_username.clone(),
+            password: self.proxy_password.clone(),
+        };
+        let Some(raw) = self.proxy_url.as_deref().filter(|u| !u.is_empty()) else {
+            return own;
+        };
+        if self.forces_direct() {
+            return ProxySettings {
+                url: Some(PROXY_DIRECT.to_string()),
+                ..own
+            };
+        }
+        let Some(stored) = parse_proxy_url(raw) else {
+            return ProxySettings {
+                url: Some(PROXY_UNRECOGNIZED.to_string()),
+                ..own
+            };
+        };
+        let own_complete = own.username.is_some() && own.password.is_some();
+        if stored.username.is_some() && !own_complete {
+            return ProxySettings {
+                password: stored.password.or(own.password),
+                ..stored
+            };
+        }
+        ProxySettings {
+            url: stored.url,
+            ..own
+        }
+    }
+
+    /// 是否显式直连(`proxyUrl` 填了 `"direct"`)。
+    pub fn forces_direct(&self) -> bool {
+        self.proxy_url
+            .as_deref()
+            .is_some_and(|u| u.eq_ignore_ascii_case(PROXY_DIRECT))
+    }
+
     /// 定出该账号实际使用的代理:**凭据级 > 全局 > 直连**;`"direct"` 显式直连。
     ///
     /// 返回的三元组直接用于构造客户端缓存的键,故这里把用户名/密码一并带出 —— 同一个
-    /// 代理地址配不同凭证要算作不同出口。
+    /// 代理地址配不同凭证要算作不同出口。三项都是保存的原文,不在这里改写。
+    ///
+    /// 显式直连和什么都没配都返回 `None`,两者的区别见 [`forces_direct`](Self::forces_direct)。
     pub fn effective_proxy(
         &self,
         global: Option<&str>,
@@ -583,6 +790,110 @@ mod tests {
             c.effective_proxy(Some("http://g:1")),
             Some(("http://g:1".into(), None, None))
         );
+    }
+
+    /// 文件里已有的代理:展示按严格解析的结果来,出站原样交出保存的内容。
+    #[test]
+    fn stored_proxy_is_shown_safely_and_used_verbatim() {
+        let s = |v: &str| Some(v.to_string());
+        for (url, user, pass, shown) in [
+            (
+                "1.2.3.4:8080",
+                None,
+                None,
+                (s("http://1.2.3.4:8080"), None, None),
+            ),
+            ("HTTP://h:1/", None, None, (s("http://h:1"), None, None)),
+            (
+                "[::1]:1080",
+                None,
+                None,
+                (s("http://[::1]:1080"), None, None),
+            ),
+            (
+                "http://u:p@h:1",
+                None,
+                None,
+                (s("http://h:1"), s("u"), s("p")),
+            ),
+            (
+                "http://u:p@x@h:1",
+                None,
+                None,
+                (s("http://h:1"), s("u"), s("p@x")),
+            ),
+            (
+                "http://u:p@h:1",
+                s("x"),
+                None,
+                (s("http://h:1"), s("u"), s("p")),
+            ),
+            (
+                "http://u:p@h:1",
+                s("x"),
+                s("y"),
+                (s("http://h:1"), s("x"), s("y")),
+            ),
+            ("http://h:1", None, s("y"), (s("http://h:1"), None, s("y"))),
+            ("", s("x"), None, (None, s("x"), None)),
+            (
+                "http://:p@h:1",
+                None,
+                None,
+                (s("http://h:1"), s(""), s("p")),
+            ),
+            (
+                "http://u@h:1",
+                None,
+                s("y"),
+                (s("http://h:1"), s("u"), s("y")),
+            ),
+            ("http://:@h:1", None, None, (s("http://h:1"), None, None)),
+        ] {
+            let mut c = super::tests_support_cred();
+            c.proxy_url = s(url);
+            (c.proxy_username, c.proxy_password) = (user.clone(), pass.clone());
+            let got = c.proxy_settings();
+            assert_eq!((got.url, got.username, got.password), shown, "{url}");
+            let want = if url.is_empty() {
+                ("http://g:1".to_string(), None, None)
+            } else {
+                (url.to_string(), user, pass)
+            };
+            assert_eq!(c.effective_proxy(Some("http://g:1")), Some(want), "{url}");
+        }
+    }
+
+    /// 严格解析认不出的写法:路径、参数、空主机、缺斜杠、不支持的协议,以及 URL 解析器会
+    /// 悄悄消解掉的 `..`。
+    #[test]
+    fn odd_proxy_addresses_are_not_recognized() {
+        for raw in [
+            "http://p.example:8080/user:PW@other.example/..",
+            "http://p.example:8080/path@other.example:3128",
+            "http://u:pw@/p.example:8080",
+            "http://u:pw@",
+            "https:/p.example:8080",
+            "http:\\\\p.example:8080",
+            "http://u:p/x@h:1",
+            "http://h:1?x",
+            "http://h:1#x",
+            "http://h:1//",
+            "http://h:0",
+            "http://h:99999",
+            "1.2.3.4:8080:user:pw",
+            "http://h :1",
+            "file://u:pw@h/",
+            "ftp://h:21",
+            "http://",
+            "none",
+            "u:pw@h",
+            "[::1]",
+            "h:",
+            "",
+        ] {
+            assert_eq!(super::parse_proxy_url(raw), None, "{raw}");
+        }
     }
 
     /// 机器 ID 一次冻结之后,**refreshToken 轮换也不再改变它**。

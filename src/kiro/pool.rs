@@ -1,6 +1,6 @@
 //! Kiro 多账号池:健康账号选择 + 失败分级冷却 + 负载均衡。
 //! 错误按状态码与响应体的可观测语义分类,冷却时长为自设值;时钟以 now_unix 注入。
-use crate::kiro::credential::{AuthMethod, Credential};
+use crate::kiro::credential::{AuthMethod, Credential, ProxySettings};
 use crate::server::auth::BoundCredentialIds;
 use serde::Serialize;
 
@@ -19,6 +19,8 @@ pub struct CredentialUpdate {
     pub machine_id: Option<String>,
     pub weight: Option<u32>,
     pub region: Option<String>,
+    /// 账号级代理:`Some` 时三项(地址/用户名/密码)整体替换。
+    pub proxy: Option<ProxySettings>,
 }
 
 /// 负载均衡方式。
@@ -554,6 +556,14 @@ pub struct AccountStat {
     pub priority: u32,
     /// 该账号是否配了出站代理(凭据级或经全局兜底)。
     pub has_proxy: bool,
+    /// 账号级代理的地址(不含内嵌的用户名密码,认不出的旧地址不回显)、用户名,以及有没有密码。
+    /// 只供账号列表的编辑框使用,不随本结构序列化。
+    #[serde(skip)]
+    pub proxy_url: Option<String>,
+    #[serde(skip)]
+    pub proxy_username: Option<String>,
+    #[serde(skip)]
+    pub has_proxy_password: bool,
     /// 是否是 Priority 档当前粘住的那个账号。
     ///
     /// 粘滞选号之后"现在在用哪个号"是个真实存在、且运营者需要看见的状态:面板据它能一眼
@@ -1073,6 +1083,11 @@ impl Pool {
         if let Some(v) = upd.region {
             c.region = v;
         }
+        if let Some(v) = upd.proxy {
+            c.proxy_url = v.url;
+            c.proxy_username = v.username;
+            c.proxy_password = v.password;
+        }
         true
     }
 
@@ -1387,12 +1402,16 @@ impl Pool {
     pub fn stats(&self, now_unix: u64) -> Vec<AccountStat> {
         self.entries
             .iter()
-            .map(|e| AccountStat {
+            .map(|e| (e, e.cred.proxy_settings()))
+            .map(|(e, proxy)| AccountStat {
                 priority: e.cred.priority,
                 has_proxy: e
                     .cred
                     .effective_proxy(crate::kiro::provider::config_proxy_url().as_deref())
                     .is_some(),
+                has_proxy_password: proxy.password.is_some(),
+                proxy_url: proxy.url,
+                proxy_username: proxy.username,
                 is_current: self.current.as_deref() == Some(e.cred.id.as_str()),
                 id: e.cred.id.clone(),
                 requests: e.requests,

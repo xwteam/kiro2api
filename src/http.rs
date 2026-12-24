@@ -307,6 +307,74 @@ mod tests {
         );
     }
 
+    /// 账号填了 `direct` 就不走任何代理,包括环境变量里的;什么都没填的账号照旧走环境变量。
+    ///
+    /// 环境变量是整个进程共用的,所以把自己当子进程再跑一遍,只在子进程里设置。
+    #[test]
+    fn direct_ignores_proxies_from_the_environment() {
+        const CHILD: &str = "KIRO2API_TEST_DIRECT_TARGET";
+        if let Ok(target) = std::env::var(CHILD) {
+            let status = |proxy_url: Option<&str>| {
+                let mut c = crate::kiro::credential::tests_support_cred();
+                c.proxy_url = proxy_url.map(str::to_string);
+                let clients = [
+                    Some(unary_for(&c)),
+                    Some(streaming_for(&c)),
+                    Some(axios_for(&c)),
+                    unary_if_own_exit(&c),
+                ];
+                let url = format!("http://{target}/ping");
+                tokio::runtime::Runtime::new()
+                    .unwrap()
+                    .block_on(async move {
+                        let mut out = Vec::new();
+                        for client in clients.into_iter().flatten() {
+                            out.push(client.get(&url).send().await.unwrap().status().as_u16());
+                        }
+                        out
+                    })
+            };
+            assert_eq!(status(Some("direct")), [204; 4], "direct 应当直连");
+            assert_eq!(status(None), [299; 3], "没填的账号应当走环境变量里的代理");
+            return;
+        }
+        // 既当目标又当代理:经代理来的请求行带完整地址,回 299;直连来的回 204。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let mut s = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let code = if buf[..n].starts_with(b"GET http://") {
+                    "299 Proxied"
+                } else {
+                    "204 Direct"
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {code}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+            }
+        });
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "http::tests::direct_ignores_proxies_from_the_environment",
+            ])
+            .env(CHILD, &addr)
+            .env("HTTP_PROXY", format!("http://{addr}"))
+            .env("http_proxy", format!("http://{addr}"))
+            .env_remove("REQUEST_METHOD")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+    }
+
     /// TLS 后端默认必须是 native-tls(OpenSSL)。
     #[test]
     fn native_tls_is_the_default_backend() {
@@ -323,6 +391,8 @@ mod tests {
 // ─────────────────────────────────────────────────────────────────────────────
 // 按代理分桶的客户端缓存
 // ─────────────────────────────────────────────────────────────────────────────
+
+use crate::kiro::credential::{PROXY_DIRECT, parse_proxy_url};
 
 /// 客户端种类。三种在超时/协议/解压上的取值不同,不能混用同一个实例。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -357,10 +427,19 @@ fn with_proxy(
 ) -> reqwest::Client {
     let built = match proxy {
         None => b.build(),
+        // 显式直连:连 HTTPS_PROXY 这类环境变量里的代理也不走。
+        Some((url, _, _)) if url.eq_ignore_ascii_case(PROXY_DIRECT) => b.no_proxy().build(),
         Some((url, user, pass)) => match reqwest::Proxy::all(url) {
             Ok(mut p) => {
-                if let (Some(u), Some(pw)) = (user, pass) {
-                    p = p.basic_auth(u, pw);
+                match (user, pass) {
+                    (Some(u), Some(pw)) => p = p.basic_auth(u, pw),
+                    // 只有用户名也是合法的认证方式,按空密码发;地址里自带认证的以地址为准。
+                    (Some(u), None)
+                        if parse_proxy_url(url).is_some_and(|a| a.username.is_none()) =>
+                    {
+                        p = p.basic_auth(u, "");
+                    }
+                    _ => {}
                 }
                 b.proxy(p).build()
             }
@@ -368,8 +447,8 @@ fn with_proxy(
                 // 代理地址不合法时**不静默直连**:那会让这个账号在运营者以为走代理的情况下
                 // 从主 IP 发出去,是最糟的一种"看起来配好了"。这里大声报错并仍然直连,
                 // 因为拒绝构造客户端会让整个账号不可用——两害相权,记日志更可诊断。
+                // 不打印地址:解析不了的地址里可能夹着密码。
                 tracing::error!(
-                    proxy = %url,
                     "代理地址无法解析,该客户端将直连——请检查 proxyUrl(支持 http/https/socks5)"
                 );
                 b.build()
@@ -415,8 +494,19 @@ pub fn axios_for(cred: &crate::kiro::credential::Credential) -> reqwest::Client 
     client_of(Kind::Axios, effective_proxy_of(cred))
 }
 
+/// 该账号有自己的出口(配了代理、经全局兜底,或显式直连)时返回它的控制面客户端;
+/// 没有则返回 `None`,由调用方用默认客户端。
+pub fn unary_if_own_exit(cred: &crate::kiro::credential::Credential) -> Option<reqwest::Client> {
+    effective_proxy_of(cred).map(|p| client_of(Kind::Unary, Some(p)))
+}
+
+/// 选客户端用的代理键。显式直连记成 `"direct"`,与「没配代理」区分开:后者仍可能走环境变量
+/// 里的代理,前者不走任何代理。
 fn effective_proxy_of(
     cred: &crate::kiro::credential::Credential,
 ) -> Option<(String, Option<String>, Option<String>)> {
+    if cred.forces_direct() {
+        return Some((PROXY_DIRECT.to_string(), None, None));
+    }
     cred.effective_proxy(crate::kiro::provider::config_proxy_url().as_deref())
 }

@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.23.1-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.2-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -61,6 +61,7 @@
 
 | 日期 | 更新內容 |
 |------|----------|
+| 2026-12-24 | v0.23.2 - 🛠️ **修復編輯帳號時改代理不生效**。改完立即生效並儲存;編輯框能看到目前的代理,也能清除;無法使用的代理位址會直接提示,不再顯示儲存成功。 |
 | 2026-12-24 | v0.23.1 - 🛠️ **修正管理面板的 Gemini 接入範例**。舊範例照抄會回傳 404;現在位址只填到連接埠,介面版本另外指定為 `v1beta`。同時精簡原始碼註解,其餘行為不變。 |
 | 2026-12-12 | v0.23.0 - 🎯 **預設 Kiro CLI 版本更新到 3.10.2**。預設 `kiroCliVersion` `3.3.0` → `3.10.2`,其餘行為不變。對話/模型列表/餘額/聯網搜尋均已驗證可用。CLI 端點仍為可選項,預設仍 ide-runtime。 |
 | 2026-12-12 | v0.22.0 - 🎯 **預設 Kiro IDE 版本更新到 1.7.25**。預設 `kiroVersion` `1.4.178` → `1.7.25`、內建 agent 執行時(KAS) `0.66.102-hotfix.1` → `0.66.164`,其餘行為不變。對話/模型列表/餘額/聯網搜尋均已驗證可用。 |
@@ -223,7 +224,7 @@ docker compose logs -f
 ```bash
 # 健康檢查
 curl http://localhost:8080/health
-# {"service":"kiro2api","status":"ok","version":"0.23.1"}
+# {"service":"kiro2api","status":"ok","version":"0.23.2"}
 
 # 查看模型清單（固定短清單，不依帳號檔位過濾）
 curl http://localhost:8080/v1/models \
