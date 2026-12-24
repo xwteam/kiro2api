@@ -493,13 +493,15 @@ fn strongest(a: FailureKind, b: FailureKind) -> FailureKind {
     }
 }
 
-/// 数据面失败:分类 + **上游原始响应体**(可能为空:传输层失败,或 402 时不读体)。
+/// 数据面失败:分类 + 上游状态码 + **上游原始响应体**(可能为空:传输层失败,或 402 时不读体)。
 ///
-/// 响应体随分类一并带回,供上层写进失败/限流日志的"详情"列;只回 `FailureKind` 的话,
-/// 面板上看不到上游的错误原文。
+/// 状态码和响应体随分类一并带回,供上层写进失败/限流日志。只回 `FailureKind` 的话,429 与
+/// 5xx、断连同属 `Transient`,上层分不出来,限流日志就会漏记。
 #[derive(Debug, Clone)]
 pub struct DataPlaneFailure {
     pub kind: FailureKind,
+    /// 上游返回的 HTTP 状态码;没有收到应答(传输层失败)时为 0。
+    pub status: u16,
     /// 上游原始响应体(已按 `ERROR_BODY_CAP` 截断);无体时为空串。
     pub body: String,
 }
@@ -508,6 +510,8 @@ impl DataPlaneFailure {
     fn bare(kind: FailureKind) -> Self {
         Self {
             kind,
+            // 不带响应体的只有两种:402(额度耗尽)和传输层失败。
+            status: if kind == FailureKind::Quota { 402 } else { 0 },
             body: String::new(),
         }
     }
@@ -545,7 +549,6 @@ async fn try_endpoints(
                 //(会丢掉 `__type` 里的异常名,使分类退化)。
                 // #3:有界读取(≤ERROR_BODY_CAP),避免无界缓冲超大/恶意错误体。
                 let raw = read_body_capped(r).await;
-                // 记录真实上游状态码:它不随返回值带回,上层只能由分类反推一个代表值。
                 // 响应体截断避免日志过长。
                 tracing::warn!(
                     event = "upstream_http_error",
@@ -557,6 +560,7 @@ async fn try_endpoints(
                 // 其余终态错误按原始响应体分类后返回,并把响应体一并交给上层落库。
                 return Err(DataPlaneFailure {
                     kind: classify_with_body(status, &raw),
+                    status,
                     body: raw,
                 });
             }
@@ -1254,6 +1258,42 @@ mod tests {
             matches!(&r, Err(f) if f.kind == FailureKind::AuthInvalid),
             "invalid_grant __type → invalid, got {r:?}"
         );
+    }
+
+    /// 失败要带回上游真实状态码:429 与 5xx 同属瞬时类,只看分类就分不出限流。
+    #[tokio::test]
+    async fn endpoint_failure_carries_the_upstream_status() {
+        for (status, kind) in [
+            (429, FailureKind::Transient),
+            (500, FailureKind::Transient),
+            (402, FailureKind::Quota),
+            (401, FailureKind::AuthAmbiguous),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .mount(&server)
+                .await;
+            let eps = [Endpoint {
+                url: format!("{}/x", server.uri()),
+                origin: "AI_EDITOR",
+                target: None,
+            }];
+            let f = try_endpoints(&reqwest::Client::new(), &eps, &cred(), &imp(), b"{}")
+                .await
+                .expect_err("非 2xx 应当失败");
+            assert_eq!((f.status, f.kind), (status, kind));
+        }
+        // 没有应答:没有状态码可言。
+        let eps = [Endpoint {
+            url: "http://127.0.0.1:1/x".into(),
+            origin: "AI_EDITOR",
+            target: None,
+        }];
+        let f = try_endpoints(&reqwest::Client::new(), &eps, &cred(), &imp(), b"{}")
+            .await
+            .expect_err("连不上应当失败");
+        assert_eq!((f.status, f.kind), (0, FailureKind::Transient));
     }
 
     #[tokio::test]

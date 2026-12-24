@@ -177,6 +177,7 @@
   var langBound = false;
   var selectedIds = Object.create(null); // id -> true (selection set for batch actions)
   var balanceMap = Object.create(null);  // id -> balance response (for global-credits sum + per-row remaining)
+  var renderedIds = Object.create(null); // 上次画列表时符合筛选的账号(含其他页)
   // id -> 实时 RPM。GET /credentials 的 CredentialStatusItem **没有** rpm 字段
   // (src/admin/handler.rs account_to_item),每账号 RPM 只在 GET /rpm 的
   // byCredential 里,别去读 acc.rpm。
@@ -229,9 +230,75 @@
 
   // 该账号最近一次查到的剩余积分;没查过返回 undefined(而不是 0 —— 二者含义完全不同:
   // 前者是"还不知道",后者是"确实没额度了")。
+  // 只用于分档,展示余额用 remainingText。
   function remainingOf(acc) {
-    var b = balanceMap[String(acc.id)];
-    return b && typeof b.remaining === 'number' ? b.remaining : undefined;
+    var b = balanceOf(acc.id);
+    if (!b || typeof b.remaining !== 'number') return undefined;
+    // 后端已因额度耗尽把它挡在选号之外:余额可能是几分钟前缓存的正数,以后端为准。
+    if (b.quotaExhausted === true) return 0;
+    // 手动重置过的账号:余额仍是(可能来自缓存的)0,后端却已放行,不能凭它判成额度耗尽。
+    // 上游没给恢复时刻时后端不设门槛,那种 0 照旧算耗尽。
+    if (b.remaining <= 0 && b.nextResetAt && b.quotaExhausted === false) return undefined;
+    return b.remaining;
+  }
+
+  // 该账号查到过的余额。查完之后跨过了恢复时刻的快照作废(额度已经重置,旧数不再可信),按
+  // 「还没查过」处理,等下次查询;余额为 0 而恢复时刻已过的同样作废。nextResetAt 是 unix 秒。
+  function balanceOf(id) {
+    var b = balanceMap[String(id)];
+    var resetMs = b ? Number(b.nextResetAt) * 1000 : 0;
+    if (resetMs > 0 && resetMs <= Date.now() && (b.remaining <= 0 || b.receivedAt < resetMs)) return undefined;
+    return b;
+  }
+
+  // 收到一次余额查询结果(b 为空表示没查到):记下来,并同步这一行的剩余、徽章、重置按钮,以及
+  // 筛选条数和顶部统计。所有查余额的入口都走这里。返回是否查到。
+  function applyBalance(queried, b) {
+    var id = String(queried.id), ok = !!b && b.remaining != null;
+    // 查询期间列表可能已经刷新:以现在的账号为准,已删除的就不管了。
+    var acc = accounts.filter(function (a) { return String(a.id) === id; })[0];
+    if (!acc) return ok;
+    if (ok) { b.receivedAt = Date.now(); balanceMap[id] = b; }
+    if (statusFilter !== 'all' && (bucketOf(acc) === statusFilter) !== !!renderedIds[id]) {
+      // 该不该出现在当前筛选里,与列表画出来的不一致:重画列表和分页。
+      renderListInPlace();
+      renderStats();
+      return ok;
+    }
+    var rowSel = '.account-row[data-acct-id="' + cssEscape(id) + '"]';
+    var cell = document.querySelector(rowSel + ' .stat-n[data-bal-cell]');
+    if (cell) cell.textContent = remainingText(acc.id);
+    refreshRowBadge(acc, rowSel);
+    paintStatusFilter();
+    renderStats();
+    return ok;
+  }
+  function remainingText(id) {
+    var b = balanceOf(id);
+    return b && b.remaining != null ? fmtCredits(b.remaining) : t('common.unset');
+  }
+
+  // 换上新拉到的账号列表,并清掉只对旧列表有意义的状态。
+  function setAccounts(data) {
+    accounts = (data && (data.credentials || data.data)) || [];
+    var live = Object.create(null);
+    accounts.forEach(function (a) { live[String(a.id)] = true; });
+    [selectedIds, balanceMap].forEach(function (m) {
+      Object.keys(m).forEach(function (id) { if (!live[id]) delete m[id]; });
+    });
+    // 列表比手上的余额快照新:后端已不再标额度耗尽(比如在别处重置过),快照里的旧结论就作废。
+    // 封禁会盖住额度耗尽,那种情况看不出来,保持原样。
+    accounts.forEach(function (a) {
+      var b = balanceMap[String(a.id)];
+      if (b && b.quotaExhausted && a.statusReason !== 'quota' && a.statusReason !== 'banned') b.quotaExhausted = false;
+    });
+  }
+
+  // 重画列表但保留滚动位置:后台更新不该把运维正在看的那一屏顶走。
+  function renderListInPlace() {
+    var sy = (typeof window !== 'undefined' && window.scrollY) || 0;
+    renderList();
+    if (typeof window !== 'undefined' && window.scrollTo) window.scrollTo(0, sy);
   }
 
   function bucketOf(acc) { return accountBucket(acc, remainingOf(acc)); }
@@ -241,17 +308,10 @@
     if (typeof document !== 'undefined' && document.hidden) return;   // 页面在后台就别打了
     if (!document.getElementById('accountsList')) { stopAutoRefresh(); return; }
     api.get('/credentials').then(function (data) {
-      accounts = (data && (data.credentials || data.data)) || [];
-      var live = Object.create(null);
-      accounts.forEach(function (a) { live[String(a.id)] = true; });
-      Object.keys(selectedIds).forEach(function (id) { if (!live[id]) delete selectedIds[id]; });
-      Object.keys(balanceMap).forEach(function (id) { if (!live[id]) delete balanceMap[id]; });
-      // 保留滚动位置:静默刷新不该把运维正在看的那一屏顶走。
-      var sy = (typeof window !== 'undefined' && window.scrollY) || 0;
-      renderList();
+      setAccounts(data);
+      renderListInPlace();
       renderStats();
       updateBatchBar();
-      if (typeof window !== 'undefined' && window.scrollTo) window.scrollTo(0, sy);
       markLoaded();
     }).catch(function () {
       // 自动刷新失败不弹提示 —— 一次网络抖动不值得打断运维,下一拍会再试。
@@ -289,10 +349,12 @@
     if (autoRefreshTimer) { clearInterval(autoRefreshTimer); autoRefreshTimer = null; }
   }
 
-  // 原地替换某一行的健康徽章。行不在当前页(或已被筛掉)时静默跳过。
+  // 原地更新某一行的「重置」按钮和健康徽章。行不在当前页(或已被筛掉)时静默跳过。
   function refreshRowBadge(acc, rowSel) {
     var row = document.querySelector(rowSel);
     if (!row) return;
+    var resetBtn = row.querySelector('[data-i18n-title="acc.reset"]');
+    if (resetBtn) resetBtn.disabled = !hasResettableState(acc);
     var badge = row.querySelector('[data-health-badge]');
     if (!badge) return;
     // 原地重建内容而不是 replaceChild:后者依赖 parentNode 语义,行被重绘/移动时会静默失效,
@@ -420,7 +482,6 @@
       statusFilter = statusSel.value;
       page = 1;                       // 换筛选必须回到第一页,否则可能停在一个已不存在的页码
       renderList();
-      paintStatusFilter();            // 列表为空时 renderList 不会重画下拉,这里补一次
     });
 
     // 全选当前页 —— 也放一份在工具栏:批量条只有选中后才出现,一个都没选时点不到那里的按钮。
@@ -478,12 +539,7 @@
     var list = document.getElementById('accountsList');
     if (list) { list.innerHTML = ''; list.appendChild(elI18n('div', 'empty-state', 'common.loading')); if (K.i18n) K.i18n.apply(list); }
     return api.get('/credentials').then(function (data) {
-      accounts = (data && (data.credentials || data.data)) || [];
-      // drop selection/balance entries for accounts that no longer exist
-      var live = Object.create(null);
-      accounts.forEach(function (a) { live[String(a.id)] = true; });
-      Object.keys(selectedIds).forEach(function (id) { if (!live[id]) delete selectedIds[id]; });
-      Object.keys(balanceMap).forEach(function (id) { if (!live[id]) delete balanceMap[id]; });
+      setAccounts(data);
       page = 1;
       renderList();
       renderStats();
@@ -587,10 +643,13 @@
     list.innerHTML = '';
 
     var shown = filteredAccounts();
+    renderedIds = Object.create(null);
+    shown.forEach(function (a) { renderedIds[String(a.id)] = true; });
     if (!shown.length) {
       list.style.display = 'none';
       if (pager) pager.style.display = 'none';
       if (empty) empty.style.display = '';
+      paintStatusFilter();
       return;
     }
     list.style.display = '';
@@ -718,10 +777,7 @@
     var rpmStat = stat('accounts.col.rpm', fmtInt(rpmOf(acc.id)), 'info');
     rpmStat.querySelector('.stat-n').dataset.rpmCell = '1';
     statLine.appendChild(rpmStat);
-    var cachedBal = balanceMap[String(acc.id)];
-    var balStat = stat('acc.colRemaining',
-      (cachedBal && cachedBal.remaining != null) ? fmtCredits(cachedBal.remaining) : t('common.unset'),
-      'muted');
+    var balStat = stat('acc.colRemaining', remainingText(acc.id), 'muted');
     balStat.querySelector('.stat-n').dataset.balCell = '1';
     statLine.appendChild(balStat);
     info.appendChild(statLine);
@@ -742,7 +798,7 @@
       function () { toggleDisabled(acc); }));
 
     actions.appendChild(iconBtn('wallet', 'acc.balance', null, function () {
-      showBalance(acc, balStat.querySelector('.stat-n'));
+      showBalance(acc);
     }));
     // 用量 — the FileText button opens the account's USAGE dialog (a distinct
     // popup from balance). Failure/throttle logs remain reachable via the
@@ -750,8 +806,8 @@
     actions.appendChild(iconBtn('fileText', 'acc.viewUsage', null, function () { showUsage(acc); }));
     actions.appendChild(iconBtn('pencil', 'common.edit', null, function () { openAddEditForm(acc); }));
     var resetBtn = iconBtn('refreshCw', 'acc.reset', null, function () { resetStrikes(acc); });
-    // 有过失败、或挂着封禁结论,按钮就得能点。不能只看 failureCount:它是进程内的累计
-    // 失败数,重启后从 0 计,而封禁结论会落盘,要靠重置清掉。
+    // 有过失败、或挂着封禁 / 额度耗尽的结论,按钮就得能点。不能只看 failureCount:它是进程内的
+    // 累计失败数,重启后从 0 计,而这两种结论会落盘,要靠重置清掉。
     if (!hasResettableState(acc)) resetBtn.disabled = true;
     actions.appendChild(resetBtn);
     var delBtn = iconBtn('trash', acc.disabled ? 'common.delete' : 'acc.deleteNeedDisable', 'is-danger', function () { deleteAccount(acc); });
@@ -781,7 +837,7 @@
   // click-to-edit priority (数字越小越优先). Commits via POST
   // /credentials/{id}/priority; Enter saves, Escape cancels.
   function priorityStat(acc) {
-    var current = acc.priority != null ? acc.priority : (acc.weight != null ? acc.weight : 0);
+    var current = acc.priority != null ? acc.priority : 999;
     var s = el('div', 'account-stat neutral is-link');
     var nSpan = el('span', 'stat-n', String(current));
     s.appendChild(nSpan);
@@ -813,7 +869,7 @@
       s.classList.remove('is-link');
       s.innerHTML = '';
       var inp = el('input', 'acct-inline-input'); inp.type = 'number'; inp.min = '0';
-      inp.value = String(acc.priority != null ? acc.priority : (acc.weight != null ? acc.weight : 0));
+      inp.value = String(acc.priority != null ? acc.priority : 999);
       s.appendChild(inp);
       inp.focus(); inp.select();
       inp.addEventListener('keydown', function (e) {
@@ -869,11 +925,12 @@
     grid.appendChild(statCard('acc.statAvailable', fmtInt(available), 'ok'));
 
     // 全局积分 — sum of fetched balances; shows "已查询 X/N" progress
-    var queried = Object.keys(balanceMap).length;
-    var sum = 0;
+    var queried = 0, sum = 0;
     Object.keys(balanceMap).forEach(function (id) {
-      var b = balanceMap[id];
-      if (b && typeof b.remaining === 'number') sum += b.remaining;
+      var b = balanceOf(id);
+      if (!b) return;
+      queried++;
+      if (typeof b.remaining === 'number') sum += b.remaining;
     });
     var creditsCard = statCard('acc.statCredits', queried > 0 ? fmtCredits(sum) : '—', 'credits');
     var sub = el('div', 'acct-stat-sub');
@@ -947,10 +1004,12 @@
   //
   // 刻意不是"全选全部账号":当前页看得见的才是运维正在审视的那一批,一键选中一大批
   // 看不见的行,随后一个批量删除下去,后果不可挽回。要跨页操作就先用筛选缩小范围。
+  // 只选页面上真正显示着的行,不按筛选条件重新算:两者之间状态可能已经变了,不能选中用户
+  // 没看到的账号。
   function selectCurrentPage() {
-    var shown = filteredAccounts();
-    var start = (page - 1) * PAGE_SIZE;
-    shown.slice(start, start + PAGE_SIZE).forEach(function (a) { selectedIds[String(a.id)] = true; });
+    Array.prototype.forEach.call(document.querySelectorAll('#accountsList .account-row[data-acct-id]'), function (row) {
+      selectedIds[row.getAttribute('data-acct-id')] = true;
+    });
     renderList();
     updateBatchBar();
   }
@@ -1024,12 +1083,8 @@
         return;
       }
       var acc = enabled[i++];
-      var authFailed = false;
-      api.get('/credentials/' + acc.id + '/balance').then(function (b) {
-        if (b && b.remaining != null) { balanceMap[String(acc.id)] = b; ok++; }
-        else fail++;
-      }).catch(function (e) {
-        fail++;
+      var authFailed = false, got = null;
+      api.get('/credentials/' + acc.id + '/balance').then(function (b) { got = b; }).catch(function (e) {
         // 401 = admin key 已失效,api.js 已清掉本地钥匙并弹出登录浮层;403 也按鉴权失败处理。
         //
         // 这时**绝不能**照旧 next():剩下的请求同样会 401,而每个 401 都会再触发
@@ -1039,16 +1094,7 @@
         // 顺带把令牌自增,让正等着接手的下一轮(手动/自动)也一起作废。
         if (authFailed) { autoQueryToken++; stop(); return; }
         if (cancelled()) { stop(); return; }
-        // update the matching row's remaining cell if it is on-screen
-        var rowSel = '.account-row[data-acct-id="' + cssEscape(String(acc.id)) + '"]';
-        var node = document.querySelector(rowSel + ' .stat-n[data-bal-cell]');
-        var b = balanceMap[String(acc.id)];
-        if (node && b && b.remaining != null) node.textContent = fmtCredits(b.remaining);
-        // 余额可能把这一行从"健康"改判成"额度耗尽",徽章与筛选条数都要跟着走 ——
-        // 否则查完信息,剩余列显示 0 而徽章还挂着绿色的「健康」。
-        refreshRowBadge(acc, rowSel);
-        paintStatusFilter();
-        renderStats();
+        if (applyBalance(acc, got)) ok++; else fail++;
         next();
       });
     }
@@ -1124,12 +1170,8 @@
         return;
       }
       var acc = sel[i++];
-      api.get('/credentials/' + acc.id + '/balance').then(function (b) {
-        if (b && b.remaining != null) { balanceMap[String(acc.id)] = b; ok++; } else fail++;
-      }).catch(function () { fail++; }).then(function () {
-        var node = document.querySelector('.account-row[data-acct-id="' + cssEscape(String(acc.id)) + '"] .stat-n[data-bal-cell]');
-        var b = balanceMap[String(acc.id)];
-        if (node && b && b.remaining != null) node.textContent = fmtCredits(b.remaining);
+      api.get('/credentials/' + acc.id + '/balance').catch(function () { return null; }).then(function (b) {
+        if (applyBalance(acc, b)) ok++; else fail++;
         if (i < sel.length) setTimeout(step, 2000); else step();
       });
     }
@@ -1139,7 +1181,10 @@
   // 「重置」是否可用:累计失败数大于 0,或被判为封禁(封禁不随时间解除,要靠重置清掉)。
   // failureCount 是累计失败数,不是连续失败数。
   function hasResettableState(a) {
-    return Number(a.failureCount) > 0 || a.statusReason === 'banned';
+    if (Number(a.failureCount) > 0 || a.statusReason === 'banned' || a.statusReason === 'quota') return true;
+    // 刚查余额时后端把它挡在了选号之外,列表要等下次刷新才会标出来。
+    var b = balanceOf(a.id);
+    return !!b && b.quotaExhausted === true;
   }
 
   // 恢复异常 — reset every selected account that passes hasResettableState
@@ -1202,7 +1247,7 @@
   // The 余额 (wallet) button opens balance ONLY: subscription / current usage /
   // limit / remaining / used-% meter / next-reset. Usage is a SEPARATE dialog
   // (showUsage) — the two are intentionally distinct popups.
-  function showBalance(acc, cellEl) {
+  function showBalance(acc) {
     var body = el('div');
     body.appendChild(elI18n('div', 'empty-state', 'common.loading'));
     openModal({ title: t('bal.title') + ' — ' + (acc.email || acc.nickname || ('#' + acc.id)), bodyEl: body, size: 'lg' });
@@ -1231,9 +1276,7 @@
       resetRow.appendChild(el('span', 'account-info-value', fmtEpoch(b.nextResetAt)));
       body.appendChild(resetRow);
 
-      // update the row's remaining cell + cache for the 全局积分 card
-      if (cellEl && b.remaining != null) cellEl.textContent = fmtCredits(b.remaining);
-      if (b.remaining != null) { balanceMap[String(acc.id)] = b; renderStats(); }
+      applyBalance(acc, b);
 
       if (K.i18n) K.i18n.apply(body);
     }).catch(function (e) {
@@ -1324,8 +1367,8 @@
       var strip = el('div', 'usage-strip');
       // 总请求数 (recordsData.total)
       strip.appendChild(usItem(fmtInt(totalRequests), 'usg.totalRequests'));
-      // 本页 Tokens — 入 X / 出 Y (formatTokens)
-      strip.appendChild(usItem('入 ' + formatTokens(sumIn) + ' / 出 ' + formatTokens(sumOut), 'usg.pageTokens'));
+      // 本页 Tokens — 输入 X / 输出 Y (formatTokens)
+      strip.appendChild(usItem(t('usg.inN', { n: formatTokens(sumIn) }) + ' / ' + t('usg.outN', { n: formatTokens(sumOut) }), 'usg.pageTokens'));
       // 本页费用 ($sum.toFixed(4))
       strip.appendChild(usItem(formatCost(sumCost), 'usg.pageCost', 'us-cost'));
       // 本页 Credits (sum creditsUsed ?? cost/0.72; + 省 X if saved>0)
@@ -1362,8 +1405,8 @@
           card.appendChild(el('div', 'ubm-model ' + usageModelColor(model), model));
           var meta = el('div', 'ubm-meta');
           meta.appendChild(el('span', null, t('usg.reqCount', { n: m.requests })));
-          meta.appendChild(el('span', null, '入 ' + formatTokens(m.inputTokens)));
-          meta.appendChild(el('span', null, '出 ' + formatTokens(m.outputTokens)));
+          meta.appendChild(el('span', null, t('usg.inN', { n: formatTokens(m.inputTokens) })));
+          meta.appendChild(el('span', null, t('usg.outN', { n: formatTokens(m.outputTokens) })));
           meta.appendChild(el('span', 'ubm-cost', formatCost(m.cost)));
           card.appendChild(meta);
           grid.appendChild(card);
@@ -1558,6 +1601,17 @@
       phKey: cur.hasProxyPassword ? 'edit.profileArnConfigured' : 'accForm.proxyPassword', autocomplete: 'new-password'
     }));
     g.appendChild(row);
+    // 明确的清除入口。只清空用户名不够:有的代理只用密码、没有用户名,用户名框本来就是空的。
+    if (cur.proxyUsername || cur.hasProxyPassword) {
+      var clearRow = el('div', 'form-check');
+      var clear = el('input'); clear.type = 'checkbox'; clear.id = 'accProxyClearAuth';
+      var clearLabel = elI18n('label', null, 'edit.proxyClearAuth'); clearLabel.setAttribute('for', clear.id);
+      clear.addEventListener('change', function () {
+        row.querySelectorAll('input').forEach(function (i) { i.disabled = clear.checked; });
+      });
+      clearRow.appendChild(clear); clearRow.appendChild(clearLabel);
+      g.appendChild(clearRow);
+    }
     g.appendChild(elI18n('div', 'form-hint', hintKey));
     return g;
   }
@@ -1572,6 +1626,17 @@
   function saveErrorText(e) {
     var key = PROXY_ERRORS[e.message];
     return key ? t(key) : (e.message || t('common.error'));
+  }
+
+  // 单个新增的收尾。账号已存在时后端也回成功(duplicate:true),但什么都没改:要说清楚,
+  // 并留着弹窗,别让人以为刚填的内容存下了。
+  function afterAdd(r, m, save) {
+    if (r && r.duplicate) {
+      api.toast(t('acc.dupNotSaved', { id: r.credentialId }), 'error');
+      save.disabled = false;
+      return;
+    }
+    api.toast(t('acc.saved'), 'success'); m.close(); loadAccounts();
   }
 
   // ---------- add / edit form ----------
@@ -1597,7 +1662,7 @@
 
     form.appendChild(formField('accForm.nickname', 'accNick', 'text', acc.nickname || '', { phKey: 'edit.nicknamePh' }));
     form.appendChild(formField('accForm.email', 'accEmail', 'text', acc.email || '', { phKey: 'edit.emailPh' }));
-    form.appendChild(formField('accForm.weight', 'accWeight', 'number', acc.weight != null ? acc.weight : (acc.priority != null ? acc.priority : 1), { phKey: 'edit.weightPh', hintKey: 'edit.weightHint' }));
+    form.appendChild(formField('accForm.weight', 'accWeight', 'number', acc.weight != null ? acc.weight : 1, { phKey: 'edit.weightPh', hintKey: 'edit.weightHint' }));
 
     // Region 配置 (auth + api)
     var regionRow = el('div', 'form-row');
@@ -1652,10 +1717,15 @@
       var mid = fval('accMachineId'); if (mid) payload.machineId = mid;
       // 代理地址和用户名是回填的,清空就是真要清除,空串照发(后端按清除处理)。
       var purl = fval('accProxyUrl'); if (purl !== (acc.proxyUrl || '')) payload.proxyUrl = purl;
-      var puser = fval('accProxyUser'); if (puser !== (acc.proxyUsername || '').trim()) payload.proxyUsername = puser;
-      var ppass = fval('accProxyPass'); if (ppass) payload.proxyPassword = ppass;
+      var clearAuth = document.getElementById('accProxyClearAuth');
+      if (clearAuth && clearAuth.checked) {
+        payload.proxyUsername = '';   // 后端据此连密码一起清掉
+      } else {
+        var puser = fval('accProxyUser'); if (puser !== (acc.proxyUsername || '').trim()) payload.proxyUsername = puser;
+        var ppass = fval('accProxyPass'); if (ppass) payload.proxyPassword = ppass;
+      }
       var w = fval('accWeight');
-      if (w !== '' && Number(w) !== (acc.weight != null ? acc.weight : (acc.priority != null ? acc.priority : 1))) {
+      if (w !== '' && Number(w) !== (acc.weight != null ? acc.weight : 1)) {
         var nw = parseInt(w, 10);
         if (isNaN(nw) || nw < 0) { api.toast(t('edit.weightInvalid'), 'error'); return; }
         payload.weight = nw;
@@ -1723,7 +1793,7 @@
     form.appendChild(formField('accForm.profileArn', 'accProfileArn', 'text', '', { phKey: 'add.profileArnPh', hintKey: 'add.profileArnHint' }));
 
     // 优先级
-    form.appendChild(formField('accForm.priority', 'accPriority', 'number', '0', { phKey: 'add.priorityPh', hintKey: 'add.priorityHint' }));
+    form.appendChild(formField('accForm.priority', 'accPriority', 'number', '', { phKey: 'add.priorityPh', hintKey: 'add.priorityHint' }));
 
     // Machine ID
     form.appendChild(formField('accForm.machineId', 'accMachineId', 'text', '', { phKey: 'add.machineIdPh', hintKey: 'add.machineIdHint' }));
@@ -1768,7 +1838,8 @@
         authRegion: fval('accAuthRegion') || undefined,
         apiRegion: fval('accApiRegion') || undefined,
         profileArn: fval('accProfileArn') || undefined,
-        priority: parseInt(fval('accPriority'), 10) || 0,
+        // 留空就不传,由后端取缺省值 999;填 0 是有意要它最优先,照传。
+        priority: fval('accPriority') === '' ? undefined : (parseInt(fval('accPriority'), 10) || 0),
         machineId: fval('accMachineId') || undefined,
         proxyUrl: fval('accProxyUrl') || undefined,
         proxyUsername: fval('accProxyUser') || undefined,
@@ -1781,7 +1852,7 @@
         if (isApiKey) payload.kiroApiKey = ksk;
       save.disabled = true;
       api.post('/credentials', payload)
-        .then(function () { api.toast(t('acc.saved'), 'success'); m.close(); loadAccounts(); })
+        .then(function (r) { afterAdd(r, m, save); })
         .catch(function (e) { api.toast(saveErrorText(e), 'error'); save.disabled = false; });
     });
   }
@@ -1822,7 +1893,7 @@
         authMethod: 'social',
         email: fval('wcEmail') || undefined,
         nickname: fval('wcNick') || undefined
-      }).then(function () { api.toast(t('acc.saved'), 'success'); m.close(); loadAccounts(); })
+      }).then(function (r) { afterAdd(r, m, save); })
         .catch(function (e) { api.toast(e.message || t('common.error'), 'error'); save.disabled = false; });
     });
   }
@@ -1907,7 +1978,7 @@
         apiRegion: region ? region.trim() : undefined,
         email: fval('lcEmail') || undefined,
         nickname: fval('lcNick') || undefined
-      }).then(function () { api.toast(t('acc.saved'), 'success'); m.close(); loadAccounts(); })
+      }).then(function (r) { afterAdd(r, m, save); })
         .catch(function (e) { api.toast(e.message || t('common.error'), 'error'); save.disabled = false; });
     });
   }
@@ -2135,6 +2206,10 @@
       if (typeof v === 'string') { v = v.trim(); return v || undefined; }
       return (v != null && v !== '') ? v : undefined;
     };
+    var num = function (k) {
+      if (creds && typeof creds[k] === 'number') return creds[k];
+      return typeof acc[k] === 'number' ? acc[k] : undefined;
+    };
     var refreshToken = pick('refreshToken');
     if (!refreshToken || typeof refreshToken !== 'string') return null;
     var clientId = pick('clientId'), clientSecret = pick('clientSecret');
@@ -2149,7 +2224,8 @@
       machineId: pick('machineId'),
       authRegion: pick('authRegion') || pick('region'),
       apiRegion: pick('apiRegion'),
-      priority: (typeof acc.priority === 'number') ? acc.priority : undefined
+      priority: num('priority'),
+      weight: num('weight')
     };
   }
 
@@ -2281,7 +2357,13 @@
         .then(function (r) {
           r = r || {};
           var added = r.added != null ? r.added : tokens.length;
-          api.toast(t('login2.addedN', { n: added }), 'success');
+          var failed = r.failed || [];
+          if (!r.duplicate && !failed.length) api.toast(t('login2.addedN', { n: added }), 'success');
+          else {
+            // 有重复或失败时把三个数都说清楚,失败的附上第一条原因。
+            api.toast(t('login2.importResult', { n: added, dup: r.duplicate || 0, fail: failed.length }) +
+              (failed.length ? ' — ' + failed[0].error : ''), failed.length ? 'error' : 'info');
+          }
           m.close(); loadAccounts();
         })
         .catch(function (e) { ptImport.disabled = false; api.toast(e.message || t('common.error'), 'error'); });

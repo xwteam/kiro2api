@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.23.2-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.3-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -61,6 +61,7 @@
 
 | 日期 | 更新內容 |
 |------|----------|
+| 2026-12-24 | v0.23.3 - 🛠️ **修復一批小問題**。限流日誌不再漏記 429;額度耗盡的帳號重啟後不再顯示為健康;批次匯入會使用寫明的優先級和權重;聯網搜尋支援串流回傳;新增已存在的帳號會說明沒有儲存;代理認證可以單獨清除;用量彈窗跟隨介面語言。 |
 | 2026-12-24 | v0.23.2 - 🛠️ **修復編輯帳號時改代理不生效**。改完立即生效並儲存;編輯框能看到目前的代理,也能清除;無法使用的代理位址會直接提示,不再顯示儲存成功。 |
 | 2026-12-24 | v0.23.1 - 🛠️ **修正管理面板的 Gemini 接入範例**。舊範例照抄會回傳 404;現在位址只填到連接埠,介面版本另外指定為 `v1beta`。同時精簡原始碼註解,其餘行為不變。 |
 | 2026-12-12 | v0.23.0 - 🎯 **預設 Kiro CLI 版本更新到 3.10.2**。預設 `kiroCliVersion` `3.3.0` → `3.10.2`,其餘行為不變。對話/模型列表/餘額/聯網搜尋均已驗證可用。CLI 端點仍為可選項,預設仍 ide-runtime。 |
@@ -97,16 +98,18 @@
 
 ### 🔄 帳號池與令牌自癒
 
-- **多帳號輪詢**：`priority`（等權輪詢，預設）與 `balanced`（按 `weight` 加權）兩種策略，可在管理面板執行期切換
-- 每帳號獨立 RPM 限流、分級冷卻；連續失敗按類別（永久失效 / 歧義驗證 / 配額 / 瞬時）差異化處置
+- **多帳號調度**：`priority`（預設，持續使用目前帳號，不可用時再切換，先選優先級數字小的）與 `balanced`（按 `weight` 加權輪詢）兩種策略，可在管理面板執行期切換
+- 每帳號獨立 RPM 限流；失敗按類別（憑證失效 / 原因不明的 `401`/`403` / 額度耗盡 / 被上游停用 / 瞬時失敗）分別處理
 - token 到期**自動記憶體刷新**（單飛協調，避免並發刷新級聯 401），刷新成功原子落盤 `credentials.json`
 - 支援 Builder ID 裝置碼 / IAM SSO 授權碼 / 社交令牌三種登入流，憑證可 drop-in 現有 Kiro 資料
 
-### 🔀 端點回退與跨帳號重試
+### 🔀 失敗重試與帳號切換
 
-- Kiro IDE → CodeWhisperer → AmazonQ 多端點按序回退，`429`/網路錯自動切換
-- 帳號級失敗自動跨帳號重試；確定性請求錯誤（如不支援的模型 `INVALID_MODEL_ID`）**不瞎重試、不誤傷帳號**，直接把上游原因回給客戶端
-- body-aware 失敗分類：只有真正的憑證失效才永久停用，配額/風控/限流一律冷卻自癒
+- 上游入口由 `upstreamEndpoint` 選擇（`ide-runtime` 預設 / `ide` / `cli`），每種用戶端身分只有一個對話入口
+- 遇到 `429`、`5xx` 或網路錯誤時，退避後換帳號重試，一次請求最多嘗試 3 個帳號；額度耗盡、模型不支援、帳號配置不被接受不占次數
+- 請求本身有錯（如上下文過長）**不重試、不誤傷帳號**，直接把上游原因回給客戶端
+- 同一帳號連續 3 次瞬時失敗（`429`、`5xx`、網路錯誤）後冷卻 90 秒，到點自動恢復
+- 真正的憑證失效會永久停用；額度耗盡、被上游停用，或連續 2 次原因不明的 `401`/`403` 時也會停用，後三種可用「重設」解除
 
 ### 🖥 Web 管理面板
 
@@ -128,7 +131,7 @@
 ### 🧭 模型名映射
 
 - 客戶端傳入的模型名按**小寫子字串**匹配到 Kiro 內部模型（未匹配到 → `400`）
-- 協議端點的 `/models` 傳回一份**寫死的**常用 id 短清單，**不依帳號訂閱檔位過濾**（列出的模型仍可能回 `400`）；要看帳號實際授權的動態並集請用 `GET /api/admin/models`
+- 協議端點的 `/models` 傳回同一份**內建模型目錄**，**不依帳號訂閱檔位過濾**（列出的模型仍可能回 `400`）；要看帳號實際授權的動態並集請用 `GET /api/admin/models`
 
 ### ⚡ 高效能架構
 
@@ -224,9 +227,9 @@ docker compose logs -f
 ```bash
 # 健康檢查
 curl http://localhost:8080/health
-# {"service":"kiro2api","status":"ok","version":"0.23.2"}
+# {"service":"kiro2api","status":"ok","version":"0.23.3"}
 
-# 查看模型清單（固定短清單，不依帳號檔位過濾）
+# 查看模型清單（內建目錄，不依帳號檔位過濾）
 curl http://localhost:8080/v1/models \
   -H "Authorization: Bearer sk-你的API金鑰"
 
@@ -370,7 +373,7 @@ resp = client.chat.completions.create(
 
 | 方法 | 端點 | 功能 |
 |------|------|------|
-| GET | `/models` | 模型清單（寫死的短清單，不依帳號檔位過濾） |
+| GET | `/models` | 模型清單（內建目錄，不依帳號檔位過濾） |
 | POST | `/chat/completions` | 對話補全（串流傳回 `chat.completion.chunk` + `[DONE]`，含工具/圖片） |
 
 ### OpenAI Responses（`/v1/responses` 或 `/openai/v1/responses`）
@@ -385,14 +388,14 @@ resp = client.chat.completions.create(
 |------|------|------|
 | POST | `/v1/messages` | Messages（串流/工具/圖片） |
 | POST | `/v1/messages/count_tokens` | token 估算 |
-| GET | `/claude/v1/models` | 模型清單（Anthropic 形狀，避開與 OpenAI `/v1/models` 衝突；同為寫死的短清單，且與 OpenAI／Gemini 那兩份內容不一致） |
+| GET | `/claude/v1/models` | 模型清單（Anthropic 形狀，避開與 OpenAI `/v1/models` 衝突；內容與 OpenAI／Gemini 那兩份一致） |
 | POST | `/claude/v1/messages` · `.../count_tokens` | 顯式前綴變體 |
 
 ### Gemini 原生（`/v1beta` 或 `/gemini/v1beta`）
 
 | 方法 | 端點 | 功能 |
 |------|------|------|
-| GET | `/models` | 模型清單（寫死的短清單，不依帳號檔位過濾） |
+| GET | `/models` | 模型清單（內建目錄，不依帳號檔位過濾） |
 | POST | `/models/{m}:generateContent` | 內容生成（非串流） |
 | POST | `/models/{m}:streamGenerateContent` | 串流生成（`?alt=sse`，camelCase） |
 
@@ -425,7 +428,7 @@ resp = client.chat.completions.create(
 | `HOST` | ❌ | `127.0.0.1`（映像內建 `0.0.0.0`） | 監聽位址 |
 | `PORT` | ❌ | `8080` | 服務連接埠（compose 的連接埠映射與健康檢查都跟隨該值） |
 | `REGION` | ❌ | `us-east-1` | 僅供 `GET /api/admin/config` 的配置展示；**不影響實際呼叫**——資料面與令牌刷新的 region 取自帳號 `profileArn`，其次該帳號自身的 `region` 欄位，最後回落寫死的 `us-east-1` |
-| `LOAD_BALANCING_MODE` | ❌ | `priority` | 負載平衡：`priority`（等權輪詢）/ `balanced`（按 weight 加權） |
+| `LOAD_BALANCING_MODE` | ❌ | `priority` | 負載平衡：`priority`（持續使用目前帳號，不可用時再切換，先選優先級數字小的）/ `balanced`（按 weight 加權輪詢） |
 | `MAX_RPM_PER_CREDENTIAL` | ❌ | `0` | 每帳號每分鐘請求上限，`0` = 無限 |
 | `CREDENTIALS_PATH` | ❌ | `credentials.json`（相對 `-c` 設定檔所在目錄解析，容器內即 `/app/data/credentials.json`） | 憑證檔案路徑；被命令列 `--credentials` 覆蓋 |
 | `KIRO_API_KEY` | ❌ | 無 | 用一個 Kiro API Key（`ksk_` 開頭）直接啟動服務：啟動時併入帳號池並落盤，同名 key 不重複匯入。掛載卷裡沒有憑證檔案時靠它就能跑 |
@@ -462,13 +465,13 @@ resp = client.chat.completions.create(
 
 1. **對外部署務必設定 `API_KEY` 與 `ADMIN_API_KEY`**：`API_KEY` 留空且未建立任何 API-KEY 時協議端點開放存取（啟動會告警，發出第一條 API-KEY 後即收口）；`adminApiKey`/`apiKey` 都不設時 `/api/admin/*` 同樣開放，憑證、API-KEY、驗證設定都能被任意改寫。`/admin`、`/user` 面板本體始終不驗證（真正的閘在其 `/api/**` 介面上）；裸機部署慎改 `HOST=0.0.0.0`。
 
-2. **可用模型取決於帳號訂閱檔位**：免費檔（KIRO FREE）通常只授權 `claude-sonnet-4.5`；請求不支援的模型傳回 `400`（`INVALID_MODEL_ID`），不瞎重試、不誤傷帳號。
+2. **可用模型取決於帳號訂閱檔位**：免費檔（KIRO FREE）通常只授權 `claude-sonnet-4.5`；請求不支援的模型時會先換帳號，全部帳號都不支援才傳回 `400`（`INVALID_MODEL_ID`），不誤傷帳號。
 
-3. **令牌自癒**：token 到期自動記憶體刷新並原子落盤 `credentials.json`；真正的憑證失效才永久停用，配額/風控/限流一律冷卻自癒。
+3. **令牌自癒**：token 到期自動記憶體刷新並原子落盤 `credentials.json`。同一帳號連續 3 次瞬時失敗（`429`、`5xx`、網路錯誤）後冷卻 90 秒，到點自動恢復。真正的憑證失效會永久停用；額度耗盡、被上游停用，或連續 2 次原因不明的 `401`/`403` 時也會停用，後三種可用「重設」解除。
 
 4. **串流輸出**：四種協議均支援串流；`stream:false` 時服務內部仍解碼事件流，收集完畢後一次性傳回完整 JSON。上游報錯或串流中途傳輸中斷（連線重置 / 讀取逾時 / 分塊未收尾）時，一律以該協議自身的錯誤事件收束（Anthropic `error` 事件、OpenAI 錯誤 chunk 且不補 `[DONE]`、Responses `response.failed`、Gemini 錯誤區塊），**絕不會被當成正常完成**；**上游自己**判定截斷（它自己的長度預算或上下文耗盡）時如實回報截斷原因（`max_tokens` / `length` / `MAX_TOKENS` / `incomplete`）——這與客戶端傳的 `max_tokens` / `maxOutputTokens` 無關，那些參數**相容接受但不轉發給上游、不會限制回應長度**（詳見 [API.md](API.md)）。
 
-5. **網路環境**：部署伺服器需能存取 AWS CodeWhisperer/Kiro 端點（`*.amazonaws.com`）。
+5. **網路環境**：部署伺服器需能存取 AWS CodeWhisperer/Kiro 端點（`*.kiro.dev` 為預設入口，以及 `*.amazonaws.com`）；互動式登入還會用到 `*.awsapps.com`。
 
 ---
 
@@ -477,10 +480,10 @@ resp = client.chat.completions.create(
 - [x] 四協議前端（OpenAI / Anthropic / OpenAI-Responses / Gemini）
 - [x] Anthropic Messages 中樞母格式 + 統一中轉核心
 - [x] 串流（SSE）+ 函式呼叫真透傳 + 圖片多模態
-- [x] Kiro 帳號池（多帳號輪詢、分級冷卻、負載平衡）
+- [x] Kiro 帳號池（多帳號調度、冷卻、負載平衡）
 - [x] 令牌單飛自動刷新 + 原子落盤
-- [x] 端點回退（Kiro/CodeWhisperer/AmazonQ）+ 跨帳號重試
-- [x] body-aware 失敗分類（永久失效才停用，其餘冷卻自癒）
+- [x] 失敗退避 + 跨帳號重試
+- [x] 失敗分類處理（瞬時失敗冷卻後自動恢復，憑證失效永久停用）
 - [x] 統一驗證閘（Bearer / x-api-key / x-goog-api-key / `?api_key=` / `?token=` / `?key=`）
 - [x] Web 管理面板（憑證/登入/API-KEY/用量/日誌/餘額/設定）
 - [x] 使用者面板（持有者用自身 API-KEY 登入）
@@ -510,7 +513,7 @@ kiro2api 主要由個人維護，歡迎透過程式碼、文件、修復或 PR �
 
 ## 🙏 致謝
 
-感謝所有在 [Issues](https://github.com/xwteam/kiro2api/issues) 裡提交 bug 復現、日誌、相容性回饋和功能建議的使用者。這些回饋直接推動了帳號池、令牌自癒、端點回退、多協議相容、Web 面板等核心能力的迭代。
+感謝所有在 [Issues](https://github.com/xwteam/kiro2api/issues) 裡提交 bug 復現、日誌、相容性回饋和功能建議的使用者。這些回饋直接推動了帳號池、令牌自癒、失敗重試、多協議相容、Web 面板等核心能力的迭代。
 
 ---
 

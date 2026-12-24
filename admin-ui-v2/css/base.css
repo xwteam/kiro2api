@@ -534,6 +534,8 @@ textarea.form-control { min-height: 120px; resize: vertical; }
 .form-row > .form-group { flex: 1; min-width: 160px; }
 .form-check { display: flex; align-items: center; gap: 0.5rem; }
 .form-check input { width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer; }
+.form-check label { font-size: 0.875rem; cursor: pointer; }
+.form-control:disabled { opacity: 0.55; cursor: not-allowed; }
 
 /* ===== badges ===== */
 .badge {

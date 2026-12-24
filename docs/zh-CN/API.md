@@ -99,12 +99,11 @@ cat data/config.json | grep apiKey
 
 | 状态码 | 说明 |
 |--------|------|
-| 400 | 下列成因都不误伤账号，其中 ①～⑤ 不重试，⑥ 先换号：①**模型名在本网关本地映射不上**——体为 `无法识别的模型名: <你传的名字>`，类型 `invalid_request_error`，**不含** `INVALID_MODEL_ID` 字样；②**上游确定性拒绝该模型**（账号档位无权），上游 reason 码即 `INVALID_MODEL_ID`，原样转出。另外，四种协议的对话端点在请求体解析失败时也回 `400`（已改写成各自 SDK 认得的错误形状）；③**请求体超过上游长度上限**——上游 reason 码 `CONTENT_LENGTH_EXCEEDS_THRESHOLD`,体为「Input is too long…」并说明该错误不会自愈(客户端每轮重发完整历史,下一轮只会更长),需缩短上下文或新开会话。**此类同样不重试、不误伤账号**(v0.7.12 前它被误判为瞬时错误,会被跨账号重试一遍并给每个账号记一次失败)；④**消息里有工具调用却没有工具定义**——上游 reason 码 `TOOL_CONFIG_MISSING`。正常情况下不该出现:中枢会从对话历史里把调用过的工具名补成最小规格再发出(见下「工具规格的历史补全」),这一档是兜底,同样不重试、不误伤账号  ⑤**上游版本不受支持**：全局配置错误，不重试、不换号、不计账号失败，以协议原生错误形状返回。⑥**`profileArn` 缺失、无效或查不到**：只关当前账号，不罚号，先换下一个账号再试，全池都不行才以 400 返回说明。 |
+| 400 | 下列成因都不误伤账号，其中 ①③④⑤ 不重试，②⑥ 先换号：①**模型名在本网关本地映射不上**——体为 `无法识别的模型名: <你传的名字>`，类型 `invalid_request_error`，**不含** `INVALID_MODEL_ID` 字样；②**账号不支持该模型**（账号档位无权，上游 reason 码 `INVALID_MODEL_ID`）——先换下一个账号再试，全池都不支持才以 400 返回说明。另外，四种协议的对话端点在请求体解析失败时也回 `400`（已改写成各自 SDK 认得的错误形状）；③**请求体超过上游长度上限**——上游 reason 码 `CONTENT_LENGTH_EXCEEDS_THRESHOLD`,体为「Input is too long…」并说明该错误不会自愈(客户端每轮重发完整历史,下一轮只会更长),需缩短上下文或新开会话。**此类同样不重试、不误伤账号**(v0.7.12 前它被误判为瞬时错误,会被跨账号重试一遍并给每个账号记一次失败)；④**消息里有工具调用却没有工具定义**——上游 reason 码 `TOOL_CONFIG_MISSING`。正常情况下不该出现:中枢会从对话历史里把调用过的工具名补成最小规格再发出(见下「工具规格的历史补全」),这一档是兜底,同样不重试、不误伤账号  ⑤**上游版本不受支持**：全局配置错误，不重试、不换号、不计账号失败，以协议原生错误形状返回。⑥**`profileArn` 缺失、无效或查不到**：只关当前账号，不罚号，先换下一个账号再试，全池都不行才以 400 返回说明。 |
 | 401 | 认证失败，API Key 无效或缺失（已配置 `apiKey` 时）；管理端创建的 API-KEY 被停用 / 过期同样是 `401`。协议路由与 `/api/admin/*` 的 `401` 体恒为 Anthropic 形状的 `authentication_error`（见上方例外说明）；`/api/user/*` 的 `401` 则是 `{"error":"…"}` |
 | 402 | 该 API-KEY 的**消费额度已达或超上限**（体恒为 Anthropic 形状的 `billing_error`，见上方例外说明）。仅对管理端创建、且设了 `spendingLimit` 的 key 生效；用全局 `apiKey` 调用不会命中 |
 | 404 | 管理端点的 `{id}` 不存在：账号回 `{"error":"account not found","id":…}`，API-KEY 回 `{"error":"api key not found","id":…}`，登录会话回 `{"success":false,"error":"login session not found or expired"}` |
 | 422 | 请求体反序列化失败（缺必填字段 / 类型不符），axum 默认拒收，`text/plain` 纯文本。出现在带 body 提取器的端点上：`/api/admin/*` 与 `POST /api/user/login`（四个协议对话端点与 `/v1/messages/count_tokens` 已自行接管拒收、改回各自形状的 `400`）（`/api/user/*` 的其余端点只收 query，参数类型不符是 `400` 而非 `422`） |
-
 
 > **v0.21.0: IDE 新地址端点(默认)**
 >
@@ -166,7 +165,7 @@ cat data/config.json | grep apiKey
 >   忘光、再拿用户的请求去重新发现(前几次会失败)。现在重启仍记得,**到点自动回池**,
 >   不必手工重置。恢复时刻优先取余额接口的 `nextResetAt`。管理面「重置」会清掉该标记。
 > - **服务端内置搜索 `web_search` 已真正实现**。只声明这一个工具时,本服务会截住请求、
->   调上游 MCP 端点,并返回 `server_tool_use` + `web_search_tool_result` 两个内容块。
+>   调上游 MCP 端点,并返回 `server_tool_use` + `web_search_tool_result` 两个内容块;`stream: true` 时以 SSE 事件流返回(自 v0.23.3 起)。
 >   混着其它工具时不接管(那种请求由模型决定调哪个)。搜索失败返回空结果集而非 5xx。
 > **v0.14.0:`tlsBackend` 可在配置里切换**
 > `"tlsBackend": "native-tls"`(默认)或 `"rustls"`,改配置重启即生效。两者的 CA 处理不同:
@@ -187,7 +186,7 @@ cat data/config.json | grep apiKey
 > **v0.12.0:选号优先级与多档位共存**
 > - `priority`(数字越小越优先)**现在真正参与选号**:Priority 档换号时取优先级最小的可用账号。
 >   此前它只是 `weight` 的别名、从不参与,「设置优先级」在默认档位下是空操作。
->   **所有导入的账号一律 `999`(最低)**,要更高请手工设置
+>   **没写 `priority` 的账号一律 `999`**,要更高请在新增或导入时写明,或手工设置
 >   (`POST /api/admin/credentials/{id}/priority`)。
 > - 池里混着不同订阅档位(FREE / API-Key 等)时,某个模型只有部分账号支持是正常的:
 >   `/v1/models` 返回的是全池**并集**。请求这类模型时本服务会自动跳过不支持它的账号;
@@ -217,7 +216,7 @@ cat data/config.json | grep apiKey
 > 同一个账号的**数据面、令牌刷新、余额查询、模型清单、后台续期一律走同一个出口**。
 > 配置文件里的代理地址无法解析时会记 `error` 日志,并改用没有配置代理时的默认出口;通过管理接口提交的,
 > 自 v0.23.2 起直接返回 `400`。
-| 429 | **只来自上游限流**，包括上游于 HTTP 200 事件流开局或中途下发 `ThrottlingException` 异常帧或 `throttlingError` / `ThrottlingException` 错误事件时映射。本地的 `MAX_RPM_PER_CREDENTIAL` **不会**产生 `429`：超过该上限只是让这个账号本轮选不中，全部账号都选不中才落到 `503`（见下行）。上游在 HTTP 层直接回的 `429` 也**不**原样透出——自 v0.10.0 起它被判为**瞬时限流**(退避后重试,不惩罚账号;此前被误判为配额耗尽并让账号吃长冷却),重试用尽后以 `502` 收尾。据自己设的 RPM 上限去监控 `429` 是等不到的 |
+| 429 | 可用账号的额度都已耗尽，或上游报告限流且换账号后仍未恢复。流式响应开始之后才出现的限流以流内错误事件告知，状态码仍是 `200`。上游在 HTTP 层直接返回的 `429` 按瞬时失败处理：退避后换账号重试，同一账号连续 3 次后冷却 90 秒，重试用尽后返回 `502`。本地的 `MAX_RPM_PER_CREDENTIAL` 不会产生 `429`，全部账号都超限时返回 `503` |
 | 502 | 上游 Kiro 失败（含跨账号重试用尽后的最后一个账号级错误）。上游连接不复用（`Connection: close`），固定使用 HTTP/1.1，TLS 后端默认 native-tls（可用 `tlsBackend` 切换）。瞬态失败（网络抖动/5xx/限流）换账号前指数退避 200ms→2s + 抖动；账号级失败（令牌失效/额度耗尽）不退避，直接换下一个账号。 |
 | 503 | 无可用账号（全部冷却 / 禁用 / **超本地 RPM 上限**），或日志端点未启用（`logCapacity=0`） |
 
@@ -228,25 +227,25 @@ cat data/config.json | grep apiKey
 | 传入含 | 解析为 |
 |--------|--------|
 | `sonnet`（+`4.6`/`sonnet-5`） | `claude-sonnet-4.5`（/`-4.6`/`-5`） |
-| `opus`（+`4.5`/`4.7`/`4.8`） | `claude-opus-4.6`（/对应） |
+| `opus`（+`4.5`/`4.7`/`4.8`/`opus-5`） | `claude-opus-4.6`（/对应） |
 | `haiku` / `fable` | `claude-haiku-4.5` / `claude-fable-5` |
 | `deepseek` / `glm` / `qwen` | `deepseek-3.2` / `glm-5` / `qwen3-coder-next` |
 | `minimax`（+`2.5`） | `minimax-m2.1`（/`-m2.5`） |
 | `gpt`+`terra`/`luna`/`sol`/`5.6` | `gpt-5.6-terra`/`-luna`/`-sol` |
 | `auto` | `auto` |
 
-三个协议的 `/models` 端点（`GET /v1/models`、`GET /claude/v1/models`、`GET /v1beta/models`）返回的是**同一份编译期目录**（共 17 条，顺序一致，只是各自换成本协议的条目形状）。目录内容与上表**一一对应**——列出来的每个 id 都是本地映射认得的名字，唯一不在列表里的可用名是路由别名 `auto`。因此"先列模型、再拿列出的 id 发请求"这条客户端标准流程在本服务上成立，不会列出一个调用即 `400` 的名字。目录全量（即三个端点的返回顺序）：
+三个协议的 `/models` 端点（`GET /v1/models`、`GET /claude/v1/models`、`GET /v1beta/models`）返回的是**同一份编译期目录**（目前 18 个模型，顺序一致，只是各自换成本协议的条目形状）。目录内容与上表**一一对应**——列出来的每个 id 都是本地映射认得的名字，唯一不在列表里的可用名是路由别名 `auto`。因此"先列模型、再拿列出的 id 发请求"这条客户端标准流程在本服务上成立，不会列出一个调用即 `400` 的名字。目录全量（即三个端点的返回顺序）：
 
-`claude-sonnet-4.5`、`claude-sonnet-4.6`、`claude-sonnet-5`、`claude-opus-4.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-haiku-4.5`、`claude-fable-5`、`deepseek-3.2`、`glm-5`、`qwen3-coder-next`、`minimax-m2.1`、`minimax-m2.5`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-5.6-sol`。
+`claude-sonnet-4.5`、`claude-sonnet-4.6`、`claude-sonnet-5`、`claude-opus-4.5`、`claude-opus-4.6`、`claude-opus-4.7`、`claude-opus-4.8`、`claude-opus-5`、`claude-haiku-4.5`、`claude-fable-5`、`deepseek-3.2`、`glm-5`、`qwen3-coder-next`、`minimax-m2.1`、`minimax-m2.5`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-5.6-sol`。
 
 > [!TIP]
-> **可用模型取决于账号订阅档位**：免费档（KIRO FREE）通常只授权 `claude-sonnet-4.5`，opus/GPT 等需更高档位。协议侧的 `/models` 是**编译期常量**，**不读账号池、也不打上游、更不按订阅档位过滤**，所以它答的是"本网关认得哪些模型名"，不是"你的账号能用哪些"：列表里的模型若不在你账号的授权范围内，请求照样返回 `400`（上游 reason 码 `INVALID_MODEL_ID`）。要看**账号实际授权**的集合，用 `GET /api/admin/models`——它在上游模型并集缓存命中时返回各账号 `ListAvailableModels` 的并集（缓存为空时回落到同一份 17 条目录）。
+> **可用模型取决于账号订阅档位**：免费档（KIRO FREE）通常只授权 `claude-sonnet-4.5`，opus/GPT 等需更高档位。协议侧的 `/models` 是**编译期常量**，**不读账号池、也不打上游、更不按订阅档位过滤**，所以它答的是"本网关认得哪些模型名"，不是"你的账号能用哪些"：列表里的模型若不在你账号的授权范围内，请求照样返回 `400`（上游 reason 码 `INVALID_MODEL_ID`）。要看**账号实际授权**的集合，用 `GET /api/admin/models`——它在上游模型并集缓存命中时返回各账号 `ListAvailableModels` 的并集（缓存为空时回落到同一份 18 条目录）。
 
 ## OpenAI 兼容 API
 
 ### GET /v1/models
 
-获取模型列表——本网关的**完整目录全量**（17 条），编译期常量，不读账号池、不打上游，故可用性仍受账号档位限制（详见上文提示）。也可使用带前缀路径 `/openai/v1/models`。
+获取模型列表——本网关的**完整目录全量**（18 条），编译期常量，不读账号池、不打上游，故可用性仍受账号档位限制（详见上文提示）。也可使用带前缀路径 `/openai/v1/models`。
 
 **请求**：
 ```bash
@@ -254,7 +253,7 @@ curl http://localhost:8080/v1/models \
   -H "Authorization: Bearer sk-你的API密钥"
 ```
 
-**响应**：下面就是**全部** 17 条与它们的固定顺序。每条的 `created` 恒为常量 `1700000000`、`owned_by` 恒为 `"kiro2api"`（占位值，既不是真实发布时间也不是真实归属方）：
+**响应**：下面就是**全部** 18 条与它们的固定顺序。每条的 `created` 恒为常量 `1700000000`、`owned_by` 恒为 `"kiro2api"`（占位值，既不是真实发布时间也不是真实归属方）：
 ```json
 {
   "object": "list",
@@ -266,6 +265,7 @@ curl http://localhost:8080/v1/models \
     {"id": "claude-opus-4.6", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.7", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.8", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
+    {"id": "claude-opus-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-haiku-4.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-fable-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "deepseek-3.2", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
@@ -555,7 +555,7 @@ data: {"type":"response.completed","sequence_number":8,"response":{...}}
 
 ### GET /claude/v1/models
 
-获取模型列表（Anthropic 形状，避开与 OpenAI 裸路径 `/v1/models` 冲突）。**id 与顺序同 `GET /v1/models` 逐条相同**——同一份 17 条目录，只是换成 Anthropic 的条目形状并多了 `display_name`。
+获取模型列表（Anthropic 形状，避开与 OpenAI 裸路径 `/v1/models` 冲突）。**id 与顺序同 `GET /v1/models` 逐条相同**——同一份 18 条目录，只是换成 Anthropic 的条目形状并多了 `display_name`。
 
 **请求**：
 ```bash
@@ -563,7 +563,7 @@ curl http://localhost:8080/claude/v1/models \
   -H "Authorization: Bearer sk-你的API密钥"
 ```
 
-**响应**：`has_more` 恒为 `false`（目录一次发完，本服务不做游标分页），`first_id` / `last_id` 即目录首尾；每条的 `created_at` 恒为常量 `"2026-01-01T00:00:00Z"`（占位，不是真实发布时间）。下例**只截取了首二条与末一条**，中间 14 条按上文目录顺序同形排列：
+**响应**：`has_more` 恒为 `false`（目录一次发完，本服务不做游标分页），`first_id` / `last_id` 即目录首尾；每条的 `created_at` 恒为常量 `"2026-01-01T00:00:00Z"`（占位，不是真实发布时间）。下例**只截取了首二条与末一条**，中间 15 条按上文目录顺序同形排列：
 ```json
 {
   "data": [
@@ -665,7 +665,7 @@ curl -X POST http://localhost:8080/v1/messages/count_tokens \
 
 ### GET /v1beta/models
 
-获取模型列表。也可使用带前缀路径 `/gemini/v1beta/models`。**id 与顺序同 `GET /v1/models` 逐条相同**——同一份 17 条目录，换成 Gemini 的条目形状。
+获取模型列表。也可使用带前缀路径 `/gemini/v1beta/models`。**id 与顺序同 `GET /v1/models` 逐条相同**——同一份 18 条目录，换成 Gemini 的条目形状。
 
 **请求**：
 ```bash
@@ -673,7 +673,7 @@ curl http://localhost:8080/v1beta/models \
   -H "Authorization: Bearer sk-你的API密钥"
 ```
 
-**响应**：`name` 为 `models/<id>`；每条的 `supportedGenerationMethods` 恒为 `["generateContent","streamGenerateContent"]` 这两项；**没有** `displayName` 字段（本服务不下发，序列化时整键省略）。下例**只截取了首末各一条**，中间 15 条按上文目录顺序同形排列：
+**响应**：`name` 为 `models/<id>`；每条的 `supportedGenerationMethods` 恒为 `["generateContent","streamGenerateContent"]` 这两项；**没有** `displayName` 字段（本服务不下发，序列化时整键省略）。下例**只截取了首末各一条**，中间 16 条按上文目录顺序同形排列：
 ```json
 {
   "models": [
@@ -779,7 +779,7 @@ Authorization: Bearer <adminApiKey>
 
 ### PUT /api/admin/config/client-identity
 
-三个字段均可省略；版本必须是三段非空 ASCII 数字，以点分隔（例如 `1.4.178`），端点只接受 `ide` / `cli`。校验失败返回 400 `{"error":"invalid client identity"}`；配置读写失败返回 500。只写入请求里给出的字段，其他字段与密钥原样保留；不改变运行中的配置，重启后生效。响应与 `GET` 相同。仅更改 IDE 版本不会切换新服务，需选择 CLI。
+三个字段均可省略；版本必须是三段非空 ASCII 数字，以点分隔（例如 `1.4.178`），端点只接受 `ide-runtime` / `ide` / `cli`。校验失败返回 400 `{"error":"invalid client identity"}`；配置读写失败返回 500。只写入请求里给出的字段，其他字段与密钥原样保留；不改变运行中的配置，重启后生效。响应与 `GET` 相同。仅更改 IDE 版本不会切换端点，需修改 `upstreamEndpoint`。
 
 ```http
 PUT /api/admin/config/client-identity
@@ -832,28 +832,31 @@ curl http://localhost:8080/api/admin/credentials \
 ```
 
 > [!NOTE]
-> 账号池是**每次请求**现选账号，并不存在一个持久的"当前账号"：`currentId` 恒为 `-1`、每行的 `isCurrent` 恒为 `false`，两个字段是给未来的粘性选择模式预留的。请勿依赖它们做判断。
+> `priority` 模式会持续使用同一个账号，`isCurrent` 标出当前正在使用的那个；服务刚启动、还没有处理请求时，或在 `balanced` 模式下，它不代表当前账号。顶层的 `currentId` 固定为 `-1`，请勿使用。
 
-`healthStatus` 为 `healthy` / `warning`(有失败计数但仍会被选中)/ `unhealthy`(在冷却窗口内、或已被上游封禁)/ `disabled`(已关闭)。> **`failureCount` 是累计失败数,`throttleCount` 是限流事件条数。** 两者曾经错位:前者装的是连续失败连击数(成功一次或进冷却即清零),后者装的是累计失败数——于是被封禁的账号显示成「限流 1、失败 0」,把「账号被停用」错报成「歇一会儿就好」。
+`healthStatus` 为 `healthy` / `warning`(有失败计数但仍会被选中)/ `unhealthy`(在冷却窗口内、已被上游停用,或额度耗尽且未到恢复时刻)/ `disabled`(已关闭,或运行期间因额度耗尽、鉴权失败被停用)。
 
-`statusReason` 记录**最近一次失败的原因**——`none` / `banned`(被上游停用)/ `quota` / `token_expired` / `throttled` / `refresh_denied`——答「为什么不能用」。
+> **`failureCount` 是累计失败数,`throttleCount` 是限流事件条数。** 两者曾经错位:前者装的是连续失败连击数(成功一次或进冷却即清零),后者装的是累计失败数——于是被上游停用的账号显示成「限流 1、失败 0」,把「账号被停用」错报成「歇一会儿就好」。
 
-> **`banned` 会真正把账号挡在池外**,其余原因只影响展示。冷却是计时器,到点自动回池;封禁是上游给的结论(原话为「账号已锁定,请联系客服验证身份」),不随时间解除。若只按计时器放行,冷却一过账号就重新入选、再失败、再冷却,循环烧真实请求,而 `available` 还把它算作可用——面板一边挂着「封禁」、计数一边说没事,两个数字互相矛盾。因此封禁账号不被选中、不计入 `available`、`healthStatus` 报 `unhealthy`。它不会自愈(永远等不到那次成功来清标签),**唯一出口是面板的「重置」**(`POST /api/admin/credentials/{id}/reset`,会一并清掉该结论)。其余原因仍在账号下次成功时自动清空。该结论随 `credentials.json` 落盘(`statusReason` 键)、重启后还原——只活在内存里的话,每次发版都会把它抹掉、账号悄悄回池。**strike 计数与冷却截止时刻仍不落盘**:那两个是计时器,重启从零开始无非早重试一次;结论不同,它决定账号能不能进池。
+`statusReason` 是**账号当前不可用的原因,或最近一次失败的原因**——`none` / `banned`(被上游停用)/ `quota` / `token_expired` / `throttled` / `refresh_denied`。额度未到恢复时刻时直接显示 `quota`,不一定发生过失败。
 
-> **v0.10.0 起,被判不可用的账号一律不再自行回池。** 此前只有 `banned` 是这样;额度耗尽(402)
-> 走 30 分钟冷却、连续两次无明确失效信号的 401/403 走 5 分钟冷却,到点都会自动回到轮转里,
-> 拿必然失败的账号反复重试。现在这两类与 `banned` 一样停止使用。
-> 与 `banned` 的区别在于**持久性**:它们只置内存态,重启或「重置」即复活,不把上游一次
-> 权限抖动变成永久损失;`banned` 则随 `statusReason` 落盘。
-> 429 不在此列——它已改判为瞬时限流(退避重试,不罚账号)。
+> **以下账号不会被选中，也不计入 `available`：**
+> - `banned`：上游已停用该账号。结论随 `credentials.json` 保存，重启后仍然有效，只能用「重置」解除。
+> - `quota`：额度耗尽。恢复时刻会保存，在此之前账号不可选，重启也一样。到点后自动恢复；如果账号是在处理请求时因额度耗尽被停用的，还需要「重置」或重启，或等到没有其他账号可选时自动重试。
+> - 连续两次没有明确原因的 `401` / `403`：停用，「重置」或重启后恢复；没有其他账号可选时也会自动重试。
+> - 冷却中：`429`、`5xx` 和网络错误按瞬时失败退避重试，连续 3 次后冷却 90 秒，到点自动恢复。这两种失败共用一个计数，成功一次就清零，也不保存。
+>
+> 「重置」对应 `POST /api/admin/credentials/{id}/reset`。其余 `statusReason` 只用于展示，账号下次成功后清除。
 
 ### POST /api/admin/credentials
 
-新增、修改及批量导入均可选 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批量导入的嵌套 `credentials` 字段优先于外层；未知 `provider` 会被忽略。账号级 `endpoint`（`ide` / `cli`）只在凭据文件支持，覆盖全局端点；这些管理接口不接收该字段。账号列表的 `hasProfileArn` 仅显示是否存在，不泄露 ARN。
+新增、修改及批量导入均可选 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批量导入的嵌套 `credentials` 字段优先于外层；未知 `provider` 会被忽略。账号级 `endpoint`（`ide-runtime` / `ide` / `cli`）只在凭据文件支持，覆盖全局端点；这些管理接口不接收该字段。账号列表的 `hasProfileArn` 仅显示是否存在，不泄露 ARN。
 
 新增一条凭据入池并落盘。
 
-**必填的只有 `refreshToken`**（`authMethod` 为 `idc` 时还需 `clientId` + `clientSecret`）。本端点**不接受** access token 与到期时间——它们由首次自动刷新时补齐；多余的键会被**静默忽略**（不报错）。可选键：`authMethod`、`email`、`nickname`、`clientId`、`clientSecret`、`profileArn`、`priority`、`weight`、`authRegion`、`apiRegion`、`machineId`、`proxyUrl`、`proxyUsername`、`proxyPassword`。
+**必填的只有 `refreshToken`**（`authMethod` 为 `idc` 时还需 `clientId` + `clientSecret`）。本端点**不接受** access token 与到期时间——它们由首次自动刷新时补齐；多余的键会被**静默忽略**（不报错）。可选键：`authMethod`、`email`、`nickname`、`clientId`、`clientSecret`、`profileArn`、`priority`、`weight`、`authRegion`、`apiRegion`、`machineId`、`proxyUrl`、`proxyUsername`、`proxyPassword`。`priority` 缺省 `999`，`weight` 缺省 `1`，两者互不折算。
+
+账号已在池里时（同一个 `refreshToken` 或 `kiroApiKey`）返回 `200` 且 `duplicate: true`，`credentialId` 为已有账号，提交的内容**不会**保存。
 
 **用 Kiro API Key(`ksk_…`)导入**是另一条路:传 `kiroApiKey`(也认别名 `ksk`)**代替** `refreshToken`。这类凭据的 key **本身就是数据面 bearer** —— 不换取令牌、不刷新、不过期,完全不走 OAuth 链路,故无需 `refreshToken`/`clientId`/`clientSecret`,也不必给 `expiresAt`。
 
@@ -874,7 +877,6 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 
 反过来,**声明了 `authMethod: api_key` 却没给 `kiroApiKey`** 的凭据配置自相矛盾:它取不到 bearer,又被判定为 API Key 凭据(故不刷新),留在池里只会在跨账号重试里反复空转。此类凭据**加载时即被禁用**,且**「重置」拒绝救活它** —— 重置只清 strike/冷却/结论,改不了配置本身,复活后立刻重新走回同一条错误路径。出路是改对配置再重启。
 
-
 **请求**：
 ```bash
 curl -X POST http://localhost:8080/api/admin/credentials \
@@ -889,7 +891,7 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 
 ### PUT /api/admin/credentials/{id}
 
-新增、修改及批量导入均可选 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批量导入的嵌套 `credentials` 字段优先于外层；未知 `provider` 会被忽略。账号级 `endpoint`（`ide` / `cli`）只在凭据文件支持，覆盖全局端点；这些管理接口不接收该字段。账号列表的 `hasProfileArn` 仅显示是否存在，不泄露 ARN。
+新增、修改及批量导入均可选 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批量导入的嵌套 `credentials` 字段优先于外层；未知 `provider` 会被忽略。账号级 `endpoint`（`ide-runtime` / `ide` / `cli`）只在凭据文件支持，覆盖全局端点；这些管理接口不接收该字段。账号列表的 `hasProfileArn` 仅显示是否存在，不泄露 ARN。
 
 更新已有凭据。
 
@@ -929,7 +931,7 @@ curl -X DELETE http://localhost:8080/api/admin/credentials/12345 \
 
 ### POST /api/admin/credentials/{id}/disabled
 
-启用/禁用账号。请求体 `{"disabled": <布尔>}`，该字段**必填**（缺失 `422`）。改的是**内存态**、不落盘，重启后复位为 `credentials.json` 里的值。旧路径 `POST /admin/api/accounts/{id}/enable|disable` 是本端点的别名，见文末「旧管理端点」。
+启用/禁用账号。请求体 `{"disabled": <布尔>}`，该字段**必填**（缺失 `422`）。立即生效并写入 `credentials.json`，重启后保持不变。旧路径 `POST /admin/api/accounts/{id}/enable|disable` 是本端点的别名，见文末「旧管理端点」。
 
 **请求**：
 ```bash
@@ -949,7 +951,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/disabled \
 
 ### POST /api/admin/credentials/{id}/priority
 
-设置账号优先级——它**就是**池内权重（`balanced` 策略下越大分到的流量越多），小于 1 会被钳到 1。请求体只有 `{"priority": <整数>}`，`priority` **必填**（缺失返回 `422`）；本端点**没有**独立的 `weight` 字段，多传会被静默忽略。要显式设权重请改用 `PUT /api/admin/credentials/{id}` 传 `{"weight": N}`。
+设置账号的选号优先级：**数字越小越优先**，缺省 `999`，负数按 `0` 处理，在 `priority` 模式下生效。它与权重 `weight`（`balanced` 模式下越大分到的流量越多）互不影响。请求体只有 `{"priority": <整数>}`，`priority` **必填**（缺失返回 `422`）；本端点**没有**独立的 `weight` 字段，多传会被静默忽略。要显式设权重请改用 `PUT /api/admin/credentials/{id}` 传 `{"weight": N}`。
 
 **请求**：
 ```bash
@@ -961,7 +963,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/priority \
 
 ### POST /api/admin/credentials/{id}/reset
 
-清失败计数 / 冷却。
+清除连续失败计数和冷却（累计的 `failureCount` 不变），并解除因额度耗尽、鉴权失败或被上游停用造成的停用；管理员关闭或凭据失效而永久禁用的账号不受影响。
 
 **请求**：
 ```bash
@@ -971,11 +973,11 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/reset \
 
 ### POST /api/admin/credentials/batch-import
 
-新增、修改及批量导入均可选 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批量导入的嵌套 `credentials` 字段优先于外层；未知 `provider` 会被忽略。账号级 `endpoint`（`ide` / `cli`）只在凭据文件支持，覆盖全局端点；这些管理接口不接收该字段。账号列表的 `hasProfileArn` 仅显示是否存在，不泄露 ARN。
+新增、修改及批量导入均可选 `provider`（`social`、`builder_id`、`idc`、`api_key`）和 `profileArn`。批量导入的嵌套 `credentials` 字段优先于外层；未知 `provider` 会被忽略。账号级 `endpoint`（`ide-runtime` / `ide` / `cli`）只在凭据文件支持，覆盖全局端点；这些管理接口不接收该字段。账号列表的 `hasProfileArn` 仅显示是否存在，不泄露 ARN。
 
 批量导入凭据；逐条规整 / 校验 / 落盘，返回逐项结果与计数。
 
-顶层请求体**必须**是 `{"data": …}` 对象（缺 `data` 键直接 `422`）；`data` 本身可以是数组、KAM 的 `{accounts:[…]}` 对象或单个对象。逐项只认 `refreshToken`（必填）、`clientId`、`clientSecret`、`region` / `authRegion` / `apiRegion`、`email`、`nickname`、`machineId`、`priority`（也支持 KAM 的 `credentials: {…}` 嵌套）；`authMethod` 由 `clientId`+`clientSecret` 是否成对出现**自动推断**（成对 → `idc`，否则 `social`；只给其一即判失败），`accessToken`、`expiresAt`、`profileArn` 等键会被忽略。
+顶层请求体**必须**是 `{"data": …}` 对象（缺 `data` 键直接 `422`）；`data` 本身可以是数组、KAM 的 `{accounts:[…]}` 对象或单个对象。逐项只认 `refreshToken`（必填）、`clientId`、`clientSecret`、`region` / `authRegion` / `apiRegion`、`email`、`nickname`、`machineId`、`provider`、`profileArn`、`priority`（数字越小越优先，缺省 `999`）、`weight`（缺省 `1`）（也可以写在 KAM 的 `credentials: {…}` 里，内层优先；`email`、`nickname`、`authRegion`、`apiRegion` 只读外层）；`authMethod` 由 `clientId`+`clientSecret` 是否成对出现**自动推断**（成对 → `idc`，否则 `social`；只给其一即判失败），`accessToken`、`expiresAt` 等键会被忽略。
 
 **请求**：
 ```bash
@@ -1055,6 +1057,7 @@ curl -X POST http://localhost:8080/api/admin/login/sso-token \
 ```json
 {
   "added": 2,
+  "duplicate": 0,
   "failed": [{"lineIndex": 3, "error": "..."}]
 }
 ```
@@ -1179,7 +1182,7 @@ curl http://localhost:8080/api/admin/credentials/12345/usage/today \
 单账号近期失败 / 限流事件。两者**同形同参**：`?page=&page_size=`（缺省 `page=1`、`page_size=20`，降序、最新在前），未知 id 回空页而非 `404`。区别只在数据源与几个恒定字段：
 
 - `failure-logs`：中转过程中判为账号级**鉴权失败**的事件，`statusCode` 为 `401` 或 `403`（无从解析时按 `401` 记），`responseBody` 截断到 **2000** 字符。
-- `throttle-logs`：判为**配额/限流**的事件，`statusCode` **恒为 `429`**（写入时硬编码的常量，不是上游原样状态码），`responseBody` 截断到 **200** 字符。
+- `throttle-logs`：上游返回的 **429**，以及判为**额度耗尽**的事件，`statusCode` **恒为 `429`**（写入时硬编码的常量，不是上游原样状态码），`responseBody` 截断到 **200** 字符。
 
 两者都按账号各留最近 **500** 条（超出丢最旧的，所以这两个列表都不能当完整审计流水）。`requestType` 目前中转侧只会写 `"api"` 一个值。
 
@@ -1210,7 +1213,7 @@ curl "http://localhost:8080/api/admin/credentials/12345/throttle-logs?page=1&pag
 
 ### GET /api/admin/credentials/{id}/balance
 
-账号余额（5 分钟缓存）。
+账号余额（5 分钟缓存）。`quotaExhausted` 表示账号此刻是否因额度耗尽不可选；手动「重置」后它会变为 `false`，`remaining` 仍可能是缓存里的 `0`。
 
 **请求**：
 ```bash
@@ -1343,7 +1346,7 @@ curl http://localhost:8080/api/admin/config \
 
 ### GET /api/admin/models
 
-带 `display_name`/`type`/`max_tokens` 的模型列表（**snake_case 字段名**，同上）。取值优先级：各账号上游 `ListAvailableModels` 的**并集**（缓存命中即用）→ 并集为空时回落到与协议侧 `/models` **同一份** 17 条编译期目录，同时在后台惰性触发一次回填（单飞 + 60 秒冷却 + 有界扫描，不阻塞本次响应，下次请求才可能拿到并集）。所以本端点与协议 `/models` 现在只差一处：缓存热时它给的是**上游按档位实际授权**的并集，协议侧则恒定给目录全量。
+带 `display_name`/`type`/`max_tokens` 的模型列表（**snake_case 字段名**，同上）。取值优先级：各账号上游 `ListAvailableModels` 的**并集**（缓存命中即用）→ 并集为空时回落到与协议侧 `/models` **同一份** 18 条编译期目录，同时在后台惰性触发一次回填（单飞 + 60 秒冷却 + 有界扫描，不阻塞本次响应，下次请求才可能拿到并集）。所以本端点与协议 `/models` 现在只差一处：缓存热时它给的是**上游按档位实际授权**的并集，协议侧则恒定给目录全量。
 
 条目形状：`{id, object:"model", created, owned_by, display_name, type, max_tokens, rate_multiplier?}`。`created` 恒为常量 `1700000000`、`type` 恒为 `"chat"`；`rate_multiplier` 只有上游并集条目带该值时才出现（回落目录的条目不带）。`owned_by` 在回落条目上恒为 `"kiro2api"`，在并集条目上由 id **本地推断**（`auto` → `kiro`，含 `claude` → `anthropic`，含 `gpt` → `openai`，另有 `deepseek`/`minimax`/`glm`/`qwen`，都不匹配则 `unknown`），并非上游下发的字段。并集条目的 `max_tokens` 取上游 `tokenLimits.maxOutputTokens`，缺失（0）时按 `200000` 回落。
 
@@ -1419,7 +1422,7 @@ curl http://localhost:8080/api/admin/server-info \
 ```json
 {
   "masterApiKey": "sk-你的主密钥明文",
-  "version": "0.23.2",
+  "version": "0.23.3",
   "kiroVersion": "1.7.25",
   "rustVersion": "1.90.0",
   "runMode": "Docker",
@@ -1508,7 +1511,7 @@ curl "http://localhost:8080/api/admin/logs/stream?api_key=sk-你的管理密钥"
 
 - `GET /admin/api/stats` — `{accounts:[…], summary:{total,active,disabled,in_cooldown}}`
 - `GET /admin/api/config` — 脱敏配置（与 `GET /api/admin/config` 是**同一个 handler**，响应逐字相同）
-- `POST /admin/api/accounts/{id}/enable` | `disable` — 手动启停。这两条是 `POST /api/admin/credentials/{id}/disabled` 的**旧别名**：走同一个池方法，同样只改内存、不落盘（重启后复位为 `credentials.json` 里的值），`enable` 等价于新端点传 `{"disabled": false}`、`disable` 等价于 `{"disabled": true}`。差别只有两点：旧端点**不收请求体**（启停写在路径上，不必带 `Content-Type`），以及响应形状不同——回 `{"ok":true,"id":"12345","disabled":true}`（`id` 原样回显路径里的字符串），而不是新端点的 `{"success":true,"message":"…"}`。id 不在池内 → `404`，体 `{"error":"account not found","id":"12345"}`。
+- `POST /admin/api/accounts/{id}/enable` | `disable` — 手动启停。这两条是 `POST /api/admin/credentials/{id}/disabled` 的**旧别名**：同样立即生效并写入 `credentials.json`，重启后保持不变；`enable` 等价于新端点传 `{"disabled": false}`、`disable` 等价于 `{"disabled": true}`。差别只有两点：旧端点**不收请求体**（启停写在路径上，不必带 `Content-Type`），以及响应形状不同——回 `{"ok":true,"id":"12345","disabled":true}`（`id` 原样回显路径里的字符串），而不是新端点的 `{"success":true,"message":"…"}`。id 不在池内 → `404`，体 `{"error":"account not found","id":"12345"}`。
 
 **请求**：
 ```bash
@@ -1610,7 +1613,7 @@ curl http://localhost:8080/health
 {
   "service": "kiro2api",
   "status": "ok",
-  "version": "0.23.2"
+  "version": "0.23.3"
 }
 ```
 

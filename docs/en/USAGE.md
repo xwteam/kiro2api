@@ -33,7 +33,7 @@ Manage your Kiro (CodeWhisperer) accounts:
 1. Click **Credentials** in the sidebar
 2. View all configured accounts with their status (health, weight, failure/throttle counts, balance)
 3. **Add Account**: Bring in accounts without touching `credentials.json` — interactive **Builder ID** (device code), **IAM Identity Center (SSO)** login, **social token** import, or **batch import**. Batch import accepts one bearer/SSO token per line, or a pasted credentials array / `{accounts}` object, and processes accounts **one by one with a live display**: a progress bar and a "processing account i/N" line, running **success / duplicate / failed** counts, and a per-account status list where each row updates in real time (pending → checking → verifying → verified with that account's usage / duplicate / failed-excluded). For each account it queries the balance once (a real upstream `getUsageLimits` call) to **verify it is alive** — a live account is kept, a dead one is automatically rolled back/deleted and filtered out. It also **dedupes by `refreshToken`**: an account already in the pool is skipped, so the same account is never imported twice (which would make two credentials race the same rotating token — mutual invalidation and wasted quota). Verified accounts are saved immediately, so interrupting mid-import keeps whatever already succeeded, and the dialog cannot be closed while importing
-4. **Enable / Disable / Reset**: Toggle an account on/off or clear its cooldown state
+4. **Enable / Disable / Reset**: Toggle an account on/off (saved to `credentials.json`, so it survives a restart), or reset it to clear its failures, cooldown, and any stop caused by quota, auth errors, or an upstream suspension
 5. **Edit Priority / Weight**: Tune how the load balancer rotates the account
 6. **Check Balance**: Query the remaining credits for an account
 7. **Remove Account**: Delete an account permanently
@@ -97,7 +97,7 @@ Configure runtime behavior:
 
 1. Click **Settings** in the sidebar
 2. Modify settings that take effect immediately:
-   - **Load Balancing**: Switch between `priority` (equal-weight round-robin) and `balanced` (weighted by `weight`)
+   - **Load Balancing**: Switch between `priority` (stays on the current account and switches only when it becomes unavailable, lowest priority number first) and `balanced` (round-robin weighted by `weight`)
    - **Auth Keys**: Rotate `apiKey` / `adminApiKey` at runtime (no restart)
    - **Integration Snippets**: Copy ready-made examples per protocol × language
    - **Server Info**: Shows the master key and the kiro2api version
@@ -211,15 +211,15 @@ The models you can call depend on your **Kiro account subscription tier**. The f
 Incoming model names are matched to Kiro's internal models by **lowercase substring**. Two different `400`s follow from this, and they need different fixes:
 
 - A name that matches **nothing** is rejected by the gateway's own conversion step (message `无法识别的模型名: <name>`). No request ever reaches Kiro, so `INVALID_MODEL_ID` is *not* involved — fix the name, not the account.
-- A name that **does** map but is not authorized for the account's subscription tier is refused by the upstream with reason `INVALID_MODEL_ID`, which the service reports as `400` with `Invalid model '<name>': not available for the current account. …`.
+- A name that **does** map but is not authorized for the account's subscription tier is refused by the upstream with reason `INVALID_MODEL_ID`, which the service reports as `400` with a message starting with ``Model `<name>` is not available on any account in the pool.``
 
-Both are deterministic: the service does not blindly retry them and neither harms the account.
+The first is never retried. For the second, the next account is tried, and `400` is returned only when none supports the model. Neither penalizes the account.
 
 | Model ID | Description |
 |----------|-------------|
 | `claude-sonnet-4.5` | Claude Sonnet, available on the free tier; the recommended default |
 
-**Don't trust `/models` as a capability list**: the protocol endpoints (`/v1/models`, `/claude/v1/models`, `/v1beta/models`) each return a **fixed, hard-coded three-entry list** that is compiled into the binary — it is not filtered by your accounts' subscription tier, it is not the full set of names the service accepts, and the three lists do not even agree with each other. Use them at most as a smoke test. The real catalog is `GET /api/admin/models` (the live per-pool capability union, falling back to the full 17-model catalog); whatever id you pick, be ready to handle `400` (`INVALID_MODEL_ID`).
+**Don't trust `/models` as a capability list**: the protocol endpoints (`/v1/models`, `/claude/v1/models`, `/v1beta/models`) all return the **same built-in catalog** of 18 models, in the same order. It is compiled into the binary and is not filtered by your accounts' subscription tier. To see what your accounts offer, use `GET /api/admin/models` (the union of their upstream models, or the built-in catalog when that union is empty); whatever id you pick, be ready to handle `400` (`INVALID_MODEL_ID`).
 
 ## Third-Party Client Integration
 
@@ -382,19 +382,23 @@ When an access token expires, the service refreshes it **in memory** with single
 
 Failures are classified from the response body:
 
-- **Permanent credential failure** → the account is disabled
-- **Ambiguous auth / quota / throttle / transient** → the account is cooled down and heals on its own
+- **Invalid credentials** → the account is disabled permanently
+- **Transient failure (`429`, `5xx`, network error)** → three consecutive failures put the account in cooldown for 90 seconds, after which it recovers on its own
+- **`401` / `403` without a clear reason** → two consecutive failures disable the account; Reset or a restart restores it, and it is retried automatically when no other account is available
+- **Quota exhausted** → the account is disabled and cannot be selected before its reset time, even after a restart; Reset can bring it back early. After that it recovers on its own, unless it was disabled while handling a request and the service has not been restarted since; then it needs a Reset or a restart, or is retried automatically when no other account is available
+- **Suspended upstream** → the account is disabled until you Reset it
 
-Only genuine credential invalidation disables an account; quota, risk-control, and rate limits all recover via cooldown.
+### Failure Retry & Account Switching
 
-### Endpoint Fallback & Cross-Account Retry
-
-The upstream data plane falls back in order **Kiro IDE → CodeWhisperer → AmazonQ**, switching automatically on `429` or network errors. Account-level failures also trigger a cross-account retry. Deterministic request errors (such as an unsupported model, `INVALID_MODEL_ID`) are **not** retried and do **not** penalize the account — the upstream reason is returned to the caller directly.
+- Each client identity has a single conversation endpoint, chosen by `upstreamEndpoint` (`ide-runtime` by default, `ide` or `cli`)
+- On `429`, `5xx` or a network error, the service backs off and retries on another account, trying up to 3 accounts per request
+- If an account is out of quota, does not support the requested model, or has its configuration rejected, the service moves to the next account without using up one of those attempts
+- Errors in the request itself are **not retried and do not penalize the account**; the upstream reason goes straight back to the client
 
 ## Performance Tips
 
 1. **Use Multiple Accounts**: Distribute load across several Kiro accounts for better throughput
-2. **Pick a Load-Balancing Mode**: Use `priority` for equal-weight round-robin, or `balanced` to weight accounts by their `weight`
+2. **Pick a Load-Balancing Mode**: Use `priority` to stay on one account until it becomes unavailable, or `balanced` to spread requests by each account's `weight`
 3. **Cap Per-Account RPM**: Set `MAX_RPM_PER_CREDENTIAL` to protect each account from overload (`0` = unlimited)
 4. **Match Model to Tier**: Free-tier accounts serve `claude-sonnet-4.5`; requesting an unauthorized model just returns `400`
 5. **Enable Live Logs Sparingly**: `logCapacity` drives the ring buffer and SSE stream; keep it modest on busy deployments
@@ -412,7 +416,7 @@ The upstream data plane falls back in order **Kiro IDE → CodeWhisperer → Ama
 
 - All accounts may be disabled or cooling down
 - Check account health in **Credentials**; re-enable or reset an account
-- Only permanent credential failures disable an account — quota/throttle cases heal on their own after cooldown
+- Accounts in cooldown recover on their own; ones that are out of quota or suspended upstream can be restored with Reset
 - Add another account via the interactive login flows
 
 ### Slow Responses
@@ -420,10 +424,10 @@ The upstream data plane falls back in order **Kiro IDE → CodeWhisperer → Ama
 - Check account health status
 - Reduce concurrent requests or cap `MAX_RPM_PER_CREDENTIAL`
 - Add more accounts for load distribution
-- Confirm the server can reach the AWS CodeWhisperer/Kiro endpoints (`*.amazonaws.com`)
+- Confirm the server can reach `*.kiro.dev` (default endpoint) and `*.amazonaws.com`; interactive login also uses `*.awsapps.com`
 
 ### Model Not Found (400 `INVALID_MODEL_ID`)
 
 - Verify the model name — matching is by lowercase substring
-- Don't rely on `GET /v1/models`: it is a fixed, hard-coded list and does not reflect your pool. Query `GET /api/admin/models` for the ids this service can actually serve
+- Don't rely on `GET /v1/models`: it returns the built-in catalog and does not reflect your pool. Query `GET /api/admin/models` for the models your accounts offer
 - Model availability depends on your Kiro account subscription tier

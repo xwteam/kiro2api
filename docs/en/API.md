@@ -65,7 +65,7 @@ curl http://localhost:8080/openai/v1/models \
   -H "Authorization: Bearer sk-your-api-key"
 ```
 
-**Response** (abridged — the list has 17 entries):
+**Response** (abridged — the list has 18 entries):
 ```json
 {
   "object": "list",
@@ -80,7 +80,7 @@ curl http://localhost:8080/openai/v1/models \
 `created` is the hard-coded constant `1700000000` on every entry (not a real publication date), and `owned_by` is the literal `"kiro2api"`.
 
 > ℹ️ **All three protocol lists serve the same catalog.** `GET /openai/v1/models` (and bare `/v1/models`), `GET /claude/v1/models` and `GET /gemini/v1beta/models` are rendered from one catalog compiled into the binary, in this order:
-> `claude-sonnet-4.5`, `claude-sonnet-4.6`, `claude-sonnet-5`, `claude-opus-4.5`, `claude-opus-4.6`, `claude-opus-4.7`, `claude-opus-4.8`, `claude-haiku-4.5`, `claude-fable-5`, `deepseek-3.2`, `glm-5`, `qwen3-coder-next`, `minimax-m2.1`, `minimax-m2.5`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6-sol`.
+> `claude-sonnet-4.5`, `claude-sonnet-4.6`, `claude-sonnet-5`, `claude-opus-4.5`, `claude-opus-4.6`, `claude-opus-4.7`, `claude-opus-4.8`, `claude-opus-5`, `claude-haiku-4.5`, `claude-fable-5`, `deepseek-3.2`, `glm-5`, `qwen3-coder-next`, `minimax-m2.1`, `minimax-m2.5`, `gpt-5.6-terra`, `gpt-5.6-luna`, `gpt-5.6-sol`.
 > Only the per-protocol JSON shape differs; the ids and their order are identical. **List-then-use works**: every id above is one the gateway's model resolution accepts, so an id taken from this response never trips the gateway's own `400`.
 >
 > The list is still **compiled in, not derived from your pool**: it does not query your accounts and is therefore not filtered by subscription tier. The pool-aware view is `GET /api/admin/models`, which prefers the live per-account capability union once accounts have been probed and falls back to this very same catalog otherwise.
@@ -88,9 +88,9 @@ curl http://localhost:8080/openai/v1/models \
 > 💡 **Model Availability Guide**: which models actually *work* depends on the subscription tier of the Kiro (CodeWhisperer) accounts in your pool.
 > - Free tier (KIRO FREE): typically authorizes only `claude-sonnet-4.5`.
 > - Higher tiers unlock additional Claude-family models (opus/haiku, etc.).
-> - Requesting a model your accounts cannot serve returns a clear `400` (`INVALID_MODEL_ID`) — it is **not** retried and does **not** penalize the account.
+> - Requesting a model your accounts cannot serve returns a clear `400` (`INVALID_MODEL_ID`). If one account does not support the model, the next is tried; `400` is returned only when none does. Accounts are **not** penalized.
 >
-> So a listed id always clears the gateway but is still no guarantee *upstream*, and an unlisted id is not necessarily rejected: incoming model names are resolved by **lowercase substring match** to one of 18 internal Kiro model ids (the 17 catalog ids plus the routing alias `auto`, which the catalog does not list), and only a name matching none of them is rejected with `400` by the gateway itself. Be ready to handle `400` (`INVALID_MODEL_ID`) for any id whose tier your pool does not have. This service's streaming interface is true incremental streaming, pushing tokens as soon as they arrive over the AWS eventstream.
+> So a listed id always clears the gateway but is still no guarantee *upstream*, and an unlisted id is not necessarily rejected: incoming model names are resolved by **lowercase substring match** to one of 19 internal Kiro model ids (the 18 catalog ids plus the routing alias `auto`, which the catalog does not list), and only a name matching none of them is rejected with `400` by the gateway itself. Be ready to handle `400` (`INVALID_MODEL_ID`) for any id whose tier your pool does not have. This service's streaming interface is true incremental streaming, pushing tokens as soon as they arrive over the AWS eventstream.
 
 ### POST /openai/v1/chat/completions
 
@@ -269,7 +269,6 @@ curl -X POST http://localhost:8080/openai/v1/responses \
 > ⚠️ **These three are what map to the hub.** Items carrying any other `type` — `reasoning`, `local_shell_call` and other Responses-side artifacts — are **skipped individually** and no longer reject the whole request. A client doing multi-turn replays the *entire* previous `output`, which necessarily contains such items, so treating them as errors failed on **turn two, not turn one** (fixed in v0.7.1). Extra keys *within* an accepted item (`id`, `status`, … as returned in a previous response's `output`) are ignored, so replaying prior output items verbatim is fine.
 > ⚠️ **Built-in tools in the `tools` array are dropped.** Per the OpenAI spec a tools array carries more than `type:"function"` — `web_search`, `local_shell`, `file_search` and friends are **built-ins executed by OpenAI's own service, and by spec they have no `name` field at all**. This server's hub has no equivalent and cannot execute them, so they are **parsed, dropped, and logged as a WARN** (`responses_builtin_tool_dropped`, carrying `tool_type`) rather than failing the request (before v0.7.1 this returned `400 tools[N]: missing field name` — a single built-in killed the whole turn). **Consequence:** the model does not get that built-in capability (web search, for instance). Named `function` / `custom` tools work as before; `parameters` may be omitted and defaults to an empty object schema.
 
-
 **Not supported (explicit, not silent):** `previous_response_id` — this server does not keep server-side conversation state. Sending a **non-empty** value returns a `400` `invalid_request_error` rather than silently ignoring it (an explicit `null` or `""` is treated as absent and passes). Resend the full conversation in `input` on every request (this is what Codex CLI already does).
 
 **Response (Non-Streaming):**
@@ -374,7 +373,7 @@ These endpoints follow Anthropic Claude API format. Anthropic Messages is the **
 
 ### GET /claude/v1/models
 
-List available models. Same 17-entry catalog as the other protocol `/models` endpoints, in the same order, rendered in Anthropic's shape — see the note under [GET /openai/v1/models](#get-openaiv1models). `has_more` is always `false` (there is no cursor pagination), `first_id` / `last_id` are the catalog's first and last ids, and `created_at` is the hard-coded constant `2026-01-01T00:00:00Z` on every entry.
+List available models. Same 18-entry catalog as the other protocol `/models` endpoints, in the same order, rendered in Anthropic's shape — see the note under [GET /openai/v1/models](#get-openaiv1models). `has_more` is always `false` (there is no cursor pagination), `first_id` / `last_id` are the catalog's first and last ids, and `created_at` is the hard-coded constant `2026-01-01T00:00:00Z` on every entry.
 
 **Request:**
 ```bash
@@ -382,7 +381,7 @@ curl http://localhost:8080/claude/v1/models \
   -H "Authorization: Bearer sk-your-api-key"
 ```
 
-**Response** (abridged — `data` has 17 entries):
+**Response** (abridged — `data` has 18 entries):
 ```json
 {
   "data": [
@@ -484,7 +483,7 @@ These endpoints follow Google Gemini API format. **Responses are always camelCas
 
 ### GET /gemini/v1beta/models
 
-List available models. Same 17-entry catalog as the other protocol `/models` endpoints, in the same order — see the note under [GET /openai/v1/models](#get-openaiv1models). Each entry carries only `name` (the catalog id prefixed with `models/`) and `supportedGenerationMethods` (the same two methods on every entry); `displayName` is omitted, and there are no `description` / `inputTokenLimit` / `outputTokenLimit` fields.
+List available models. Same 18-entry catalog as the other protocol `/models` endpoints, in the same order — see the note under [GET /openai/v1/models](#get-openaiv1models). Each entry carries only `name` (the catalog id prefixed with `models/`) and `supportedGenerationMethods` (the same two methods on every entry); `displayName` is omitted, and there are no `description` / `inputTokenLimit` / `outputTokenLimit` fields.
 
 **Request:**
 ```bash
@@ -492,7 +491,7 @@ curl http://localhost:8080/gemini/v1beta/models \
   -H "Authorization: Bearer sk-your-api-key"
 ```
 
-**Response** (abridged — `models` has 17 entries):
+**Response** (abridged — `models` has 18 entries):
 ```json
 {
   "models": [
@@ -614,7 +613,7 @@ Authorization: Bearer <adminApiKey>
 
 ### PUT /api/admin/config/client-identity
 
-All three fields are optional. Versions must have three nonempty ASCII-digit components separated by dots (for example `1.4.178`); the endpoint must be `ide` or `cli`. Invalid values return 400 `{"error":"invalid client identity"}`; configuration read/write failures return 500. Only the fields present in the request are written; all other fields and keys are preserved. The running configuration is unchanged: restart to apply. The response is the same as `GET`. Changing only the IDE version does not switch to the new service; select CLI.
+All three fields are optional. Versions must have three nonempty ASCII-digit components separated by dots (for example `1.4.178`); the endpoint must be `ide-runtime`, `ide` or `cli`. Invalid values return 400 `{"error":"invalid client identity"}`; configuration read/write failures return 500. Only the fields present in the request are written; all other fields and keys are preserved. The running configuration is unchanged: restart to apply. The response is the same as `GET`. Changing only the IDE version does not change the endpoint; set `upstreamEndpoint` for that.
 
 ```http
 PUT /api/admin/config/client-identity
@@ -669,15 +668,19 @@ curl http://localhost:8080/api/admin/credentials \
 
 > **`failureCount` is the lifetime failure count and `throttleCount` the number of throttle events.** The two used to be crossed — the first carried the consecutive-failure counter (zeroed by a success or a cooldown), the second carried lifetime failures — so a banned account read "Throttles 1, Failures 0", reporting a suspended account as something that just needs a minute.
 
-`statusReason` records **why** the last failure happened — `none` / `banned` (upstream suspended the account) / `quota` / `token_expired` / `throttled` / `refresh_denied`.
+`statusReason` is why the account is currently unavailable, or why its most recent failure happened — `none` / `banned` (upstream suspended the account) / `quota` / `token_expired` / `throttled` / `refresh_denied`.
 
-> **`banned` genuinely keeps the account out of the pool**; every other reason affects presentation only. A cooldown is a timer and lapses on its own; a ban is a verdict from upstream ("we've locked your account, contact support to verify your identity") and no amount of waiting lifts it. Releasing on the timer alone means the account is picked again the moment the cooldown expires, fails again, cools down again — burning real requests in a loop — while `available` still counts it as usable: the panel says "banned" and the count says everything is fine, two numbers that contradict each other. Banned accounts are therefore not selected, not counted in `available`, and report `healthStatus: unhealthy`. They do not self-heal (the success that would clear the label can never happen), so the **only way back is the panel's Reset** (`POST /api/admin/credentials/{id}/reset`, which clears the verdict too). Every other reason still clears on the account's next success. The verdict is persisted with `credentials.json` (the `statusReason` key) and restored on load — held in memory alone, every deploy would wipe it and quietly return the account to the pool. **Strikes and the cooldown deadline are still not persisted**: those are timers, and starting them over merely retries the account a little sooner. A verdict is different — it decides whether the account is in the pool at all.
-
-
+> **The following accounts are not selected and not counted in `available`:**
+> - `banned`: upstream has suspended the account. The verdict is saved in `credentials.json`, survives a restart, and can only be lifted with Reset.
+> - `quota`: the quota is used up. The reset time is saved, and the account cannot be selected before then, even after a restart. It recovers on its own once that time passes; if it was disabled because a request ran out of quota, it also needs a Reset or a restart, or is retried automatically when no other account is available.
+> - Two consecutive `401` / `403` responses without a clear reason: disabled until a Reset or a restart; also retried automatically when no other account is available.
+> - In cooldown: `429`, `5xx` and network errors are retried with backoff as transient failures; three in a row put the account in cooldown for 90 seconds, after which it recovers on its own. These two kinds of failure share one counter, which a single success clears and which is not saved.
+>
+> Reset is `POST /api/admin/credentials/{id}/reset`. Every other `statusReason` is informational and clears on the account's next success.
 
 > **v0.21.0: IDE new endpoint (default)**
 >
-> - The old upstream host `q.{region}.amazonaws.com` has been disabled, so requests now go to the new `runtime` / `management.{region}.kiro.dev` services. `upstreamEndpoint` takes three values: `ide` (old q host, fallback only), `ide-runtime` (default), `cli`. Token refresh is unchanged.
+> - The old upstream host `q.{region}.amazonaws.com` has been disabled, so requests now go to the new `runtime` / `management.{region}.kiro.dev` services. `upstreamEndpoint` takes three values: `ide` (old q host, never switched to automatically), `ide-runtime` (default), `cli`. Token refresh is unchanged.
 > - A config without an explicit `upstreamEndpoint` uses `ide-runtime` after upgrade. Set `"ide"` to keep the old q host, or `"cli"` for the CLI endpoint.
 >
 > **v0.20.0: Client identity**
@@ -738,12 +741,13 @@ curl http://localhost:8080/api/admin/credentials \
 > **v0.15.0: two behavioural changes**
 > - **Quota exhaustion is persisted with its reset time** (credentials gain `quotaResetUnix`). It
 >   used to live only in memory, so every restart forgot it and rediscovered it using real user
->   requests, which failed in the meantime. It now survives restarts and **returns to the pool
->   automatically** at the reset time, with no manual action. The time comes from the balance
+>   requests, which failed in the meantime. It now survives restarts, and a restarted
+>   service picks the account up again once the reset time passes. The time comes from the balance
 >   API's `nextResetAt` when available. The admin "reset" control clears the marker.
 > - **The server-side `web_search` tool is now actually implemented.** When it is the only tool
 >   declared, the request is intercepted, sent to the upstream MCP endpoint, and answered with
->   `server_tool_use` and `web_search_tool_result` content blocks. Requests that mix it with other
+>   `server_tool_use` and `web_search_tool_result` content blocks, sent as an SSE event stream when
+>   `stream: true` is set (since v0.23.3). Requests that mix it with other
 >   tools are not intercepted — there the model decides which tool to call. A failed search
 >   returns an empty result set rather than a 5xx.
 > **v0.14.0: `tlsBackend` is configurable.** Set `"tlsBackend": "native-tls"` (default) or
@@ -771,7 +775,7 @@ curl http://localhost:8080/api/admin/credentials \
 > - `priority` (lower number wins) **now actually drives selection**. In the Priority mode the
 >   relay switches to the eligible account with the smallest priority. It used to be a mere alias
 >   for `weight` and never affected selection, so the "set priority" control was a no-op in the
->   default mode. **Every imported account defaults to `999`** (lowest); raise it explicitly via
+>   default mode. **An account without a `priority` gets `999`**; set it when adding or importing, or via
 >   `POST /api/admin/credentials/{id}/priority`.
 > - With accounts on different subscription tiers (FREE, API-key and so on), it is normal for a
 >   model to exist on only some of them: `/v1/models` returns the **union** across the pool. When
@@ -808,30 +812,23 @@ curl http://localhost:8080/api/admin/credentials \
 > all share the same exit.** An unparseable proxy URL in a config file is logged at `error` level
 > and the account uses the default exit, as if no proxy were configured; since v0.23.2 the
 > admin API rejects such a URL with `400`.
-> **Since v0.10.0, an account judged unusable never returns to the pool on its own.** Previously
-> only `banned` behaved that way: quota exhaustion (402) took a 30-minute cooldown and two
-> consecutive 401/403s without a clear invalidation signal took a 5-minute one, after which both
-> rejoined the rotation, so accounts that were certain to fail were retried over and over. Both now
-> stop being used, like `banned`.
-> The difference from `banned` is **persistence**: these are in-memory only, so a restart or a
-> reset revives them and one upstream permission blip never becomes a permanent loss, whereas
-> `banned` is persisted via `statusReason`. 429 is not in this group — it is now classified as
-> transient throttling (backoff and retry, no penalty to the account).
 
 > [!NOTE]
 > Every field shown above always serializes. Four further fields, `email`, `nickname`, `proxyUrl` and `proxyUsername`, appear only when the account actually carries them. `expiresAt` and `lastUsedAt` are always present but hold `null` when the underlying timestamp is unset.
 >
-> The pool picks an account per request, so there is no persistent "current" account: `currentId` is **always** `-1` and `isCurrent` is **always** `false`. Both fields are reserved for a possible sticky-selection mode — do not branch on them. `hasProxy` tells whether an account-level or global `proxyUrl` is selected for the account; it is `false` for an account set to `"direct"`. It does not cover proxies from environment variables, nor does it mean the proxy has been verified.
+> `priority` mode keeps using one account, and `isCurrent` marks the one in use. It carries no meaning before the first request after startup or in `balanced` mode. The top-level `currentId` is always `-1`; do not use it. `hasProxy` tells whether an account-level or global `proxyUrl` is selected for the account; it is `false` for an account set to `"direct"`. It does not cover proxies from environment variables, nor does it mean the proxy has been verified.
 >
-> `priority` is not a separate value: it is echoed straight from `weight`, so the two are always equal. `healthStatus` is one of `disabled` | `unhealthy` (in cooldown, or banned upstream) | `warning` (has failure strikes) | `healthy`.
+> `priority` (lower number wins) and `weight` (share of traffic under `balanced`) are independent values. `healthStatus` is one of `disabled` (turned off by an admin, or stopped while the service runs because of exhausted quota or auth failures) | `unhealthy` (in cooldown, banned upstream, or, out of quota and still waiting for the reset) | `warning` (has failure strikes) | `healthy`.
 
 ### POST /api/admin/credentials
 
-Add, update and batch import accept optional `provider` (`social`, `builder_id`, `idc`, `api_key`) and `profileArn`. For batch import, nested `credentials` values take precedence; an unknown `provider` is ignored. Per-account `endpoint` (`ide` / `cli`) is supported in credential files only and overrides the global endpoint; these admin APIs do not accept it. Account lists expose `hasProfileArn`, not the ARN itself.
+Add, update and batch import accept optional `provider` (`social`, `builder_id`, `idc`, `api_key`) and `profileArn`. For batch import, nested `credentials` values take precedence; an unknown `provider` is ignored. Per-account `endpoint` (`ide-runtime` / `ide` / `cli`) is supported in credential files only and overrides the global endpoint; these admin APIs do not accept it. Account lists expose `hasProfileArn`, not the ARN itself.
 
 Add one credential to the pool and persist it.
 
-Only `refreshToken` is required (plus `clientId` + `clientSecret` when `authMethod` is `idc`). The access token and its expiry are **not accepted here** — they are left empty and filled in by the first automatic refresh. Unknown keys (including `accessToken` / `expiresAt`) are silently ignored, not rejected, so a request carrying them still returns `200` while those values are dropped. Other optional keys: `authMethod`, `email`, `nickname`, `profileArn`, `priority`, `weight`, `authRegion`, `apiRegion`, `machineId`, `proxyUrl`, `proxyUsername`, `proxyPassword`.
+Only `refreshToken` is required (plus `clientId` + `clientSecret` when `authMethod` is `idc`). The access token and its expiry are **not accepted here** — they are left empty and filled in by the first automatic refresh. Unknown keys (including `accessToken` / `expiresAt`) are silently ignored, not rejected, so a request carrying them still returns `200` while those values are dropped. Other optional keys: `authMethod`, `email`, `nickname`, `profileArn`, `priority`, `weight`, `authRegion`, `apiRegion`, `machineId`, `proxyUrl`, `proxyUsername`, `proxyPassword`. `priority` defaults to `999` and `weight` to `1`; neither is derived from the other.
+
+If the account is already in the pool (same `refreshToken` or `kiroApiKey`), the response is `200` with `duplicate: true` and the existing `credentialId`, and the submitted values are **not** saved.
 
 **Importing with a Kiro API Key (`ksk_…`)** is the other route: send `kiroApiKey` (alias `ksk`) **instead of** `refreshToken`. For such a credential the key **is** the data-plane bearer — nothing is exchanged, refreshed or expires, and the OAuth path is bypassed entirely, so no `refreshToken`, `clientId`, `clientSecret` or `expiresAt` is needed.
 
@@ -852,7 +849,6 @@ On disk (editing `credentials.json` directly works too):
 
 Conversely, a credential declaring `authMethod: api_key` **without** a `kiroApiKey` is self-contradictory: it has no bearer to offer, yet counts as an API-key credential and so is never refreshed, leaving it to spin through cross-account retries and fail at the same point every time it is selected. Such credentials are **disabled on load**, and **Reset refuses to revive them** — resetting clears strikes, cooldowns and verdicts, none of which changes the configuration, so the credential would walk straight back into the same failure. Fix the configuration and restart.
 
-
 **Request:**
 ```bash
 curl -X POST http://localhost:8080/api/admin/credentials \
@@ -867,7 +863,7 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 
 ### PUT /api/admin/credentials/{id}
 
-Add, update and batch import accept optional `provider` (`social`, `builder_id`, `idc`, `api_key`) and `profileArn`. For batch import, nested `credentials` values take precedence; an unknown `provider` is ignored. Per-account `endpoint` (`ide` / `cli`) is supported in credential files only and overrides the global endpoint; these admin APIs do not accept it. Account lists expose `hasProfileArn`, not the ARN itself.
+Add, update and batch import accept optional `provider` (`social`, `builder_id`, `idc`, `api_key`) and `profileArn`. For batch import, nested `credentials` values take precedence; an unknown `provider` is ignored. Per-account `endpoint` (`ide-runtime` / `ide` / `cli`) is supported in credential files only and overrides the global endpoint; these admin APIs do not accept it. Account lists expose `hasProfileArn`, not the ARN itself.
 
 Update an existing credential.
 
@@ -907,7 +903,7 @@ curl -X DELETE http://localhost:8080/api/admin/credentials/12345 \
 
 ### POST /api/admin/credentials/{id}/disabled
 
-Enable/disable an account. Body `{disabled:bool}`; returns `{success,message}`.
+Enable/disable an account. Takes effect immediately and is written to `credentials.json`, so it survives a restart. Body `{disabled:bool}`; returns `{success,message}`.
 
 **Request:**
 ```bash
@@ -919,7 +915,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/disabled \
 
 ### POST /api/admin/credentials/{id}/priority
 
-Set an account's priority. Priority **is** the pool weight (higher = larger share under `balanced`); values below `1` are clamped to `1`.
+Set an account's selection priority: **the lower the number, the earlier it is picked**. The default is `999`, negative values become `0`, and it applies in `priority` mode. It is independent of `weight` (higher = larger share under `balanced`).
 
 Body is `{"priority": <int>}` only. `priority` is required — omitting it returns `422`. There is **no** separate `weight` field on this endpoint; an extra `weight` key is silently ignored. To set the weight explicitly, use `PUT /api/admin/credentials/{id}` with `{"weight": N}`.
 
@@ -933,7 +929,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/priority \
 
 ### POST /api/admin/credentials/{id}/reset
 
-Clear the failure counter / cooldown for an account.
+Clear an account's consecutive-failure counter and cooldown (the cumulative `failureCount` is kept), and lift a stop caused by exhausted quota, auth failures or an upstream suspension. Accounts turned off by an admin or permanently disabled for invalid credentials are not affected.
 
 **Request:**
 ```bash
@@ -943,9 +939,9 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/reset \
 
 ### POST /api/admin/credentials/batch-import
 
-Add, update and batch import accept optional `provider` (`social`, `builder_id`, `idc`, `api_key`) and `profileArn`. For batch import, nested `credentials` values take precedence; an unknown `provider` is ignored. Per-account `endpoint` (`ide` / `cli`) is supported in credential files only and overrides the global endpoint; these admin APIs do not accept it. Account lists expose `hasProfileArn`, not the ARN itself.
+Add, update and batch import accept optional `provider` (`social`, `builder_id`, `idc`, `api_key`) and `profileArn`. For batch import, nested `credentials` values take precedence; an unknown `provider` is ignored. Per-account `endpoint` (`ide-runtime` / `ide` / `cli`) is supported in credential files only and overrides the global endpoint; these admin APIs do not accept it. Account lists expose `hasProfileArn`, not the ARN itself.
 
-Bulk import credentials. The payload is always wrapped in a required `data` key — posting a bare array returns `422`. `data` itself may be an array, a KAM `{accounts: [...]}` object, or a single object; each row is normalized/validated/persisted independently. As with the single-credential endpoint, only `refreshToken` (plus `clientId`/`clientSecret` for `idc`) matters — `accessToken` / `expiresAt` are ignored during normalization.
+Bulk import credentials. The payload is always wrapped in a required `data` key — posting a bare array returns `422`. `data` itself may be an array, a KAM `{accounts: [...]}` object, or a single object; each row is normalized/validated/persisted independently. As with the single-credential endpoint, only `refreshToken` (plus `clientId`/`clientSecret` for `idc`) is required. `priority` (lower number wins, default `999`), `weight` (default `1`), `provider` and `profileArn` are also honored, while `accessToken` / `expiresAt` are ignored during normalization. `email`, `nickname`, `authRegion` and `apiRegion` are read only from the outer object, not from a nested `credentials` object.
 
 **Request:**
 ```bash
@@ -1014,6 +1010,7 @@ curl -X POST http://localhost:8080/api/admin/login/sso-token \
 ```json
 {
   "added": 2,
+  "duplicate": 0,
   "failed": []
 }
 ```
@@ -1131,7 +1128,7 @@ curl http://localhost:8080/api/admin/credentials/12345/usage/today \
 
 ### GET /api/admin/credentials/{id}/failure-logs · /throttle-logs
 
-Recent failure / throttle events for one account, newest first. `failure-logs` holds the auth failures (`statusCode` is the real `401` / `403`), `throttle-logs` holds the upstream throttles (`statusCode` is the hard-coded constant `429`). Both share one response shape and the paginated-endpoint convention above, and both answer an empty page instead of `404` for an unknown id.
+Recent failure / throttle events for one account, newest first. `failure-logs` holds the auth failures (`statusCode` is the real `401` / `403`), `throttle-logs` holds upstream `429` responses and quota-exhausted events (`statusCode` is the hard-coded constant `429`). Both share one response shape and the paginated-endpoint convention above, and both answer an empty page instead of `404` for an unknown id.
 
 **Request:**
 ```bash
@@ -1162,7 +1159,7 @@ curl "http://localhost:8080/api/admin/credentials/12345/throttle-logs?page=1&pag
 
 ### GET /api/admin/credentials/{id}/balance
 
-Get an account's balance (5-minute cached).
+Get an account's balance (5-minute cached). `quotaExhausted` tells whether the account is currently unselectable because its quota is used up; after a manual Reset it becomes `false`, while `remaining` may still be a cached `0`.
 
 **Request:**
 ```bash
@@ -1308,7 +1305,7 @@ curl http://localhost:8080/api/admin/config \
 
 The real model catalog, with `display_name` / `type` / `max_tokens`. This response is **snake_case**, not camelCase.
 
-This one is pool-aware: it serves the live per-account capability union once accounts have been probed, and otherwise falls back to the same built-in 17-model catalog the protocol `/models` endpoints always serve — so with a warm cache the two lists can differ, and with a cold one they hold the same ids.
+This one is pool-aware: it serves the live per-account capability union once accounts have been probed, and otherwise falls back to the same built-in 18-model catalog the protocol `/models` endpoints always serve — so with a warm cache the two lists can differ, and with a cold one they hold the same ids.
 
 When the union is empty it also kicks off a background refill (single-flight, bounded, with a 60-second cooldown) so a later call can answer from the union; the current call still answers from the catalog. `rate_multiplier` only appears on union entries that carry one — the catalog fallback never emits it.
 
@@ -1422,7 +1419,7 @@ curl http://localhost:8080/api/admin/server-info \
 ```json
 {
   "masterApiKey": "sk-your-master-key",
-  "version": "0.23.2",
+  "version": "0.23.3",
   "kiroVersion": "1.7.25",
   "rustVersion": "1.90.0",
   "runMode": "Docker",
@@ -1523,7 +1520,7 @@ curl "http://localhost:8080/api/admin/logs/stream?api_key=sk-your-admin-key"
 ```
 
 > [!NOTE]
-> The service self-heals its accounts: an expired token is refreshed **in memory** (single-flight coordinated) and the result is atomically written back to `credentials.json`. Only genuine credential invalidation permanently disables an account; quota / throttle / transient failures are cooled down and retried automatically, with endpoint fallback (Kiro IDE → CodeWhisperer → AmazonQ) and cross-account retry.
+> The service self-heals its accounts: an expired token is refreshed **in memory** (single-flight coordinated) and the result is atomically written back to `credentials.json`. Only genuine credential invalidation disables an account permanently. Transient failures such as throttling recover after a cooldown; accounts that are out of quota or suspended upstream are taken out of use. On `429`, `5xx` or a network error, the request backs off and is retried on another account.
 
 ### Legacy admin endpoints (kept for backward compatibility)
 
@@ -1531,7 +1528,7 @@ curl "http://localhost:8080/api/admin/logs/stream?api_key=sk-your-admin-key"
 - `GET /admin/api/config` — redacted config, the same view as `GET /api/admin/config`.
 - `POST /admin/api/accounts/{id}/enable` | `disable` — manual enable/disable.
 
-`POST /admin/api/accounts/{id}/disable` is the legacy alias of [`POST /api/admin/credentials/{id}/disabled`](#post-apiadmincredentialsiddisabled) with `{"disabled": true}` (and `/enable` the same with `false`). It runs the identical pool mutation; what differs is the calling convention:
+`POST /admin/api/accounts/{id}/disable` is the legacy alias of [`POST /api/admin/credentials/{id}/disabled`](#post-apiadmincredentialsiddisabled) with `{"disabled": true}` (and `/enable` the same with `false`). Both take effect immediately and are written to `credentials.json`, so the state survives a restart. What differs is the calling convention:
 
 - **No body.** The state is fixed by the path segment, so there is nothing to post and a body is ignored.
 - **A different response shape** — `{ok, id, disabled}` instead of the modern `{success, message}`, with `id` echoed as the string from the path:
@@ -1549,7 +1546,7 @@ curl -X POST http://localhost:8080/admin/api/accounts/12345/disable \
 }
 ```
 
-An id that is not in the pool returns `404` `{"error": "account not found", "id": "…"}`, exactly as the modern endpoint does. Both variants only flip the flag on the in-memory pool — neither writes `credentials.json` itself, so a restart normally reverts to the file's value. Do not lean on that either way: the pool is written out whenever something else persists it (a token refresh, or any credential create / update / delete), and the flag is part of what gets written, so it can become durable as a side effect.
+An id that is not in the pool returns `404` `{"error": "account not found", "id": "…"}`, exactly as the modern endpoint does.
 
 ## User API
 
@@ -1641,7 +1638,7 @@ curl http://localhost:8080/health
 {
   "service": "kiro2api",
   "status": "ok",
-  "version": "0.23.2"
+  "version": "0.23.3"
 }
 ```
 
@@ -1674,7 +1671,7 @@ The error body shape varies by protocol:
 | Code | Meaning | Description |
 |------|---------|-------------|
 | 200 | OK | Request succeeded |
-| 400 | Bad Request | On the relay endpoints, several causes: a body they cannot deserialize (they answer `400`, never `422`); a model name matching nothing in the internal map — rejected by the gateway itself, message `无法识别的模型名: <name>`; or a mapped model the account's tier cannot serve — refused upstream (reason `INVALID_MODEL_ID`) and reported as `Invalid model '<name>': not available for the current account. …`. Two admin endpoints add their own: `POST /api/admin/restart` without `?confirm=true`, and `GET /api/admin/usage/summary` with an unrecognized `range` or `hours=0`; and a request body exceeding the upstream length limit — upstream reason `CONTENT_LENGTH_EXCEEDS_THRESHOLD`, answered with an "Input is too long…" message that also states the error will not recover on its own (each turn resends the whole conversation, so the next is larger still) and that the context must be trimmed or the conversation restarted. **This cause likewise is not retried and does not damage accounts** — before v0.7.12 it was misclassified as transient, retried across accounts, and charged a failure to every account it touched; and a message carrying tool calls without any tool definitions — upstream reason `TOOL_CONFIG_MISSING`. This should not normally occur: the relay backfills a minimal spec for every tool named in the conversation history before sending (see "Tool specs backfilled from history"). The cause is kept as a backstop and likewise is not retried and does not damage accounts; ⑤ **unsupported client version**: a global configuration error with no retry, no account switch and no failure penalty, returned in the protocol-native shape. ⑥ **missing, invalid or undiscoverable `profileArn`**: concerns only the current account, which is not penalized; the next account is tried first, and 400 with an explanation is returned only when every account fails. |
+| 400 | Bad Request | On the relay endpoints, several causes: a body they cannot deserialize (they answer `400`, never `422`); a model name matching nothing in the internal map — rejected by the gateway itself, message `无法识别的模型名: <name>`; or a mapped model that no account's tier can serve — refused upstream (reason `INVALID_MODEL_ID`) and reported as a message starting with ``Model `<name>` is not available on any account in the pool.``. Two admin endpoints add their own: `POST /api/admin/restart` without `?confirm=true`, and `GET /api/admin/usage/summary` with an unrecognized `range` or `hours=0`; and a request body exceeding the upstream length limit — upstream reason `CONTENT_LENGTH_EXCEEDS_THRESHOLD`, answered with an "Input is too long…" message that also states the error will not recover on its own (each turn resends the whole conversation, so the next is larger still) and that the context must be trimmed or the conversation restarted. **This cause likewise is not retried and does not damage accounts** — before v0.7.12 it was misclassified as transient, retried across accounts, and charged a failure to every account it touched; and a message carrying tool calls without any tool definitions — upstream reason `TOOL_CONFIG_MISSING`. This should not normally occur: the relay backfills a minimal spec for every tool named in the conversation history before sending (see "Tool specs backfilled from history"). The cause is kept as a backstop and likewise is not retried and does not damage accounts; ⑤ **unsupported client version**: a global configuration error with no retry, no account switch and no failure penalty, returned in the protocol-native shape. ⑥ **missing, invalid or undiscoverable `profileArn`**: concerns only the current account, which is not penalized; the next account is tried first, and 400 with an explanation is returned only when every account fails. |
 | 401 | Unauthorized | Missing or invalid API Key (when `apiKey` is configured); also a disabled or expired store key |
 | 402 | Payment Required | A store-managed key has reached its spending limit (`{"type":"error","error":{"type":"billing_error",…}}`) |
 | 404 | Not Found | Admin endpoints only: unknown account / API-KEY / login-session id |
@@ -1689,12 +1686,12 @@ The error body shape varies by protocol:
 | Invalid API Key | Key missing or wrong | Verify the value on whichever of the six channels you use (`Authorization: Bearer` / `x-api-key` / `x-goog-api-key` / `?api_key=` / `?token=` / `?key=`); remember the header channels outrank the query ones, so a stale header masks a correct query parameter |
 | Spending limit reached (`402`) | A store-managed key is at or over its configured limit | Raise or clear the key's limit in the admin panel, or issue a new key |
 | `INVALID_MODEL_ID` | Model not served by your pool | `/v1/models` lists what the gateway accepts, not what your tier authorizes, so it cannot tell you this — check `GET /api/admin/models` and your accounts' subscription tier; the account is **not** penalized. The code is the *upstream* reason string and is not echoed in the response body: match on the `400` plus its message, never on the literal `INVALID_MODEL_ID` |
-| No account available | All accounts in cooldown / disabled / over RPM | Add accounts, wait for cooldown, or reset failure counters |
-| Upstream failure | Kiro / CodeWhisperer / AmazonQ error | Endpoint fallback and cross-account retry are automatic; check the admin logs |
+| No account available | All accounts in cooldown / disabled / over RPM | Add accounts, wait for cooldown, or Reset the account |
+| Upstream failure | Kiro / CodeWhisperer error | Backoff and cross-account retry are automatic; check the admin logs |
 
 ## Rate Limiting
 
-Per-credential RPM limiting is configurable via `MAX_RPM_PER_CREDENTIAL` (`0` = unlimited). Each account also has its own graded cooldown after consecutive failures, classified by category (permanent invalidation / ambiguous auth / quota / transient) so only true credential failures disable an account.
+Per-credential RPM limiting is configurable via `MAX_RPM_PER_CREDENTIAL` (`0` = unlimited). Separately, three consecutive transient failures (`429`, `5xx`, network errors) put an account in cooldown for 90 seconds, after which it recovers on its own.
 
 ```env
 MAX_RPM_PER_CREDENTIAL=60

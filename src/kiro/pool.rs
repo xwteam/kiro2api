@@ -594,6 +594,8 @@ pub struct AccountStat {
     pub strikes: u32,
     /// 最近一次失败的具体原因(见 [`StatusReason::as_str`]);无则 `"none"`。
     pub status_reason: &'static str,
+    /// 额度耗尽且未到恢复时刻(不可选)。
+    pub quota_exhausted: bool,
     /// 当前实时 RPM:近 RPM_WINDOW_SECS 秒内被 select 选中的次数(展示"RPM"用)。
     pub rpm: u32,
 }
@@ -694,6 +696,47 @@ impl Pool {
     /// 该账号是否仍处在配额耗尽期内(有恢复时刻且尚未到)。
     fn quota_still_exhausted(e: &Entry, now_unix: u64) -> bool {
         e.cred.quota_reset_unix.is_some_and(|t| t > now_unix)
+    }
+
+    /// 该账号此刻是否被额度门槛挡住(见 [`quota_still_exhausted`](Self::quota_still_exhausted));
+    /// 未知 id 返回 false。
+    pub fn is_quota_exhausted(&self, id: &str, now_unix: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.cred.id == id && Self::quota_still_exhausted(e, now_unix))
+    }
+
+    /// 选不出账号时用来区分原因:有没有账号本来可用,只是已知不支持这个模型。
+    ///
+    /// 有的话该告诉客户端「没有账号支持这个模型」,而不是「没有可用账号」—— 后者会让人以为
+    /// 等一等就好。
+    pub fn lacks_only_model_support(
+        &self,
+        now_unix: u64,
+        exclude_ids: &std::collections::HashSet<String>,
+        allowed: Option<&BoundCredentialIds>,
+        model: &str,
+    ) -> bool {
+        self.entries.iter().any(|e| {
+            Self::is_active(e, now_unix)
+                && Self::rpm_ok(e, now_unix, self.max_rpm)
+                && !exclude_ids.contains(&e.cred.id)
+                && allowed.is_none_or(|b| b.allows(&e.cred.id))
+                && !Self::supports_model(e, Some(model))
+        })
+    }
+
+    /// 展示用的失败原因。额度耗尽以恢复时刻为准:没到就是 `quota`,盖过之前留下的限流等提示性
+    /// 原因(402 不带响应体,识别不出原因,旧原因会一直留着),只让位于封禁;到点后账号已经可选,
+    /// 落盘留下的 `quota` 不再显示。
+    fn shown_reason(e: &Entry, now_unix: u64) -> StatusReason {
+        let exhausted = Self::quota_still_exhausted(e, now_unix);
+        match e.status_reason {
+            StatusReason::Banned => StatusReason::Banned,
+            _ if exhausted => StatusReason::QuotaExhausted,
+            StatusReason::QuotaExhausted if !exhausted && !e.disabled => StatusReason::None,
+            other => other,
+        }
     }
 
     /// 窗口内计数:近 RPM_WINDOW_SECS 秒(即 now_unix 起回溯的滑动窗口)内
@@ -1001,6 +1044,18 @@ impl Pool {
             .iter()
             .find(|e| e.cred.refresh_token == refresh_token)
             .map(|e| e.cred.id.clone())
+    }
+
+    /// 池里是否已有同一个账号:API Key 凭据比 `kiro_api_key`,其余比 `refresh_token`。
+    pub fn find_duplicate_id(&self, cred: &Credential) -> Option<String> {
+        match cred.kiro_api_key.as_deref().filter(|k| !k.is_empty()) {
+            Some(key) => self
+                .entries
+                .iter()
+                .find(|e| e.cred.kiro_api_key.as_deref() == Some(key))
+                .map(|e| e.cred.id.clone()),
+            None => self.find_id_by_refresh_token(&cred.refresh_token),
+        }
     }
 
     /// 新增一个凭据到活池:分配新数值 id(忽略入参 `cred.id`)、以默认健康态入池。
@@ -1429,7 +1484,8 @@ impl Pool {
                 expires_at_unix: e.cred.expires_at_unix,
                 has_profile_arn: e.cred.profile_arn.is_some(),
                 strikes: e.strikes,
-                status_reason: e.status_reason.as_str(),
+                status_reason: Self::shown_reason(e, now_unix).as_str(),
+                quota_exhausted: Self::quota_still_exhausted(e, now_unix),
                 rpm: Self::window_count(e, now_unix),
             })
             .collect()
@@ -1928,6 +1984,38 @@ mod tests {
             restarted.select(now + 60).is_none(),
             "重启后仍应记得它没额度"
         );
+
+        // 展示要与选号一致:不可选就不能显示成健康,原因是额度耗尽。
+        let st = &restarted.stats(now + 60)[0];
+        assert!(st.quota_exhausted && !st.disabled);
+        assert_eq!(st.status_reason, "quota");
+        // 先被限流、再额度耗尽:旧原因还在,但挡住它的是额度,重启后也要这样显示。封禁除外。
+        for (earlier, shown) in [
+            (StatusReason::Throttled, "quota"),
+            (StatusReason::Banned, "banned"),
+        ] {
+            let mut p = Pool::new(vec![cred("a", 1)], LbMode::Priority);
+            p.report_failure_with_reason("a", FailureKind::Transient, earlier, now);
+            p.report_failure("a", FailureKind::Quota, now);
+            let p = Pool::new(p.snapshot_credentials(), LbMode::Priority);
+            assert_eq!(p.stats(now + 60)[0].status_reason, shown);
+        }
+
+        // 上游响应体说明了原因时,`quota` 会随凭据落盘;到点后已可选,不该还挂着它。
+        let mut known = Pool::new(vec![cred("a", 1)], LbMode::Priority);
+        known.report_failure_with_reason(
+            "a",
+            FailureKind::Quota,
+            StatusReason::QuotaExhausted,
+            now,
+        );
+        let snap = known.snapshot_credentials();
+        assert_eq!(snap[0].status_reason.as_deref(), Some("quota"));
+        let known = Pool::new(snap, LbMode::Priority);
+        assert_eq!(known.stats(now + 60)[0].status_reason, "quota");
+        let st = &known.stats(reset + 1)[0];
+        assert!(!st.quota_exhausted);
+        assert_eq!(st.status_reason, "none", "到点已可选,不该还挂着额度耗尽");
 
         // 重启后的池里到点即可选,不用手工重置
         assert!(

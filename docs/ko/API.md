@@ -207,7 +207,7 @@ curl http://localhost:8080/openai/v1/models \
   -H "Authorization: Bearer sk-당신의키"
 ```
 
-**응답** (지면 관계로 앞 세 항목만 발췌. 실제로는 아래 「모델 카탈로그」 17종이 그 순서 그대로 실립니다):
+**응답** (지면 관계로 앞 세 항목만 발췌. 실제로는 아래 「모델 카탈로그」 18종이 그 순서 그대로 실립니다):
 
 ```json
 {
@@ -235,26 +235,26 @@ curl http://localhost:8080/openai/v1/models \
 | 5 | `claude-opus-4.6` | Claude Opus 4.6 | 200,000 |
 | 6 | `claude-opus-4.7` | Claude Opus 4.7 | 200,000 |
 | 7 | `claude-opus-4.8` | Claude Opus 4.8 | 200,000 |
-| 8 | `claude-haiku-4.5` | Claude Haiku 4.5 | 200,000 |
-| 9 | `claude-fable-5` | Claude Fable 5 | 200,000 |
-| 10 | `deepseek-3.2` | DeepSeek 3.2 | 128,000 |
-| 11 | `glm-5` | GLM-5 | 128,000 |
-| 12 | `qwen3-coder-next` | Qwen3 Coder Next | 256,000 |
-| 13 | `minimax-m2.1` | MiniMax M2.1 | 192,000 |
-| 14 | `minimax-m2.5` | MiniMax M2.5 | 192,000 |
-| 15 | `gpt-5.6-terra` | GPT-5.6 Terra | 400,000 |
-| 16 | `gpt-5.6-luna` | GPT-5.6 Luna | 400,000 |
-| 17 | `gpt-5.6-sol` | GPT-5.6 Sol | 128,000 |
+| 8 | `claude-opus-5` | Claude Opus 5 | 200,000 |
+| 9 | `claude-haiku-4.5` | Claude Haiku 4.5 | 200,000 |
+| 10 | `claude-fable-5` | Claude Fable 5 | 200,000 |
+| 11 | `deepseek-3.2` | DeepSeek 3.2 | 128,000 |
+| 12 | `glm-5` | GLM-5 | 128,000 |
+| 13 | `qwen3-coder-next` | Qwen3 Coder Next | 256,000 |
+| 14 | `minimax-m2.1` | MiniMax M2.1 | 192,000 |
+| 15 | `minimax-m2.5` | MiniMax M2.5 | 192,000 |
+| 16 | `gpt-5.6-terra` | GPT-5.6 Terra | 400,000 |
+| 17 | `gpt-5.6-luna` | GPT-5.6 Luna | 400,000 |
+| 18 | `gpt-5.6-sol` | GPT-5.6 Sol | 128,000 |
 
 > 「표시 이름」은 `GET /claude/v1/models`의 `display_name`과 `GET /api/admin/models`의 `display_name`에만 실립니다(OpenAI·Gemini 목록에는 아예 없는 필드입니다). 「컨텍스트 상한」은 카탈로그가 들고 있는 메타데이터로 `GET /api/admin/models`의 `max_tokens`로만 노출되며, 요청에 넣는 `max_tokens`는 여전히 무시됩니다(위 「생성 파라미터에 대한 주의」 참고).
 
 > 💡 **모델 선택 가이드**: 카탈로그에 있다고 호출이 반드시 통과하는 것은 아닙니다 — 실제 인가는 **Kiro 계정의 구독 등급**이 정하며, 이 서비스는 그 목록을 미리 알지 못합니다.
 > - 등급이 낮을수록(무료 등급 `KIRO FREE` 등) 인가되는 모델 수가 적고, 상위 등급(`KIRO PRO+` 등)일수록 많습니다.
 > - 어떤 계정에 무엇이 인가되어 있는지 실제로 알아보려면 `POST /api/admin/credentials/{id}/models/refresh`로 그 계정의 업스트림 목록을 가져온 뒤 `GET /api/admin/models`로 확인하십시오.
-> - 인가되지 않은 모델을 요청하면 정적 실패가 아니라 명확히 `400`(`INVALID_MODEL_ID`)을 반환합니다 — 헛되이 재시도하지 않고 계정을 손상시키지도 않습니다.
+> - 계정이 요청한 모델을 지원하지 않으면 다른 계정으로 재시도하고, 모든 계정이 지원하지 않을 때만 `400`(`INVALID_MODEL_ID`)을 반환합니다. 계정 상태에는 영향이 없습니다.
 >
-> ⚠️ 프로토콜의 `/models`는 계정 풀이나 구독 등급으로 **필터링되지 않으며**, 목록을 만들려고 업스트림을 치지도 않습니다(컴파일 시점 카탈로그를 그대로 내보냅니다). 따라서 목록에 있는 모델이라도 등급이 인가하지 않으면 `400`(`INVALID_MODEL_ID`)이 날 수 있습니다. 반대로 카탈로그에 없는 표기라도 이름 매핑에 걸리면 정상 동작합니다(예: `gpt-5.6` → `gpt-5.6-sol`, `claude-3-5-sonnet` → `claude-sonnet-4.5`). 이름 매핑이 해석해 내는 내부 모델 id는 카탈로그 17종에 라우팅 별칭 `auto`를 더한 18종입니다. 관리 API `GET /api/admin/models`는 계정들의 업스트림 합집합(캐시)을 우선 반환하고, 합집합이 비어 있을 때 **바로 이 카탈로그 17종**으로 대체합니다.
-
+> ⚠️ 프로토콜의 `/models`는 계정 풀이나 구독 등급으로 **필터링되지 않으며**, 목록을 만들려고 업스트림을 치지도 않습니다(컴파일 시점 카탈로그를 그대로 내보냅니다). 따라서 목록에 있는 모델이라도 등급이 인가하지 않으면 `400`(`INVALID_MODEL_ID`)이 날 수 있습니다. 반대로 카탈로그에 없는 표기라도 이름 매핑에 걸리면 정상 동작합니다(예: `gpt-5.6` → `gpt-5.6-sol`, `claude-3-5-sonnet` → `claude-sonnet-4.5`). 이름 매핑이 해석해 내는 내부 모델 id는 카탈로그 18종에 라우팅 별칭 `auto`를 더한 19종입니다. 관리 API `GET /api/admin/models`는 계정들의 업스트림 합집합(캐시)을 우선 반환하고, 합집합이 비어 있을 때 **바로 이 카탈로그 18종**으로 대체합니다.
 
 ### 이력에서 보완되는 도구 사양
 
@@ -299,7 +299,6 @@ curl -X POST http://localhost:8080/openai/v1/responses \
 
 **`input` 배열 항목 유형**: 중계 허브로 매핑되는 것은 아래 **세 가지뿐**입니다. `type`을 생략하면 `role` 유무로 message 항목으로 판정합니다. 그 밖의 `type` 문자열(`reasoning`, `local_shell_call` 등 Responses 측 산출물)은 **해당 항목만 건너뛰며**, 더 이상 요청 전체를 거부하지 않습니다. 멀티턴에서는 클라이언트가 직전 `output`을 통째로 되돌려 보내므로 이런 항목이 반드시 포함되며, 오류로 처리하면 **첫 턴은 되고 둘째 턴에서 반드시 터졌습니다**(v0.7.1에서 수정).
 > ⚠️ **`tools` 배열의 내장 도구는 폐기됩니다.** OpenAI 규격상 `tools`에는 `type:"function"` 외에 `web_search`, `local_shell`, `file_search` 같은 **내장 도구**도 들어갑니다. 이들은 OpenAI 자체 서비스가 실행하며 **규격상 `name` 필드 자체가 없습니다**. 본 서버의 허브에는 등가물이 없고 대신 실행할 수도 없으므로, **파싱한 뒤 폐기하고 WARN을 남깁니다**(`responses_builtin_tool_dropped`, `tool_type` 포함). 요청 자체가 실패하지는 않습니다(v0.7.1 이전에는 `400 tools[N]: missing field name`으로, 내장 도구 하나가 턴 전체를 무너뜨렸습니다). **영향**: 모델은 해당 내장 기능(웹 검색 등)을 사용할 수 없습니다. `name`이 있는 `function` / `custom` 도구는 종전대로 동작하며, `parameters`는 생략 가능하고 빈 객체 스키마로 처리됩니다.
-
 
 - `{"type":"message","role":"user"|"assistant"|"system","content":[...]}` — 콘텐츠 파트는 `{"type":"input_text","text":...}`, `{"type":"output_text","text":...}`, `{"type":"input_image","image_url":"..."}` 세 가지. `content`에 문자열을 바로 넣어도 됩니다.
   - ⚠️ `input_image`의 `image_url`은 **`data:<mime>;base64,<데이터>` 형식만** 처리됩니다. 원격 `http(s)` URL을 넣으면 오류가 나지 않고 그 이미지 블록이 **조용히 버려져** 모델이 이미지를 보지 못합니다. 반드시 Base64 Data URI로 인라인하십시오.
@@ -469,7 +468,7 @@ curl -X POST http://localhost:8080/claude/v1/messages \
 
 ### GET /claude/v1/models
 
-Claude(Anthropic) 형식 모델 목록. 베어 `/v1/models`가 OpenAI 형식을 반환하므로, Anthropic 형태 목록이 필요하면 이 경로를 사용합니다. 내용물은 위 「모델 카탈로그」 17종으로 OpenAI·Gemini 목록과 **완전히 같고 순서도 같습니다** — 형식만 Anthropic 규격일 뿐, Claude 계열만 골라 담지 않습니다(`deepseek-3.2`, `glm-5`, `gpt-5.6-*` 등도 그대로 실립니다).
+Claude(Anthropic) 형식 모델 목록. 베어 `/v1/models`가 OpenAI 형식을 반환하므로, Anthropic 형태 목록이 필요하면 이 경로를 사용합니다. 내용물은 위 「모델 카탈로그」 18종으로 OpenAI·Gemini 목록과 **완전히 같고 순서도 같습니다** — 형식만 Anthropic 규격일 뿐, Claude 계열만 골라 담지 않습니다(`deepseek-3.2`, `glm-5`, `gpt-5.6-*` 등도 그대로 실립니다).
 
 **요청**:
 
@@ -524,7 +523,7 @@ curl -X POST http://localhost:8080/claude/v1/messages/count_tokens \
 
 ### GET /gemini/v1beta/models
 
-Gemini 모델 목록. 내용물은 위 「모델 카탈로그」 17종으로 OpenAI·Anthropic 목록과 같고 순서도 같으며, Gemini 규격대로 `name`에 `models/` 접두사가 붙습니다.
+Gemini 모델 목록. 내용물은 위 「모델 카탈로그」 18종으로 OpenAI·Anthropic 목록과 같고 순서도 같으며, Gemini 규격대로 `name`에 `models/` 접두사가 붙습니다.
 
 **요청**:
 
@@ -637,7 +636,7 @@ Authorization: Bearer <adminApiKey>
 
 ### PUT /api/admin/config/client-identity
 
-세 필드는 모두 선택 사항입니다. 버전은 점으로 구분한 비어 있지 않은 ASCII 숫자 세 부분이어야 하며(예: `1.4.178`) 엔드포인트는 `ide` / `cli`만 허용합니다. 검증 실패는 400 `{"error":"invalid client identity"}`, 설정 읽기·쓰기 실패는 500입니다. 요청에 포함된 필드만 기록하고 다른 필드와 키는 그대로 유지합니다. 실행 중인 설정은 바뀌지 않으며 재시작 후 적용됩니다. 응답은 `GET`과 같습니다. IDE 버전만 바꿔서는 새 서비스로 전환되지 않으며 CLI를 선택해야 합니다.
+세 필드는 모두 선택 사항입니다. 버전은 점으로 구분한 비어 있지 않은 ASCII 숫자 세 부분이어야 하며(예: `1.4.178`) 엔드포인트는 `ide-runtime` / `ide` / `cli`만 허용합니다. 검증 실패는 400 `{"error":"invalid client identity"}`, 설정 읽기·쓰기 실패는 500입니다. 요청에 포함된 필드만 기록하고 다른 필드와 키는 그대로 유지합니다. 실행 중인 설정은 바뀌지 않으며 재시작 후 적용됩니다. 응답은 `GET`과 같습니다. IDE 버전만 바꿔서는 엔드포인트가 전환되지 않으며 `upstreamEndpoint`를 바꿔야 합니다.
 
 ```http
 PUT /api/admin/config/client-identity
@@ -693,15 +692,19 @@ curl http://localhost:8080/api/admin/credentials \
 
 > **`failureCount`는 누적 실패 수, `throttleCount`는 제한 이벤트 수입니다.** 예전에는 뒤바뀌어 있어 정지된 계정이 「제한 1, 실패 0」으로 표시되었습니다.
 
-`statusReason`은 **마지막 실패 사유**를 기록합니다(`none` / `banned` = 업스트림이 계정을 정지 / `quota` / `token_expired` / `throttled` / `refresh_denied`).
+`statusReason`은 **계정을 현재 사용할 수 없는 이유 또는 가장 최근에 실패한 이유**입니다(`none` / `banned` = 업스트림이 계정을 정지 / `quota` / `token_expired` / `throttled` / `refresh_denied`).
 
-> **`banned`는 계정을 실제로 풀에서 제외합니다.** 나머지 사유는 표시에만 영향을 줍니다. 쿨다운은 타이머라 시간이 지나면 스스로 풀리지만, 정지는 업스트림이 내린 결론(원문: 「계정을 잠갔습니다. 신원 확인을 위해 지원팀에 문의하세요」)이며 기다린다고 해제되지 않습니다. 타이머만 보고 복귀시키면 쿨다운이 끝나는 순간 다시 선택되고, 다시 실패하고, 다시 쿨다운 — 실제 요청을 계속 소모하면서도 `available`은 여전히 사용 가능으로 셉니다. 패널은 「정지」라고 표시하는데 카운트는 문제없다고 말하는, 서로 모순되는 두 숫자입니다. 따라서 정지된 계정은 선택되지 않고 `available`에도 포함되지 않으며 `healthStatus`는 `unhealthy`를 반환합니다. 스스로 회복하지 않습니다(라벨을 지울 성공이 영영 오지 않으므로). **유일한 복귀 수단은 패널의 「초기화」**입니다(`POST /api/admin/credentials/{id}/reset`, 이 결론도 함께 지웁니다). 나머지 사유는 종전대로 다음 성공 시 초기화됩니다. 이 결론은 `credentials.json`(`statusReason` 키)에 함께 저장되고 기동 시 복원됩니다. 메모리에만 두면 배포할 때마다 지워져 계정이 조용히 풀로 돌아가기 때문입니다. **strike 수와 쿨다운 마감 시각은 여전히 저장하지 않습니다**. 그것들은 타이머라 처음부터 시작해도 계정을 조금 일찍 재시도할 뿐입니다. 결론은 다릅니다 — 계정이 풀에 들어갈 수 있는지를 결정하니까요.
-
-
+> **다음 계정은 선택되지 않으며 `available`에도 포함되지 않습니다:**
+> - `banned`: 업스트림이 계정을 정지했습니다. 이 판정은 `credentials.json`에 저장되어 재시작 후에도 유지되며 「초기화」로만 해제할 수 있습니다.
+> - `quota`: 한도를 모두 사용했습니다. 복구 시각이 저장되며, 그 전에는 재시작해도 선택되지 않습니다. 시각이 지나면 자동으로 복구됩니다. 다만 요청 처리 중 한도가 소진되어 중지된 계정은 「초기화」하거나 재시작해야 하며, 선택할 수 있는 다른 계정이 없으면 자동으로 다시 시도합니다.
+> - 이유가 분명하지 않은 `401` / `403`이 연속 2회: 중지되며, 「초기화」하거나 재시작하면 복구됩니다. 선택할 수 있는 다른 계정이 없을 때도 자동으로 다시 시도합니다.
+> - 쿨다운 중: `429`, `5xx`, 네트워크 오류는 일시적 실패로 보고 백오프 후 재시도합니다. 연속 3회 실패하면 90초간 쿨다운한 뒤 자동으로 복구됩니다. 위의 `401` / `403` 실패와 횟수를 함께 세며, 한 번 성공하면 0으로 돌아가고 저장되지 않습니다.
+>
+> 「초기화」는 `POST /api/admin/credentials/{id}/reset`입니다. 그 외 `statusReason`은 표시용이며 다음 성공 시 지워집니다.
 
 > **v0.21.0: IDE 새 주소 엔드포인트(기본값)**
 >
-> - 업스트림의 이전 호스트 `q.{region}.amazonaws.com`이 중단되어 이제 새 서비스 `runtime` / `management.{region}.kiro.dev`를 사용합니다. `upstreamEndpoint`는 세 값: `ide`(이전 q 호스트, 폴백 전용), `ide-runtime`(기본), `cli`. 토큰 갱신은 그대로입니다.
+> - 업스트림의 이전 호스트 `q.{region}.amazonaws.com`이 중단되어 이제 새 서비스 `runtime` / `management.{region}.kiro.dev`를 사용합니다. `upstreamEndpoint`는 세 값: `ide`(이전 q 호스트, 예비용), `ide-runtime`(기본), `cli`. 토큰 갱신은 그대로입니다.
 > - `upstreamEndpoint`를 명시하지 않은 설정은 업그레이드 후 `ide-runtime`을 사용합니다. 이전 q 호스트를 유지하려면 `"ide"`, CLI 엔드포인트를 쓰려면 `"cli"`를 설정하세요.
 >
 > **v0.20.0: 클라이언트 식별 정보**
@@ -763,7 +766,7 @@ curl http://localhost:8080/api/admin/credentials \
 >   `nextResetAt`을 우선 사용합니다. 관리 화면의 "재설정"은 이 표시를 지웁니다.
 > - **서버 내장 검색 `web_search`가 실제로 동작합니다**. 이 도구만 선언한 경우 본 서비스가 요청을
 >   가로채 상류 MCP 엔드포인트를 호출하고 `server_tool_use`와 `web_search_tool_result` 두 개의
->   콘텐츠 블록을 반환합니다. 다른 도구와 섞여 있으면 가로채지 않습니다(무엇을 호출할지는 모델이
+>   콘텐츠 블록을 반환하며, `stream: true`이면 SSE 이벤트 스트림으로 보냅니다(v0.23.3부터). 다른 도구와 섞여 있으면 가로채지 않습니다(무엇을 호출할지는 모델이
 >   결정하므로). 검색 실패 시 5xx가 아니라 빈 결과를 반환합니다.
 > **v0.14.0**: `tlsBackend`를 설정에서 전환할 수 있습니다(`native-tls` 기본 / `rustls`, 재시작 시 적용).
 > 자체 서명 CA 프록시 뒤에서는 보통 한쪽만 핸드셰이크에 성공하기 때문입니다.
@@ -774,8 +777,8 @@ curl http://localhost:8080/api/admin/credentials \
 > (이전에는 중국어를 약 3배 과소평가), 스트리밍 입력 토큰도 기존의 **0 고정**에서 추정값으로
 > 바뀌었습니다. 모델 목록에 **`context_window`**를 추가해 `max_tokens`와 분리했습니다.
 > **v0.12.0: 선택 우선순위와 혼합 등급 풀** —— `priority`(숫자가 작을수록 우선)가 **실제로
-> 선택에 반영됩니다**(이전에는 `weight`의 별칭이라 무효). **가져온 계정은 일괄 `999`**(최저)
-> 이며 필요하면 수동으로 설정합니다. 등급이 섞인 경우 `/v1/models`는 전체 계정의 **합집합**을
+> 선택에 반영됩니다**(이전에는 `weight`의 별칭이라 무효). **`priority`를 지정하지 않은 계정은 일괄 `999`**
+> 이며 추가·가져오기 때 지정하거나 수동으로 설정합니다. 등급이 섞인 경우 `/v1/models`는 전체 계정의 **합집합**을
 > 반환하며, 릴레이는 해당 모델을 제공하지 않는 계정을 건너뛰고 **어떤 계정도 제공하지 않을
 > 때만** `400`을 반환합니다.
 > **v0.11.0의 도구 계약 변경:** `tools[].type`를 받습니다(서버 측 내장 도구는 `input_schema`가
@@ -790,23 +793,15 @@ curl http://localhost:8080/api/admin/credentials \
 > 명시적으로 직결합니다. `http://` / `https://` / `socks5://`를 지원합니다.
 > 한 계정의 **데이터 플레인, 토큰 갱신, 잔량 조회, 모델 목록, 백그라운드 갱신은 모두 같은
 > 출구**를 사용합니다.
-> **v0.10.0부터, 사용 불가로 판정된 계정은 스스로 풀에 복귀하지 않습니다.** 이전에는 `banned`만
-> 그러했습니다: 한도 소진(402)은 30분, 명확한 무효화 신호가 없는 401/403이 두 번 연속되면 5분의
-> 쿨다운을 거쳐 모두 로테이션으로 돌아와, 반드시 실패할 계정을 반복해서 재시도했습니다.
-> 이제 이 두 종류는 `banned`와 마찬가지로 사용이 중단됩니다.
-> `banned`와의 차이는 **지속성**입니다: 이쪽은 메모리 상태여서 재시작하거나 「초기화」하면
-> 복구되며, 업스트림의 일시적 권한 흔들림이 영구 손실이 되지 않습니다. `banned`는
-> `statusReason`으로 디스크에 저장됩니다. 429는 이 대상이 아닙니다 — 일시적 스로틀링으로
-> 재분류되었습니다(백오프 후 재시도, 계정에 불이익 없음).
 
 > [!NOTE]
-> - 풀은 요청마다 계정을 고르므로 "현재 계정"이라는 지속 상태가 존재하지 않습니다. `currentId`는 **항상 `-1`**, `isCurrent`는 **항상 `false`**입니다(장래의 고정 선택 모드를 위한 예약 필드) — 이 두 값으로 분기하지 마십시오.
-> - `priority`는 별도 값이 아니라 풀 가중치(`weight`)를 그대로 반영하므로 언제나 `weight`와 같습니다.
-> - `healthStatus`가 가질 수 있는 값은 `disabled` | `unhealthy`(쿨다운 중 또는 업스트림 정지) | `warning`(실패 누적) | `healthy` 넷뿐입니다.
+> - `priority` 모드에서는 같은 계정을 계속 사용하며 `isCurrent`가 사용 중인 계정을 표시합니다. 시작 후 첫 요청을 처리하기 전이나 `balanced` 모드에서는 의미가 없습니다. 최상위 `currentId`는 항상 `-1`이므로 사용하지 마십시오.
+> - `priority`(숫자가 작을수록 우선)와 `weight`(`balanced` 모드의 가중치)는 서로 독립된 값입니다.
+> - `healthStatus`가 가질 수 있는 값은 `disabled`(관리자가 비활성화했거나, 실행 중 한도 소진·인증 실패로 중지됨) | `unhealthy`(쿨다운 중, 업스트림 정지, 또는 한도 소진 후 복구 시각 전) | `warning`(실패 누적) | `healthy` 넷뿐입니다.
 
 ### POST /api/admin/credentials
 
-추가·수정·일괄 가져오기는 선택적 `provider`(`social`, `builder_id`, `idc`, `api_key`)와 `profileArn`을 받습니다. 일괄 가져오기는 중첩 `credentials`가 바깥 필드보다 우선하며 알 수 없는 `provider`는 무시합니다. 계정별 `endpoint`(`ide` / `cli`)는 자격 증명 파일에서만 지원하고 전역 설정보다 우선합니다. 이 관리 API들은 해당 필드를 받지 않습니다. 계정 목록의 `hasProfileArn`은 존재 여부만 표시합니다.
+추가·수정·일괄 가져오기는 선택적 `provider`(`social`, `builder_id`, `idc`, `api_key`)와 `profileArn`을 받습니다. 일괄 가져오기는 중첩 `credentials`가 바깥 필드보다 우선하며 알 수 없는 `provider`는 무시합니다. 계정별 `endpoint`(`ide-runtime` / `ide` / `cli`)는 자격 증명 파일에서만 지원하고 전역 설정보다 우선합니다. 이 관리 API들은 해당 필드를 받지 않습니다. 계정 목록의 `hasProfileArn`은 존재 여부만 표시합니다.
 
 자격 증명 1건을 풀에 추가하고 영속화
 
@@ -831,7 +826,6 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 
 반대로 `authMethod: api_key`를 선언하면서 `kiroApiKey`가 없는 자격 증명은 자기모순입니다: 제시할 bearer가 없는데도 API Key 자격 증명으로 판정되어 갱신되지 않고, 계정 간 재시도 속에서 선택될 때마다 같은 지점에서 실패합니다. 이런 자격 증명은 **로드 시 비활성화**되며 **「초기화」로도 되살아나지 않습니다** —— 초기화는 strike·쿨다운·결론만 지울 뿐 설정을 바꾸지 못하므로 되살려도 같은 실패로 되돌아갑니다. 설정을 고치고 재시작하세요.
 
-
 **요청**:
 
 ```bash
@@ -845,9 +839,11 @@ curl -X POST http://localhost:8080/api/admin/credentials \
   }'
 ```
 
+이미 풀에 있는 계정(같은 `refreshToken` 또는 `kiroApiKey`)이면 `200`과 함께 `duplicate: true`를 반환하고, `credentialId`는 기존 계정이며 제출한 내용은 저장되지 **않습니다**. `priority` 기본값은 `999`, `weight` 기본값은 `1`이고 서로 환산되지 않습니다.
+
 ### PUT /api/admin/credentials/{id}
 
-추가·수정·일괄 가져오기는 선택적 `provider`(`social`, `builder_id`, `idc`, `api_key`)와 `profileArn`을 받습니다. 일괄 가져오기는 중첩 `credentials`가 바깥 필드보다 우선하며 알 수 없는 `provider`는 무시합니다. 계정별 `endpoint`(`ide` / `cli`)는 자격 증명 파일에서만 지원하고 전역 설정보다 우선합니다. 이 관리 API들은 해당 필드를 받지 않습니다. 계정 목록의 `hasProfileArn`은 존재 여부만 표시합니다.
+추가·수정·일괄 가져오기는 선택적 `provider`(`social`, `builder_id`, `idc`, `api_key`)와 `profileArn`을 받습니다. 일괄 가져오기는 중첩 `credentials`가 바깥 필드보다 우선하며 알 수 없는 `provider`는 무시합니다. 계정별 `endpoint`(`ide-runtime` / `ide` / `cli`)는 자격 증명 파일에서만 지원하고 전역 설정보다 우선합니다. 이 관리 API들은 해당 필드를 받지 않습니다. 계정 목록의 `hasProfileArn`은 존재 여부만 표시합니다.
 
 기존 자격 증명 업데이트
 
@@ -889,7 +885,7 @@ curl -X DELETE http://localhost:8080/api/admin/credentials/12345 \
 
 ### POST /api/admin/credentials/{id}/disabled
 
-계정 수동 활성화/비활성화
+계정 수동 활성화/비활성화. 즉시 적용되고 `credentials.json`에 저장되어 재시작 후에도 유지됩니다.
 
 **요청**:
 
@@ -908,7 +904,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/disabled \
 
 ### POST /api/admin/credentials/{id}/reset
 
-실패 카운트 / 쿨다운 초기화
+연속 실패 카운트와 쿨다운을 초기화하고(누적 `failureCount`는 그대로), 한도 소진·인증 실패·업스트림 정지로 인한 중지를 해제합니다. 관리자가 비활성화했거나 자격 증명 무효로 영구 비활성화된 계정에는 영향이 없습니다.
 
 **요청**:
 
@@ -919,11 +915,11 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/reset \
 
 ### POST /api/admin/credentials/batch-import
 
-추가·수정·일괄 가져오기는 선택적 `provider`(`social`, `builder_id`, `idc`, `api_key`)와 `profileArn`을 받습니다. 일괄 가져오기는 중첩 `credentials`가 바깥 필드보다 우선하며 알 수 없는 `provider`는 무시합니다. 계정별 `endpoint`(`ide` / `cli`)는 자격 증명 파일에서만 지원하고 전역 설정보다 우선합니다. 이 관리 API들은 해당 필드를 받지 않습니다. 계정 목록의 `hasProfileArn`은 존재 여부만 표시합니다.
+추가·수정·일괄 가져오기는 선택적 `provider`(`social`, `builder_id`, `idc`, `api_key`)와 `profileArn`을 받습니다. 일괄 가져오기는 중첩 `credentials`가 바깥 필드보다 우선하며 알 수 없는 `provider`는 무시합니다. 계정별 `endpoint`(`ide-runtime` / `ide` / `cli`)는 자격 증명 파일에서만 지원하고 전역 설정보다 우선합니다. 이 관리 API들은 해당 필드를 받지 않습니다. 계정 목록의 `hasProfileArn`은 존재 여부만 표시합니다.
 
 일괄 가져오기. 본문은 반드시 `{"data": <페이로드>}` 형태여야 하며(`data`가 없으면 `422`), `<페이로드>`로는 배열 / KAM `{accounts:[...]}` 객체 / 단일 객체를 모두 받습니다. 행별로 정규화·검증·영속화하며 한 건이 실패해도 나머지는 계속 진행합니다.
 
-행에서 읽는 키는 `refreshToken`(필수) · `clientId` · `clientSecret` · `region`/`authRegion`/`apiRegion` · `email` · `nickname` · `machineId` · `priority`뿐입니다(KAM의 `credentials{...}` 중첩도 인식). `authMethod`조차 본문에서 읽지 않고 `clientId`+`clientSecret`이 함께 있으면 `idc`, 아니면 `social`로 추론하며, `accessToken`/`expiresAt` 같은 나머지 키는 조용히 무시됩니다.
+행에서 읽는 키는 `refreshToken`(필수) · `clientId` · `clientSecret` · `region`/`authRegion`/`apiRegion` · `email` · `nickname` · `machineId` · `provider` · `profileArn` · `priority`(작을수록 우선, 기본값 `999`) · `weight`(기본값 `1`)뿐입니다(KAM의 `credentials{...}` 안에 넣어도 되며 안쪽 값이 우선합니다. 단, `email`·`nickname`·`authRegion`·`apiRegion`은 바깥쪽에서만 읽습니다). `authMethod`조차 본문에서 읽지 않고 `clientId`+`clientSecret`이 함께 있으면 `idc`, 아니면 `social`로 추론하며, `accessToken`/`expiresAt` 같은 나머지 키는 조용히 무시됩니다.
 
 **요청**:
 
@@ -967,7 +963,7 @@ curl -X POST http://localhost:8080/api/admin/login/builderid/poll \
 **IAM SSO / SSO 토큰**:
 
 - `POST /api/admin/login/iam-sso/start` → `POST /api/admin/login/iam-sso/complete` — start는 `{sessionId,authorizeUrl}`을 반환하고, complete는 콜백 URL을 소비(`state` 검증)한 뒤 저장합니다.
-- `POST /api/admin/login/sso-token` — 원시 bearer/SSO 토큰 일괄 가져오기(한 줄에 하나). `{added,failed:[{lineIndex,error}]}` 반환.
+- `POST /api/admin/login/sso-token` — 원시 bearer/SSO 토큰 일괄 가져오기(한 줄에 하나). `{added,duplicate,failed:[{lineIndex,error}]}` 반환.
 
 ### GET /api/admin/api-keys
 
@@ -1166,7 +1162,7 @@ curl http://localhost:8080/api/admin/credentials/12345/usage/today \
 
 ### GET /api/admin/credentials/{id}/balance
 
-계정 잔액 (5분 캐시)
+계정 잔액 (5분 캐시). `quotaExhausted`는 한도 소진으로 현재 선택할 수 없는지를 나타내며, 수동 「초기화」 후에는 `false`가 됩니다(`remaining`은 캐시된 `0`일 수 있음).
 
 **요청**:
 
@@ -1214,7 +1210,7 @@ curl http://localhost:8080/api/admin/credentials/12345/failure-logs \
 
 ### GET /api/admin/credentials/{id}/throttle-logs
 
-계정 1건의 429 스로틀 이벤트 페이지 조회
+계정 1건의 스로틀 이벤트 페이지 조회: 업스트림 `429` 응답과 한도 소진으로 판정된 이벤트
 
 페이지 파라미터는 관리 API 공통(`page` 기본 `1` / `page_size` 기본 `20`)이고, 응답 모양도 위 `.../failure-logs`와 같습니다. 알 수 없는 id나 빈 저장소도 `404`가 아니라 빈 페이지를 200으로 돌려줍니다.
 
@@ -1409,7 +1405,7 @@ curl -X POST "http://localhost:8080/api/admin/restart?confirm=true" \
 
 ### GET /api/admin/models
 
-`display_name` / `type` / `max_tokens`를 포함한 모델 목록. 동작은 그대로입니다 — 계정들의 업스트림 `ListAvailableModels` 합집합(캐시)이 비어 있지 않으면 그것을 반환하고, 비어 있으면 세 프로토콜의 `/models`가 쓰는 것과 **똑같은 카탈로그 17종**으로 대체합니다. 즉 캐시가 식어 있는 동안에는 프로토콜 목록과 내용이 같고, 캐시가 채워지면 계정 등급이 실제로 인가한 집합을 반영합니다(합집합에만 있는 모델도, 카탈로그에만 있고 합집합에는 없는 모델도 생길 수 있습니다). 응답 필드명은 패널에 맞춰 **snake_case**입니다(`display_name`, `owned_by`, `max_tokens`, 그리고 `type`).
+`display_name` / `type` / `max_tokens`를 포함한 모델 목록. 동작은 그대로입니다 — 계정들의 업스트림 `ListAvailableModels` 합집합(캐시)이 비어 있지 않으면 그것을 반환하고, 비어 있으면 세 프로토콜의 `/models`가 쓰는 것과 **똑같은 카탈로그 18종**으로 대체합니다. 즉 캐시가 식어 있는 동안에는 프로토콜 목록과 내용이 같고, 캐시가 채워지면 계정 등급이 실제로 인가한 집합을 반영합니다(합집합에만 있는 모델도, 카탈로그에만 있고 합집합에는 없는 모델도 생길 수 있습니다). 응답 필드명은 패널에 맞춰 **snake_case**입니다(`display_name`, `owned_by`, `max_tokens`, 그리고 `type`).
 
 합집합이 비어 있을 때는 이번 응답을 정적 카탈로그로 돌려주면서 뒤에서 회수를 한 번 시도합니다(응답을 막지 않으며, 단일 비행 + 60초 쿨다운 + 실패 상한이 걸려 있습니다). 즉시 채우고 싶으면 아래 `POST /api/admin/credentials/models/refresh`를 쓰십시오.
 
@@ -1522,7 +1518,7 @@ curl http://localhost:8080/api/admin/logs/snapshot \
 
 ### POST /admin/api/accounts/{id}/disable · POST /admin/api/accounts/{id}/enable (레거시 별칭)
 
-계정 수동 비활성화/활성화. 위 `POST /api/admin/credentials/{id}/disabled`와 **같은 일**(풀에 있는 그 계정의 `disabled` 플래그를 뒤집기)을 하는 구 경로이므로 계약을 여기서 되풀이하지 않습니다. 다만 **모양이 다릅니다**:
+계정 수동 비활성화/활성화. 위 `POST /api/admin/credentials/{id}/disabled`와 **같은 일**(풀에 있는 그 계정의 `disabled` 플래그를 바꾸고 `credentials.json`에 저장)을 하는 구 경로이므로 계약을 여기서 되풀이하지 않습니다. 다만 **모양이 다릅니다**:
 
 - 요청 본문이 없습니다 — 켜고 끄는 것을 본문의 `disabled`가 아니라 **경로**(`/enable` 대 `/disable`)로 정합니다.
 - 성공 응답이 `{success,message}`가 아니라 `{ok,id,disabled}`이고, `id`는 경로에 넣은 문자열 그대로입니다.
@@ -1648,7 +1644,7 @@ curl http://localhost:8080/health
 **응답**:
 
 ```json
-{"service":"kiro2api","status":"ok","version":"0.23.2"}
+{"service":"kiro2api","status":"ok","version":"0.23.3"}
 ```
 
 ### GET /v1/ping
@@ -1671,7 +1667,7 @@ curl http://localhost:8080/v1/ping
 
 | 코드 | 설명 |
 |------|------|
-| 400 | 파라미터 오류. 성격이 다른 여러 원인이 같은 코드로 옵니다: ①**모델명이 중계의 로컬 매핑에 걸리지 않음** — `message`는 `无法识别的模型名: <보낸 이름>`; ②**업스트림이 그 모델을 확정적으로 거부**(계정 구독 등급에 권한 없음) — `message`는 `Invalid model '<보낸 이름>': not available for the current account. …`이며 재시도도 계정 교체도 하지 않습니다; ③본문 파싱 실패, `previous_response_id` 지정(`previous_response_id is not supported`) 등 형식 오류. **어느 경우에도 응답 본문에 문자열 `INVALID_MODEL_ID`는 실리지 않습니다** — 그것은 중계가 ②를 판정하려고 업스트림 응답에서 찾는 내부 reason 코드일 뿐이며, 이 문서에서 `INVALID_MODEL_ID`라고 쓴 곳은 모두 ②의 상황을 가리키는 약칭입니다; ③**요청 본문이 업스트림 길이 상한을 초과** —— 업스트림 reason 코드는 `CONTENT_LENGTH_EXCEEDS_THRESHOLD`. 「Input is too long…」과 함께, 이 오류가 스스로 회복되지 않으며(클라이언트가 매 턴 전체 대화를 다시 보내므로 다음 턴은 더 길어짐) 컨텍스트를 줄이거나 대화를 새로 시작해야 함을 알립니다. **이 유형 역시 재시도하지 않으며 계정을 손상시키지 않습니다**(v0.7.12 이전에는 일시적 오류로 오분류되어 계정을 넘나들며 재시도하고 거친 모든 계정에 실패를 기록했습니다); ④**메시지에 도구 호출이 있는데 도구 정의가 없음** —— 업스트림 reason 코드는 `TOOL_CONFIG_MISSING`. 정상적으로는 발생하지 않습니다: 중계가 대화 이력에 나타난 도구 이름으로 최소 사양을 보완해 전송합니다. 이 유형은 안전장치이며 마찬가지로 재시도하지 않고 계정을 손상시키지 않습니다  ⑤**업스트림이 클라이언트 버전을 지원하지 않음**: 전역 설정 오류로 재시도·계정 전환·실패 기록 없이 프로토콜별 형식으로 반환합니다. ⑥**`profileArn` 누락·무효·조회 불가**: 해당 계정만의 문제로 불이익을 주지 않고 먼저 다음 계정으로 재시도하며, 모든 계정이 실패할 때만 설명과 함께 400을 반환합니다. |
+| 400 | 파라미터 오류. 성격이 다른 여러 원인이 같은 코드로 옵니다: ①**모델명이 중계의 로컬 매핑에 걸리지 않음** — `message`는 `无法识别的模型名: <보낸 이름>`; ②**계정이 그 모델을 지원하지 않음**(계정 구독 등급에 권한 없음) — 먼저 다른 계정으로 재시도하고, 모든 계정이 지원하지 않을 때만 반환합니다. `message`는 ``Model `<보낸 이름>` is not available on any account in the pool. …``입니다; ③본문 파싱 실패, `previous_response_id` 지정(`previous_response_id is not supported`) 등 형식 오류. **어느 경우에도 응답 본문에 문자열 `INVALID_MODEL_ID`는 실리지 않습니다** — 그것은 중계가 ②를 판정하려고 업스트림 응답에서 찾는 내부 reason 코드일 뿐이며, 이 문서에서 `INVALID_MODEL_ID`라고 쓴 곳은 모두 ②의 상황을 가리키는 약칭입니다; ③**요청 본문이 업스트림 길이 상한을 초과** —— 업스트림 reason 코드는 `CONTENT_LENGTH_EXCEEDS_THRESHOLD`. 「Input is too long…」과 함께, 이 오류가 스스로 회복되지 않으며(클라이언트가 매 턴 전체 대화를 다시 보내므로 다음 턴은 더 길어짐) 컨텍스트를 줄이거나 대화를 새로 시작해야 함을 알립니다. **이 유형 역시 재시도하지 않으며 계정을 손상시키지 않습니다**(v0.7.12 이전에는 일시적 오류로 오분류되어 계정을 넘나들며 재시도하고 거친 모든 계정에 실패를 기록했습니다); ④**메시지에 도구 호출이 있는데 도구 정의가 없음** —— 업스트림 reason 코드는 `TOOL_CONFIG_MISSING`. 정상적으로는 발생하지 않습니다: 중계가 대화 이력에 나타난 도구 이름으로 최소 사양을 보완해 전송합니다. 이 유형은 안전장치이며 마찬가지로 재시도하지 않고 계정을 손상시키지 않습니다  ⑤**업스트림이 클라이언트 버전을 지원하지 않음**: 전역 설정 오류로 재시도·계정 전환·실패 기록 없이 프로토콜별 형식으로 반환합니다. ⑥**`profileArn` 누락·무효·조회 불가**: 해당 계정만의 문제로 불이익을 주지 않고 먼저 다음 계정으로 재시도하며, 모든 계정이 실패할 때만 설명과 함께 400을 반환합니다. |
 | 401 | 미인증 (API Key 누락 또는 무효, `apiKey`가 설정된 경우) |
 | 402 | 지출 한도 초과 (`{"type":"error","error":{"type":"billing_error",…}}`. 판정은 요청 진입 시점에 1건당 예상 비용(USD 1.0 ≈ 1.39 크레딧)을 예약해 두고 내리므로, 잔여 한도가 그보다 작아지면 한도를 다 쓰기 전에도 거부됩니다) |
 | 403 | 금지 (권한 부족) |

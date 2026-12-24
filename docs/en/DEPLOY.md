@@ -11,7 +11,7 @@ This guide covers deploying kiro2api using Docker, the recommended method for pr
 | Disk | 500 MB | 2 GB+ |
 | OS | Linux / macOS / Windows | Linux (best performance) |
 | Architecture | amd64 or arm64 | Multi-arch image auto-matches |
-| Network | Direct access to `*.amazonaws.com` (AWS CodeWhisperer / Kiro) | Stable connection |
+| Network | Direct access to `*.kiro.dev` (default endpoint) and `*.amazonaws.com`; interactive login also uses `*.awsapps.com` | Stable connection |
 
 > **Note:** Docker deployment does not require a local Rust toolchain. You only need Docker and a valid set of Kiro (CodeWhisperer) credentials. Rust 2024 edition is required only when building from source.
 
@@ -132,7 +132,7 @@ For higher throughput and redundancy, pool multiple Kiro accounts in the same `d
 - `disabled: true` excludes that account from the pool
 
 **Load Balancing Strategies:**
-- `priority` (default): even round-robin across all active accounts
+- `priority` (default): stays on the current account and switches only when it becomes unavailable, lowest priority number first
 - `balanced`: weighted round-robin by each account's `weight`
 
 Change strategy in `.env`:
@@ -161,13 +161,14 @@ Access tokens expire periodically. kiro2api self-heals — you rarely need to to
 
 - When a token nears or reaches expiry, the service refreshes it **in memory** automatically, coordinated by a single-flight guard so concurrent requests do not trigger a cascade of parallel refreshes (avoiding 401 storms)
 - On a successful refresh, the new token is atomically persisted back to `credentials.json`
-- Failures are classified body-aware: only genuine credential invalidation permanently disables an account; quota / risk-control / rate-limit failures are simply cooled down and retried automatically
+- Failures are classified from the response body. Only genuine credential invalidation disables an account permanently. Transient failures such as throttling recover after a cooldown; accounts that are out of quota or suspended upstream are taken out of use and can be restored with **Reset** in the admin panel
 
-### Endpoint Fallback and Cross-Account Retry
+### Failure Retry and Account Switching
 
-- Requests fall back across endpoints in order: **Kiro IDE → CodeWhisperer → AmazonQ**, switching automatically on `429` / network errors
-- Account-level failures trigger automatic cross-account retry
-- Deterministic request errors (e.g. an unsupported model, `INVALID_MODEL_ID`) are **not blindly retried and do not penalize the account** — the upstream reason is returned to the client directly
+- Each client identity has a single conversation endpoint, chosen by `upstreamEndpoint` (`ide-runtime` by default, `ide` or `cli`)
+- On `429`, `5xx` or a network error, the service backs off and retries on another account, trying up to 3 accounts per request
+- If an account is out of quota, does not support the requested model, or has its configuration rejected, the service moves to the next account without using up one of those attempts
+- Errors in the request itself are **not retried and do not penalize the account**; the upstream reason goes straight back to the client
 
 ### Manual Refresh via Admin Panel
 
@@ -190,7 +191,7 @@ curl http://localhost:8080/health
 
 Expected response:
 ```json
-{"service":"kiro2api","status":"ok","version":"0.23.2"}
+{"service":"kiro2api","status":"ok","version":"0.23.3"}
 ```
 
 ### List Available Models
@@ -222,8 +223,8 @@ You should receive an AI response. If you get a 401 error, verify your API Key i
 
 **Solutions:**
 1. Available models depend on the account's subscription tier — the free tier (KIRO FREE) usually only authorizes `claude-sonnet-4.5`
-2. `/v1/models` will not tell you which ids work: it is a fixed, hard-coded three-entry list that is not derived from your pool. Use `GET /api/admin/models` for the real catalog, and fall back to `claude-sonnet-4.5`
-3. This is a deterministic error: the service does **not** retry it and does not penalize the account
+2. `/v1/models` will not tell you which ids work: it returns the built-in 18-model catalog, which is not derived from your pool. Use `GET /api/admin/models` to see what your accounts offer, and fall back to `claude-sonnet-4.5`
+3. If an account does not support the model, the next one is tried; `400` is returned only when none supports it. Accounts are not penalized
 
 ### Port Already in Use
 
@@ -249,9 +250,11 @@ kill -9 <PID>
 
 **Solutions:**
 1. Genuine credential invalidation permanently disables an account — re-run an interactive login to refresh its tokens
-2. Quota / risk-control / rate-limit failures only cool the account down; it recovers automatically after the cooldown
-3. Add more accounts to the pool for cross-account retry headroom
-4. Check the admin panel's **Logs** page (failure / throttle records) or `docker compose logs -f`
+2. Three consecutive `429`, `5xx` or network failures put an account in cooldown for 90 seconds, after which it recovers on its own
+3. An account disabled by two consecutive unexplained `401` / `403` responses comes back with **Reset** or a restart, and is retried automatically when no other account is available
+4. An account that is out of quota stays unavailable until its reset time unless you **Reset** it. After that it recovers on its own, unless it was disabled while handling a request and the service has not been restarted since; then it needs a **Reset** or a restart, or is retried automatically when no other account is available. One suspended upstream can only be restored with **Reset**
+5. Add more accounts to the pool for cross-account retry headroom
+6. Check the admin panel's **Logs** page (failure / throttle records) or `docker compose logs -f`
 
 ### Auth Errors (401)
 
@@ -267,7 +270,7 @@ kill -9 <PID>
 **Symptom:** Requests take a long time or time out
 
 **Solutions:**
-1. Check network latency to AWS CodeWhisperer / Kiro endpoints (`*.amazonaws.com`)
+1. Check network latency to the Kiro / AWS endpoints (`*.kiro.dev`, `*.amazonaws.com`)
 2. Add more accounts so load spreads across the pool
 3. Raise `MAX_RPM_PER_CREDENTIAL` if a single account is being held back by the local RPM cap (`0` = unlimited). Note the symptom: an account over its local cap is simply **skipped during selection** — it never returns `429`. If every account is skipped, the caller gets a `503` (`no available upstream account`). A `429` reaching your client always came from an upstream throttle, never from this setting, so do not alert or back off on `429` to detect your own cap
 4. Increase the request timeout in your client code
@@ -283,7 +286,7 @@ Precedence: **command-line flags > environment variables > `config.json` > built
 | `HOST` | `127.0.0.1` (image ships `0.0.0.0`) | Listen address |
 | `PORT` | 8080 | Service port (the compose port mapping and the healthcheck both follow this value) |
 | `REGION` | us-east-1 | Default AWS region (the region inside an account's `profileArn` takes precedence) |
-| `LOAD_BALANCING_MODE` | priority | Load balancing: `priority` (even round-robin) or `balanced` (weighted by `weight`) |
+| `LOAD_BALANCING_MODE` | priority | Load balancing: `priority` (stays on the current account and switches only when it becomes unavailable, lowest priority number first) or `balanced` (weighted by `weight`) |
 | `MAX_RPM_PER_CREDENTIAL` | 0 | Per-account requests-per-minute cap; `0` = unlimited. Exceeding it makes that account unselectable — it does **not** return `429`; with every account excluded the request ends as `503` |
 | `CREDENTIALS_PATH` | `credentials.json`, resolved next to the `-c` config file (so `/app/data/credentials.json` in the container) | Path to the credentials file; overridden by the `--credentials` flag |
 

@@ -12,7 +12,7 @@
 | 磁盘 | 500MB+ | 用于存储凭据、配置和日志 |
 | 架构 | amd64 / arm64 | 官方镜像多架构，自动匹配 |
 | 操作系统 | Linux/Mac/Windows | 任何支持 Docker 的系统 |
-| 网络 | 直连 `*.amazonaws.com` | 需要能访问 AWS CodeWhisperer/Kiro 端点 |
+| 网络 | 能访问 `*.kiro.dev` 和 `*.amazonaws.com` | `*.kiro.dev` 是默认入口；交互登录还会用到 `*.awsapps.com` |
 
 > 仅从源码构建时才需要本地安装 Rust（2024 edition）；Docker 部署无需本地 Rust 环境，只需 Docker 和一份有效的 Kiro 凭据即可。
 
@@ -54,14 +54,14 @@ kiro2api 支持两种途径获取凭据：
 - 优先复用现有 Kiro 凭据，可零成本 drop-in，无需重新登录
 - `authMethod=social` 的账号必须带 `profileArn`，否则无法路由
 - `expiresAt` 到期不必手动更新，服务会**自动内存刷新**并原子落盘
-- 一份 `credentials.json` 可放入多个账号，服务自动轮询
+- 一份 `credentials.json` 可放入多个账号，由服务自动调度
 
 ### 凭据有效期
 
 - `accessToken` 到期后服务**自动刷新**，无需人工介入
 - 刷新采用单飞协调（避免并发刷新级联 `401`），成功后原子写回 `credentials.json`
-- 只有 `refreshToken` 真正失效（凭据永久失效）时账号才被禁用
-- 配额 / 风控 / 限流一律走冷却自愈，不会误伤账号
+- 只有 `refreshToken` 真正失效（凭据永久失效）时账号才会被永久禁用
+- 限流等瞬时失败冷却后自动恢复；额度耗尽或被上游停用的账号停止使用，可在管理面板「重置」
 
 ## Docker 部署
 
@@ -106,7 +106,7 @@ PORT=8080
 # 可选：默认 AWS region（账号 profileArn 内的 region 优先，默认 us-east-1）
 REGION=us-east-1
 
-# 可选：负载均衡策略（priority 等权轮询 / balanced 按 weight 加权，默认 priority）
+# 可选：负载均衡策略（priority 持续使用当前账号，不可用时再切换，先选优先级数字小的 / balanced 按 weight 加权轮询，默认 priority）
 LOAD_BALANCING_MODE=priority
 
 # 可选：每账号每分钟请求上限（0 = 无限，默认 0）
@@ -237,7 +237,7 @@ kiro2api 的账号池就是 `data/credentials.json` 这个**数组**，往里面
 在 `.env` 或 `config.json` 中设置，也可在管理面板运行期切换：
 
 ```env
-# priority：等权轮询（默认）
+# priority：持续使用当前账号，不可用时再切换，先选优先级数字小的（默认）
 # balanced：按每个账号的 weight 加权分配
 LOAD_BALANCING_MODE=priority
 ```
@@ -255,7 +255,7 @@ LOAD_BALANCING_MODE=priority
 curl http://localhost:8080/health
 
 # 输出示例：
-# {"service":"kiro2api","status":"ok","version":"0.23.2"}
+# {"service":"kiro2api","status":"ok","version":"0.23.3"}
 ```
 
 ### 准备 API Key
@@ -273,7 +273,7 @@ cat data/config.json | grep -i apiKey
 ### 测试 API
 
 ```bash
-# 获取协议侧模型清单（固定短清单，不代表账号档位真的授权）
+# 获取内置模型目录（不代表账号档位已授权）
 curl http://localhost:8080/v1/models \
   -H "Authorization: Bearer sk-你的API密钥"
 
@@ -335,8 +335,8 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 
 **解决方案**：
 1. **可用模型取决于账号订阅档位**：免费档（KIRO FREE）通常只授权 `claude-sonnet-4.5`，opus/GPT 等需更高档位
-2. 用管理接口 `GET /api/admin/models` 查询模型目录（各账号上游能力的并集；并集为空时先回落到内置的 17 条静态目录，此时不反映档位授权）。协议侧 `GET /v1/models` 只是编译期写死的固定短清单，不读账号池、也不按档位过滤，**不能**拿它当可用性依据
-3. 这是**确定性请求错误**，服务不会瞎重试、不会误伤账号，会把上游原因直接回给客户端
+2. 用管理接口 `GET /api/admin/models` 查询各账号上游模型的并集（为空时返回内置目录，此时不反映档位授权）。协议侧 `GET /v1/models` 始终返回内置目录，不读账号池、也不按档位过滤，**不能**拿它当可用性依据
+3. 账号不支持所请求的模型时会换账号重试，全部不支持才返回 `400`，不影响账号状态
 
 ### 认证失败
 
@@ -360,17 +360,17 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 **症状**：管理面板显示账号处于冷却状态
 
 **解决方案**：
-1. body-aware 失败分类会区分处置：只有真正的凭据失效才永久禁用，配额/风控/限流一律**冷却自愈**
-2. 等待冷却结束后账号自动恢复，无需操作
+1. 限流、`5xx` 和网络错误连续 3 次后，账号冷却 90 秒
+2. 冷却到点后账号自动恢复，无需操作；额度耗尽或被上游停用的账号不属于冷却，可在管理面板「重置」
 3. 若频繁被限流，可降低单账号压力：设置 `MAX_RPM_PER_CREDENTIAL` 或增加账号数量
 
-### 无法连接 AWS 端点
+### 无法连接上游端点
 
 **症状**：请求返回网络错误或超时
 
 **解决方案**：
-1. 检查网络连接：确认能访问 `*.amazonaws.com`
-2. 服务内置端点回退：Kiro IDE → CodeWhisperer → AmazonQ 按序切换，`429`/网络错自动重试
+1. 检查网络连接：确认能访问 `*.kiro.dev` 和 `*.amazonaws.com`，交互登录还需 `*.awsapps.com`
+2. 遇到 `429`、`5xx` 或网络错误，服务会退避后换账号重试，一次请求最多尝试 3 个账号
 3. 如需代理，编辑 `docker-compose.yml` 添加代理环境变量：
    ```yaml
    environment:
@@ -385,7 +385,7 @@ curl -X POST http://localhost:8080/v1/chat/completions \
 编辑 `.env` 或 `config.json`：
 
 ```env
-# priority：等权轮询（默认）
+# priority：持续使用当前账号，不可用时再切换，先选优先级数字小的（默认）
 # balanced：按每个账号的 weight 加权分配，适合账号档位不均时
 LOAD_BALANCING_MODE=balanced
 ```
@@ -400,7 +400,7 @@ MAX_RPM_PER_CREDENTIAL=60
 
 ### 增加账号数量
 
-在 `credentials.json` 中追加更多账号，账号池会自动轮询并在冷却时跨账号重试，是提高吞吐与稳定性的最直接方式。
+在 `credentials.json` 中追加更多账号，账号池会自动调度，并在账号冷却时换用其他账号，是提高吞吐与稳定性的最直接方式。
 
 ### 调整日志容量
 

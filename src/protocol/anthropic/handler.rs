@@ -936,6 +936,11 @@ async fn select_and_call_verified(
                                     .lock()
                                     .await
                                     .mark_model_unsupported(&tried_id, &req.model);
+                                // 与真实 HTTP 400 同一收口:试尽后回同样的状态码和说明,
+                                // 不因上游用哪种形式拒绝而不同。
+                                last = Some(LastFailure::Err(RelayError::ModelUnavailable(
+                                    req.model.clone(),
+                                )));
                                 deterministic_skips += 1;
                             }
                             FailureKind::Quota => deterministic_skips += 1,
@@ -988,6 +993,8 @@ async fn select_and_call_verified(
             Err((RelayError::NoAccount, _)) => {
                 return give_up(last, RelayError::NoAccount);
             }
+            // 选号阶段就知道剩下的账号都不支持该模型:没有账号可换,同上收口。
+            Err((e @ RelayError::ModelUnavailable(_), None)) => return give_up(last, e),
             // 账号级**确定性**失败(模型不可用 / 额度耗尽 / 配置不被接受):**换个账号再试**,
             // 而不是直接回错误。
             //
@@ -1064,10 +1071,18 @@ pub(crate) async fn select_and_call_once(
 ) -> Result<(CallOutcome, String), (RelayError, Option<String>)> {
     // 1) 选账号(短暂持锁);排除本请求已试过的账号。
     let mut pool = state.pool.lock().await;
-    let mut cred = pool
-        // 按模型选号:跳过**已知不支持该模型**的账号,免得再拿它们去撞 400。
-        .select_for_model(now_unix, exclude_ids, bound, Some(req.model.as_str()))
-        .ok_or((RelayError::NoAccount, None))?;
+    // 按模型选号:跳过**已知不支持该模型**的账号,免得再拿它们去撞 400。
+    let selected = pool.select_for_model(now_unix, exclude_ids, bound, Some(req.model.as_str()));
+    let Some(mut cred) = selected else {
+        // 账号都好好的、只是记住了它们不支持这个模型:照首次请求那样回 400 说明原因,
+        // 不能变成「没有可用账号」的 503。
+        let err = if pool.lacks_only_model_support(now_unix, exclude_ids, bound, &req.model) {
+            RelayError::ModelUnavailable(req.model.clone())
+        } else {
+            RelayError::NoAccount
+        };
+        return Err((err, None));
+    };
 
     // 2) 即将过期 → 集中刷新并写回活池(不各自重复刷新;见 kiro::ensure_fresh)。
     //    ensure_fresh 内部先释放再重取池锁,不跨网络 .await 持锁;这里为避免持有本
@@ -1202,7 +1217,7 @@ pub(crate) async fn select_and_call_once(
                     call_data_plane(state, &fresh, &imp2, &body).await
                 }
                 // 刷新失败:回落到**原**鉴权失败类别,交由下方反馈池/禁用(保留 Invalid/Ambiguous 语义)。
-                Err(_) => Err((orig_kind, 0u16, orig_body)),
+                Err(_) => Err((orig_kind, status, orig_body)),
             }
         }
         Err(other) => Err(other),
@@ -1312,8 +1327,8 @@ fn effective_region(cred: &crate::kiro::credential::Credential) -> String {
 /// 覆盖两条路径:`endpoint_override`(代理/mock,单端点直调 [`provider::call`])与生产端点回退
 /// [`provider::call_with_fallback_no_report`]。是否重试/反馈池由调用方 [`select_and_call_once`] 决定。
 ///
-/// 分类:两条路径都用 [`classify_with_body`] 依响应体判定(真凭据失效才永久禁用)。override 路径的
-/// status 是上游原值;端点回退路径由 provider 内部分类、不回原值,status 按分类反推。
+/// 分类:两条路径都用 [`classify_with_body`] 依响应体判定(真凭据失效才永久禁用),status 都是
+/// 上游原值(没有应答时为 0)。
 async fn call_data_plane(
     state: &MessagesState,
     cred: &crate::kiro::credential::Credential,
@@ -1357,21 +1372,8 @@ async fn call_data_plane(
         // 生产端点回退路径:`try_endpoints`(provider.rs)在终态(尤其 401/403)已**读响应体**
         // 并用 body-aware `classify_with_body(status, &body)` 分类,故真凭据失效信号已在此处到达
         // 分类、AuthInvalid(永久禁用)在生产路径同样可达——`FailureKind` 已反映真响应体。
-        // provider 这层不回原始状态码,故由 kind 反推一个代表性状态码供统计日志用:
-        // Auth→403、Quota→429、Transient→0(record_classified_failure 再兜底)。响应体则由
-        // `DataPlaneFailure` 原样带上来,落进失败/限流日志的"详情"列。
-        .map_err(|f| {
-            let status = match f.kind {
-                FailureKind::AuthInvalid | FailureKind::AuthAmbiguous => 403u16,
-                FailureKind::Quota => 429u16,
-                FailureKind::Transient => 0u16,
-                FailureKind::InvalidRequest => 400u16,
-                // 模型对该账号不可用:上游给的就是 400,但语义是"换个账号可能行"。
-                FailureKind::ModelUnavailable => 400u16,
-                FailureKind::AccountConfig => 400u16,
-            };
-            (f.kind, status, f.body)
-        }),
+        // 状态码与响应体由 `DataPlaneFailure` 原样带上来,落进失败/限流日志。
+        .map_err(|f| (f.kind, f.status, f.body)),
     }
 }
 
@@ -2207,8 +2209,8 @@ async fn report_mcp_failure(
 
 /// 处理一条服务端内置搜索请求:调 MCP 拿结果,合成 Anthropic 形状的响应。
 ///
-/// 形状照公开规范:`server_tool_use`(服务端工具调用,input 一次性给全,不走增量)
-/// 后跟 `web_search_tool_result`(结果数组)。搜索调用失败**不让整条请求失败** ——
+/// 形状照公开规范:`server_tool_use`(服务端工具调用)后跟 `web_search_tool_result`(结果
+/// 数组)。请求带 `stream: true` 时以同样的两个内容块走 SSE。搜索调用失败**不让整条请求失败** ——
 /// 回一个空结果集,客户端至少知道"搜了但没结果",而不是一个语焉不详的 5xx。例外是配置类拒绝
 /// (客户端版本被停用、profileArn 不被接受),以 400 说明原因。
 async fn handle_web_search(
@@ -2276,14 +2278,12 @@ async fn handle_web_search(
         Err(e) => return RelayError::Upstream(e.message).into_response(),
     };
     let imp = Impersonation::for_credential(&cred, &state.cfg);
-    let outcome = ws::search(
-        &crate::http::unary_for(&cred),
-        &effective_region(&cred),
-        &cred,
-        &imp,
-        &query,
-    )
-    .await;
+    let client = crate::http::unary_for(&cred);
+    let outcome = match &state.endpoint_override {
+        // 测试 / 代理:与数据面一样改打指定地址。
+        Some(url) => ws::search_at(&client, url, &cred, &imp, &query).await,
+        None => ws::search(&client, &effective_region(&cred), &cred, &imp, &query).await,
+    };
 
     // 反馈账号池:调用通没通过是这个账号的事,池子必须知道。
     // 载荷形状不认识(Malformed)不算账号的错 —— 凭据被上游收下了,罚它只会平白削掉一个能用的号。
@@ -2324,8 +2324,20 @@ async fn handle_web_search(
         "服务端内置搜索已处理"
     );
 
+    let id = crate::kiro::convert::new_message_id();
+    let input_tokens = estimate_request_input_tokens_weighted(req);
+    if req.stream == Some(true) {
+        let events = ws::sse_events(&id, &req.model, input_tokens, &tool_use_id, &query, blocks);
+        let body = async_stream::stream! {
+            for e in events {
+                yield Ok::<_, Infallible>(Event::default().event(e.event).data(e.data));
+            }
+        };
+        return Sse::new(body).into_response();
+    }
+
     let body = serde_json::json!({
-        "id": crate::kiro::convert::new_message_id(),
+        "id": id,
         "type": "message",
         "role": "assistant",
         "model": req.model,
@@ -2345,7 +2357,7 @@ async fn handle_web_search(
         "stop_reason": "end_turn",
         "stop_sequence": null,
         "usage": {
-            "input_tokens": estimate_request_input_tokens_weighted(req),
+            "input_tokens": input_tokens,
             "output_tokens": 0
         }
     });
@@ -5225,6 +5237,139 @@ mod tests {
         assert_eq!(
             stats[0].failures, 1,
             "搜索失败没反馈账号池:坏号会被一次次挑中去打同一枪;实际:{stats:?}"
+        );
+    }
+
+    /// 搜索结果要原样到达客户端:`stream: true` 走 SSE(客户端按事件流解析,给它一份普通 JSON 就
+    /// 什么都读不到),否则是普通 JSON。
+    #[tokio::test]
+    async fn web_search_returns_results_in_both_modes() {
+        let server = MockServer::start().await;
+        let payload = r#"{"results":[{"title":"Rust","url":"https://r.example/","snippet":"S"}]}"#;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0", "id": "x",
+                "result": { "content": [{ "type": "text", "text": payload }] }
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let url = format!("{}/mcp", server.uri());
+        for stream in [Some(true), None] {
+            let mut st = state(&server.uri(), vec![cred()]);
+            st.endpoint_override = Some(url.clone());
+            let mut req = web_search_req();
+            req.stream = stream;
+            let resp = handle_web_search(&st, &req, None, 1000).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let kind = resp.headers()["content-type"].to_str().unwrap().to_string();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let text = String::from_utf8(bytes.to_vec()).unwrap();
+            let block = if stream.is_some() {
+                assert!(kind.starts_with("text/event-stream"), "{kind}");
+                let data: Vec<serde_json::Value> = text
+                    .lines()
+                    .filter_map(|l| l.strip_prefix("data: "))
+                    .map(|d| serde_json::from_str(d).unwrap())
+                    .collect();
+                assert_eq!(data[0]["type"], "message_start");
+                assert_eq!(data.last().unwrap()["type"], "message_stop");
+                data[4]["content_block"].clone()
+            } else {
+                assert!(kind.starts_with("application/json"), "{kind}");
+                serde_json::from_str::<serde_json::Value>(&text).unwrap()["content"][1].clone()
+            };
+            assert_eq!(block["type"], "web_search_tool_result");
+            assert_eq!(block["content"][0]["url"], "https://r.example/");
+        }
+    }
+
+    /// 没有账号支持的模型,每次请求都要回同样的 400,不能第二次就变成「没有可用账号」。上游用
+    /// HTTP 400 拒绝还是在 200 的事件流里拒绝、客户端要不要流式,结果都一样。
+    #[tokio::test]
+    async fn unsupported_model_keeps_returning_400() {
+        let payload = r#"{"reason":"INVALID_MODEL_ID","message":"Invalid model"}"#;
+        for (stream, rejected) in [false, true].into_iter().flat_map(|s| {
+            let http = ResponseTemplate::new(400).set_body_string(payload);
+            let frame = exception_frame("ValidationException", payload.as_bytes());
+            let in_stream = ResponseTemplate::new(200).set_body_bytes(frame);
+            [(s, http), (s, in_stream)]
+        }) {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/generateAssistantResponse"))
+                .respond_with(rejected)
+                .expect(1) // 第二次起不必再问上游
+                .mount(&server)
+                .await;
+            let st = state(&server.uri(), vec![cred()]);
+            let req: MessagesRequest = serde_json::from_value(serde_json::json!({
+                "model": "sonnet",
+                "stream": stream,
+                "messages": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap();
+            let ask = |req: MessagesRequest| async {
+                if stream {
+                    relay_stream(&st, req, 1000).await.map(|_| ()).err()
+                } else {
+                    relay_core(&st, req, 1000).await.map(|_| ()).err()
+                }
+                .expect("应当失败")
+            };
+            for round in 1..=3 {
+                let e = ask(req.clone()).await;
+                assert!(
+                    matches!(e, RelayError::ModelUnavailable(_)),
+                    "stream={stream} 第 {round} 次:{e:?}"
+                );
+                let resp = e.into_response();
+                assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+                let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                    .await
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(v["error"]["type"], "invalid_request_error");
+                let msg = v["error"]["message"].as_str().unwrap();
+                assert!(
+                    msg.starts_with("Model `sonnet` is not available on any account in the pool."),
+                    "{msg}"
+                );
+            }
+            // 真的没有可用账号时仍是 503。
+            st.pool.lock().await.set_disabled(&cred().id, true);
+            let e = ask(req).await;
+            assert!(matches!(e, RelayError::NoAccount), "{e:?}");
+        }
+    }
+
+    /// 上游 429 要进限流日志,5xx 与断连不进。
+    #[tokio::test]
+    async fn upstream_429_is_written_to_the_throttle_log() {
+        let stats = StatsManager::load_from_dir(&crate::test_tmp::dir("throttle_429"));
+        for (status, logged) in [(429u16, true), (500, false), (0, false)] {
+            let got = record_classified_failure(
+                &stats,
+                7,
+                FailureKind::Transient,
+                status,
+                "ThrottlingException",
+                1_000,
+            )
+            .await;
+            assert_eq!(got, logged, "{status}");
+        }
+        let page = stats.throttle_log.records_for_credential(7, 1, 10).await;
+        assert_eq!(page.total, 1);
+        assert_eq!(
+            stats
+                .failure_log
+                .records_for_credential(7, 1, 10)
+                .await
+                .total,
+            0
         );
     }
 

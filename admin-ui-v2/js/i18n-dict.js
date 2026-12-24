@@ -206,6 +206,7 @@ window.I18N = {
   'acc.batchDelete':      { 'zh-CN': '批量删除', 'zh-TW': '批次刪除', 'en': 'Batch Delete', 'ja': '一括削除', 'ko': '일괄 삭제' },
   'acc.batchDeleteNeedDisable': { 'zh-CN': '选中的账号中没有已禁用项（仅可删除已禁用账号）', 'zh-TW': '選中的帳號中沒有已停用項（僅可刪除已停用帳號）', 'en': 'No disabled accounts in selection (only disabled accounts can be deleted)', 'ja': '選択に無効なアカウントがありません（無効なアカウントのみ削除可能）', 'ko': '선택 항목에 비활성 계정이 없습니다 (비활성 계정만 삭제 가능)' },
   'acc.confirmBatchDelete': { 'zh-CN': '确定要删除选中的已禁用账号吗？未禁用的账号将被跳过。此操作无法撤销。', 'zh-TW': '確定要刪除選中的已停用帳號嗎？未停用的帳號將被跳過。此操作無法復原。', 'en': 'Delete the selected disabled accounts? Non-disabled ones are skipped. This cannot be undone.', 'ja': '選択した無効なアカウントを削除しますか？無効化されていないアカウントはスキップされます。この操作は取り消せません。', 'ko': '선택한 비활성 계정을 삭제하시겠습니까? 비활성화되지 않은 계정은 건너뜁니다. 되돌릴 수 없습니다.' },
+  'acc.dupNotSaved':      { 'zh-CN': '该账号已存在（#{id}），刚才填写的内容没有保存。要修改请编辑那个账号', 'zh-TW': '該帳號已存在（#{id}），剛才填寫的內容沒有儲存。要修改請編輯那個帳號', 'en': 'This account already exists (#{id}), so nothing was saved. Edit that account to make changes', 'ja': 'このアカウントは既に存在します（#{id}）。入力内容は保存されていません。変更するには該当アカウントを編集してください', 'ko': '이미 있는 계정입니다(#{id}). 입력한 내용은 저장되지 않았습니다. 변경하려면 해당 계정을 편집하세요' },
   'acc.noFailures':       { 'zh-CN': '选中的账号中没有异常账号', 'zh-TW': '選中的帳號中沒有異常帳號', 'en': 'No failed accounts in selection', 'ja': '選択に異常なアカウントがありません', 'ko': '선택 항목에 이상 계정이 없습니다' },
   'accounts.pageIndicator': { 'zh-CN': '第 {page} / {pages} 页（共 {total} 个）', 'zh-TW': '第 {page} / {pages} 頁（共 {total} 個）', 'en': 'Page {page} / {pages} ({total} total)', 'ja': '{page} / {pages} ページ（全 {total} 件）', 'ko': '{page} / {pages} 페이지 (총 {total}개)' },
   'accounts.meta.lastUsed': { 'zh-CN': '最后调用：', 'zh-TW': '最後呼叫：', 'en': 'Last used: ', 'ja': '最終利用：', 'ko': '마지막 사용: ' },
@@ -268,7 +269,7 @@ window.I18N = {
   'add.profileArnPh':     { 'zh-CN': 'arn:aws:codewhisperer:<region>:<account-id>:profile/<profile-id>', 'zh-TW': 'arn:aws:codewhisperer:<region>:<account-id>:profile/<profile-id>', 'en': 'arn:aws:codewhisperer:<region>:<account-id>:profile/<profile-id>', 'ja': 'arn:aws:codewhisperer:<region>:<account-id>:profile/<profile-id>', 'ko': 'arn:aws:codewhisperer:<region>:<account-id>:profile/<profile-id>' },
   'add.profileArnHint':   { 'zh-CN': '企业版 IdC 账号调用时通常必填，可从 Kiro IDE 本地缓存或 ListAvailableProfiles 获取，Social 账号一般留空', 'zh-TW': '企業版 IdC 帳號呼叫時通常必填，可從 Kiro IDE 本地快取或 ListAvailableProfiles 取得，Social 帳號一般留空', 'en': 'Usually required for enterprise IdC accounts; obtainable from Kiro IDE local cache or ListAvailableProfiles. Leave blank for Social accounts', 'ja': 'エンタープライズ IdC アカウントでは通常必須。Kiro IDE のローカルキャッシュや ListAvailableProfiles から取得可能。Social アカウントは通常空欄', 'ko': '엔터프라이즈 IdC 계정에서는 보통 필수. Kiro IDE 로컬 캐시나 ListAvailableProfiles에서 얻을 수 있음. Social 계정은 보통 비움' },
   'add.priorityPh':       { 'zh-CN': '数字越小优先级越高', 'zh-TW': '數字越小優先級越高', 'en': 'Lower number = higher priority', 'ja': '数値が小さいほど優先度が高い', 'ko': '숫자가 작을수록 우선순위 높음' },
-  'add.priorityHint':     { 'zh-CN': '数字越小优先级越高，默认为 0', 'zh-TW': '數字越小優先級越高，預設為 0', 'en': 'Lower number = higher priority; default 0', 'ja': '数値が小さいほど優先度が高い。既定値は 0', 'ko': '숫자가 작을수록 우선순위 높음. 기본값 0' },
+  'add.priorityHint':     { 'zh-CN': '数字越小优先级越高，留空为 999', 'zh-TW': '數字越小優先級越高，留空為 999', 'en': 'Lower number = higher priority; blank = 999', 'ja': '数値が小さいほど優先度が高い。空欄の場合は 999', 'ko': '숫자가 작을수록 우선순위 높음. 비워두면 999' },
   'add.machineIdPh':      { 'zh-CN': '留空使用配置中字段, 否则由刷新Token自动派生', 'zh-TW': '留空使用配置中欄位, 否則由刷新Token自動派生', 'en': 'Leave blank to use config field, otherwise derived from refresh token', 'ja': '空欄で設定値を使用、それ以外は Refresh Token から自動導出', 'ko': '비워두면 설정 값 사용, 그렇지 않으면 Refresh Token에서 자동 파생' },
   'add.machineIdHint':    { 'zh-CN': '可选，64 位十六进制字符串，留空使用配置中字段, 否则由刷新Token自动派生', 'zh-TW': '可選，64 位十六進位字串，留空使用配置中欄位, 否則由刷新Token自動派生', 'en': 'Optional 64-char hex string; leave blank to use config, otherwise derived from refresh token', 'ja': '任意の 64 桁の 16 進文字列。空欄で設定値、それ以外は Refresh Token から導出', 'ko': '선택 사항인 64자 16진수 문자열. 비워두면 설정 값, 그렇지 않으면 Refresh Token에서 파생' },
   'add.proxyUrlPh':       { 'zh-CN': '代理 URL（留空使用全局配置，"direct" 不使用代理）', 'zh-TW': '代理 URL（留空使用全域配置，"direct" 不使用代理）', 'en': 'Proxy URL (blank = global config, "direct" = no proxy)', 'ja': 'プロキシ URL（空欄=グローバル設定、"direct"=プロキシ不使用）', 'ko': '프록시 URL（비움=전역 설정, "direct"=프록시 미사용）' },
@@ -284,6 +285,7 @@ window.I18N = {
   'edit.weightHint':      { 'zh-CN': '仅在 balanced（加权轮询）模式下生效，权重越大分配到的流量越多；小于 1 按 1 处理', 'zh-TW': '僅在 balanced（加權輪詢）模式下生效，權重越大分配到的流量越多；小於 1 按 1 處理', 'en': 'Only effective in balanced (weighted round-robin) mode; higher weight gets more traffic; values below 1 are treated as 1', 'ja': 'balanced（加重ラウンドロビン）モードでのみ有効。重みが大きいほど多くのトラフィックが割り当てられます。1 未満は 1 として扱われます', 'ko': 'balanced(가중 라운드로빈) 모드에서만 적용. 가중치가 클수록 더 많은 트래픽이 할당됨. 1 미만은 1로 처리' },
   'edit.keepBlank':       { 'zh-CN': '留空不修改', 'zh-TW': '留空不修改', 'en': 'Leave blank to keep unchanged', 'ja': '空欄で変更しない', 'ko': '비워두면 변경 안 함' },
   'edit.profileArnConfigured': { 'zh-CN': '已配置，留空不修改', 'zh-TW': '已配置，留空不修改', 'en': 'Configured; leave blank to keep', 'ja': '設定済み。空欄で変更しない', 'ko': '설정됨. 비워두면 유지' },
+  'edit.proxyClearAuth':  { 'zh-CN': '清除代理的用户名和密码', 'zh-TW': '清除代理的使用者名稱和密碼', 'en': 'Remove the proxy username and password', 'ja': 'プロキシのユーザー名とパスワードを削除', 'ko': '프록시 사용자 이름과 비밀번호 삭제' },
   'edit.proxyHint':       { 'zh-CN': '清空地址即改用全局代理，填 "direct" 则不走代理；清空用户名表示代理无需认证。保存后新请求立即生效', 'zh-TW': '清空位址即改用全域代理，填 "direct" 則不走代理；清空使用者名稱表示代理無需認證。儲存後新請求立即生效', 'en': 'Clear the URL to use the global proxy, or enter "direct" to bypass it; clear the username if the proxy needs no authentication. Applies to new requests as soon as you save', 'ja': 'URL を空にするとグローバルプロキシを使用、"direct" でプロキシ不使用。ユーザー名を空にすると認証なしになります。保存後の新しいリクエストからすぐに適用されます', 'ko': 'URL을 비우면 전역 프록시를 사용하고, "direct"를 입력하면 프록시를 사용하지 않습니다. 사용자 이름을 비우면 인증 없이 연결합니다. 저장 후 새 요청부터 바로 적용됩니다' },
   'edit.weightInvalid':   { 'zh-CN': '权重必须是非负整数', 'zh-TW': '權重必須是非負整數', 'en': 'Weight must be a non-negative integer', 'ja': '重みは 0 以上の整数である必要があります', 'ko': '가중치는 0 이상의 정수여야 합니다' },
   'edit.noChanges':       { 'zh-CN': '没有需要更新的字段', 'zh-TW': '沒有需要更新的欄位', 'en': 'No fields to update', 'ja': '更新するフィールドがありません', 'ko': '업데이트할 필드가 없습니다' },
@@ -343,6 +345,7 @@ window.I18N = {
   'login2.bearerTokens':  { 'zh-CN': 'Bearer 令牌 (每行一个)', 'zh-TW': 'Bearer 權杖 (每行一個)', 'en': 'Bearer Tokens (one per line)', 'ja': 'Bearer トークン (1 行に 1 つ)', 'ko': 'Bearer 토큰 (한 줄에 하나)' },
   'login2.importTokens':  { 'zh-CN': '导入令牌', 'zh-TW': '匯入權杖', 'en': 'Import Tokens', 'ja': 'トークンをインポート', 'ko': '토큰 가져오기' },
   'login2.done':          { 'zh-CN': '登录成功', 'zh-TW': '登入成功', 'en': 'Login successful', 'ja': 'ログインに成功しました', 'ko': '로그인 성공' },
+  'login2.importResult':  { 'zh-CN': '新增 {n} 个，已存在 {dup} 个，失败 {fail} 个', 'zh-TW': '新增 {n} 個，已存在 {dup} 個，失敗 {fail} 個', 'en': '{n} added, {dup} already existed, {fail} failed', 'ja': '追加 {n} 件、既存 {dup} 件、失敗 {fail} 件', 'ko': '추가 {n}개, 이미 있음 {dup}개, 실패 {fail}개' },
   'login2.addedN':        { 'zh-CN': '已添加 {n} 个', 'zh-TW': '已新增 {n} 個', 'en': '{n} added', 'ja': '{n} 件追加しました', 'ko': '{n}개 추가됨' },
   // per-tab descriptions + field placeholders/hints for the
   // builderid / iam-sso / sso-token login dialogs so users know what to enter.
@@ -554,6 +557,8 @@ window.I18N = {
   'usg.savedParen':       { 'zh-CN': '(省 {n})', 'zh-TW': '(省 {n})', 'en': '(saved {n})', 'ja': '({n} 節約)', 'ko': '({n} 절약)' },
   // account usage dialog keys
   'usg.byModelPage':      { 'zh-CN': '按模型分组（当前页）', 'zh-TW': '依模型分組（目前頁）', 'en': 'By Model (This Page)', 'ja': 'モデル別（現在のページ）', 'ko': '모델별 (현재 페이지)' },
+  'usg.inN':              { 'zh-CN': '输入 {n}', 'zh-TW': '輸入 {n}', 'en': 'In {n}', 'ja': '入力 {n}', 'ko': '입력 {n}' },
+  'usg.outN':             { 'zh-CN': '输出 {n}', 'zh-TW': '輸出 {n}', 'en': 'Out {n}', 'ja': '出力 {n}', 'ko': '출력 {n}' },
   'usg.reqCount':         { 'zh-CN': '{n} 次', 'zh-TW': '{n} 次', 'en': '{n} req', 'ja': '{n} 回', 'ko': '{n} 회' },
   'usg.requestLog':       { 'zh-CN': '请求日志', 'zh-TW': '請求日誌', 'en': 'Request Log', 'ja': 'リクエストログ', 'ko': '요청 로그' },
   'usg.recordCount':      { 'zh-CN': '（共 {total} 条）', 'zh-TW': '（共 {total} 筆）', 'en': '({total} total)', 'ja': '（全 {total} 件）', 'ko': '(총 {total}개)' },

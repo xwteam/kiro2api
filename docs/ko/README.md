@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Docker-20.10+-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker">
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-4285F4?style=flat-square&logo=linux&logoColor=white" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
-  <img src="https://img.shields.io/badge/version-v0.23.2-success?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/version-v0.23.3-success?style=flat-square" alt="Version">
 </p>
 
 <p>
@@ -58,6 +58,7 @@
 
 | 날짜 | 업데이트 내용 |
 |------|----------|
+| 2026-12-24 | v0.23.3 - 🛠️ **작은 문제 일괄 수정**. 스로틀 로그에 업스트림 429가 빠짐없이 기록됩니다. 한도가 소진된 계정이 재시작 후 정상 상태로 잘못 표시되던 문제를 수정했습니다. 일괄 가져오기가 지정한 우선순위와 가중치를 사용합니다. 웹 검색이 스트리밍을 지원합니다. 이미 있는 계정을 추가하면 저장되지 않았음을 알립니다. 프록시 인증 정보만 따로 지울 수 있습니다. 사용량 창이 화면 언어를 따릅니다. |
 | 2026-12-24 | v0.23.2 - 🛠️ **계정 편집에서 프록시 변경이 저장되지 않던 문제 수정**. 변경 사항이 저장되고 새 요청부터 바로 적용됩니다. 편집 창에서 현재 프록시를 확인하고 해제할 수 있으며, 사용할 수 없는 프록시 URL은 저장 성공으로 표시하지 않고 오류를 반환합니다. |
 | 2026-12-24 | v0.23.1 - 🛠️ **관리 패널의 Gemini 통합 예제 수정**. 기존 예제를 그대로 복사하면 404가 반환되었습니다. 이제 base URL은 포트까지만 쓰고 API 버전은 `v1beta`로 따로 지정합니다. 소스 주석도 정리했으며, 그 외 동작은 변경 없음. |
 | 2026-12-12 | v0.23.0 - 🎯 **기본 Kiro CLI 버전을 3.10.2로 업데이트**. 기본 `kiroCliVersion` `3.3.0` → `3.10.2`, 그 외 동작은 변경 없음. 대화/모델 목록/잔액/웹 검색 모두 정상 동작을 확인했습니다. CLI 엔드포인트는 계속 선택 사항이며 기본은 여전히 ide-runtime. |
@@ -94,16 +95,16 @@
 
 ### 🔄 계정 풀 및 토큰 자가 치유
 
-- **다중 계정 라운드로빈**: `priority`(등가 순환, 기본값)와 `balanced`(`weight` 가중치 기반) 두 가지 전략, 관리 패널에서 런타임 전환 가능
-- 계정별 독립 RPM 제한, 단계별 쿨다운; 연속 실패는 범주별(영구 무효 / 모호한 인증 / 쿼터 / 일시적)로 차등 처리
+- **다중 계정 스케줄링**: `priority`(기본값, 현재 계정을 계속 사용하고 사용할 수 없게 되면 우선순위 숫자가 작은 계정으로 전환)와 `balanced`(`weight` 가중 라운드로빈) 두 가지 전략, 관리 패널에서 런타임 전환 가능
+- 계정별 독립 RPM 제한; 실패는 유형별(영구 무효 / 모호한 인증 / 한도 소진 / 일시적)로 나누어 처리
 - 토큰 만료 시 **메모리 내 자동 갱신**(싱글플라이트 조율로 동시 갱신에 따른 연쇄 401 방지), 갱신 성공 시 `credentials.json`에 원자적 저장
 - Builder ID 디바이스 코드 / IAM SSO 인가 코드 / 소셜 토큰 세 가지 로그인 플로우 지원, 기존 Kiro 자격 증명을 그대로 drop-in 가능
 
-### 🔀 엔드포인트 폴백 및 크로스 계정 재시도
+### 🔀 실패 시 재시도
 
-- Kiro IDE → CodeWhisperer → AmazonQ 다중 엔드포인트 순차 폴백, `429`/네트워크 오류 시 자동 전환
-- 계정 단위 실패 시 자동으로 다른 계정으로 재시도; 결정적 요청 오류(예: 지원되지 않는 모델 `INVALID_MODEL_ID`)는 **무모하게 재시도하지 않고 계정을 오손시키지 않으며**, 업스트림 원인을 그대로 클라이언트에 반환
-- body-aware 실패 분류: 진짜 자격 증명 무효만 영구 비활성화, 쿼터/리스크 컨트롤/스로틀은 일률적으로 쿨다운 자가 치유
+- `429`, `5xx`, 네트워크 오류가 발생하면 백오프 후 다른 계정으로 재시도하며, 한 요청에서 최대 3개 계정까지 시도합니다
+- 한도가 소진되었거나 요청한 모델을 지원하지 않는 계정은 바로 다른 계정으로 바꾸며, 이 횟수에 포함하지 않습니다. 요청 자체의 오류는 재시도하지 않고 계정에도 영향을 주지 않으며, 원인을 그대로 클라이언트에 반환합니다
+- body-aware 실패 분류: 진짜 자격 증명 무효만 영구 비활성화합니다. 스로틀 같은 일시적 실패는 쿨다운 후 자동으로 복구되고, 한도가 소진되었거나 업스트림이 정지한 계정은 사용이 중지됩니다
 
 ### 🖥 웹 관리 패널
 
@@ -125,7 +126,7 @@
 ### 🧭 모델 이름 매핑
 
 - 클라이언트가 전달한 모델 이름을 **소문자 부분 문자열** 기준으로 Kiro 내부 모델에 매칭(미매칭 시 → `400`)
-- 프로토콜의 `/models`는 **고정된 짧은 목록**(프로토콜당 3종)을 반환하며 계정 구독 등급으로 필터링되지 않습니다 — 목록에 있어도 등급 미인가면 `400`이 날 수 있고, 목록에 없어도 이름 매핑만 되면 동작합니다. 더 넓은 목록(계정들의 업스트림 합집합, 비어 있으면 내장 정적 17종)은 `GET /api/admin/models` 참고
+- 세 프로토콜의 `/models`는 같은 **내장 카탈로그**(현재 18종, 순서도 동일)를 반환하며, 계정 풀을 읽지 않고 구독 등급으로 필터링하지도 않습니다 — 목록에 있어도 등급 미인가면 `400`이 날 수 있고, 목록에 없어도 이름 매핑만 되면 동작합니다. 계정들의 업스트림 모델 합집합(비어 있으면 이 카탈로그)은 `GET /api/admin/models` 참고
 
 ### ⚡ 고성능 아키텍처
 
@@ -221,9 +222,9 @@ docker compose logs -f
 ```bash
 # 헬스 체크
 curl http://localhost:8080/health
-# {"service":"kiro2api","status":"ok","version":"0.23.2"}
+# {"service":"kiro2api","status":"ok","version":"0.23.3"}
 
-# 프로토콜 고정 모델 목록 조회
+# 내장 모델 카탈로그 조회
 curl http://localhost:8080/v1/models \
   -H "Authorization: Bearer sk-당신의API키"
 
@@ -370,7 +371,7 @@ resp = client.chat.completions.create(
 
 | 메서드 | 엔드포인트 | 기능 |
 |------|------|------|
-| GET | `/models` | 프로토콜 고정 모델 목록(컴파일 시점 고정, 구독 등급으로 필터링되지 않음) |
+| GET | `/models` | 모델 목록(내장 카탈로그, 구독 등급으로 필터링되지 않음) |
 | POST | `/chat/completions` | 대화 완성(스트리밍은 `chat.completion.chunk` + `[DONE]` 반환, 도구/이미지 포함) |
 
 ### OpenAI Responses (`/v1/responses` 또는 `/openai/v1/responses`)
@@ -427,7 +428,7 @@ resp = client.chat.completions.create(
 | `HOST` | ❌ | `127.0.0.1`(이미지 내장 `0.0.0.0`) | 리스닝 주소 |
 | `PORT` | ❌ | `8080` | 서비스 포트(compose의 포트 매핑과 헬스체크가 모두 이 값을 따름) |
 | `REGION` | ❌ | `us-east-1` | 기본 AWS region(계정 `profileArn` 내 region 우선) |
-| `LOAD_BALANCING_MODE` | ❌ | `priority` | 부하 분산: `priority`(등가 순환) / `balanced`(weight 가중치) |
+| `LOAD_BALANCING_MODE` | ❌ | `priority` | 부하 분산: `priority`(현재 계정을 계속 사용하고 사용할 수 없게 되면 우선순위 숫자가 작은 계정으로 전환) / `balanced`(weight 가중 라운드로빈) |
 | `MAX_RPM_PER_CREDENTIAL` | ❌ | `0` | 계정당 분당 요청 상한, `0` = 무제한 |
 | `CREDENTIALS_PATH` | ❌ | `credentials.json`(`-c` 설정 파일과 같은 디렉터리 기준, 컨테이너에서는 `/app/data/credentials.json`) | 자격 증명 파일 경로; 명령줄 `--credentials`가 우선 |
 | `KIRO_API_KEY` | ❌ | 없음 | Kiro API 키(`ksk_` 접두사) 하나만으로 서비스를 기동합니다: 시작 시 계정 풀에 병합되어 그대로 저장되며, 동일한 키는 중복 가져오지 않습니다. 마운트 볼륨에 자격 증명 파일이 없어도 이것만으로 실행됩니다 |
@@ -453,7 +454,7 @@ resp = client.chat.completions.create(
 }
 ```
 
-`upstreamEndpoint`는 `ide-runtime`(기본값), `cli`, `ide`(이전 호스트, 업스트림에서 중단되어 폴백 전용) 중 하나이며 `kiroCliVersion` 기본값은 `3.10.2`입니다. 자격 증명 파일에는 선택적으로 `provider`(`social`, `builder_id`, `idc`, `api_key`), `profileArn`, 계정별 `endpoint`(같은 값, 전역 설정보다 우선)를 지정할 수 있습니다.
+`upstreamEndpoint`는 `ide-runtime`(기본값), `cli`, `ide`(이전 호스트, 업스트림에서 중단되어 예비용) 중 하나이며 `kiroCliVersion` 기본값은 `3.10.2`입니다. 자격 증명 파일에는 선택적으로 `provider`(`social`, `builder_id`, `idc`, `api_key`), `profileArn`, 계정별 `endpoint`(같은 값, 전역 설정보다 우선)를 지정할 수 있습니다.
 
 - `logCapacity`: 실시간 로그 링 버퍼 개수, `>0`이면 로그 캡처 활성화(관리 패널 로그 페이지 재생/SSE), `0`이면 비활성화(로그 엔드포인트 503 반환); 기본값 `5000`.
 - `kiroVersion`/`systemVersion`/`nodeVersion`: 업스트림 요청에 사용하는 클라이언트 버전 번호, 설정에서 주입.
@@ -464,13 +465,13 @@ resp = client.chat.completions.create(
 
 1. **외부 배포 시 반드시 `API_KEY`와 `ADMIN_API_KEY` 설정**: `API_KEY`를 비워두면 프로토콜 엔드포인트가 개방 액세스됩니다(시작 시 경고). `adminApiKey`/`apiKey`를 모두 설정하지 않으면 `/api/admin/*`도 똑같이 개방되어 자격 증명, API-KEY, 인증 설정을 누구나 바꿀 수 있습니다. `/admin`, `/user` 패널 본체는 언제나 인증이 걸려 있지 않습니다(실제 게이트는 그 뒤의 `/api/**` 인터페이스에 있습니다); 베어메탈 배포 시 `HOST=0.0.0.0` 변경에 주의하십시오.
 
-2. **사용 가능한 모델은 계정 구독 등급에 따라 결정**: 무료 등급(KIRO FREE)은 일반적으로 `claude-sonnet-4.5`만 허용합니다; 지원되지 않는 모델을 요청하면 `400`(`INVALID_MODEL_ID`)을 반환하며, 무모하게 재시도하거나 계정을 오손시키지 않습니다.
+2. **사용 가능한 모델은 계정 구독 등급에 따라 결정**: 무료 등급(KIRO FREE)은 일반적으로 `claude-sonnet-4.5`만 허용합니다. 계정이 요청한 모델을 지원하지 않으면 다른 계정으로 재시도하고, 모든 계정이 지원하지 않을 때만 `400`(`INVALID_MODEL_ID`)을 반환합니다. 계정 상태에는 영향이 없습니다.
 
-3. **토큰 자가 치유**: 토큰 만료 시 메모리 내에서 자동 갱신하고 `credentials.json`에 원자적으로 저장합니다; 진짜 자격 증명 무효만 영구 비활성화하고, 쿼터/리스크 컨트롤/스로틀은 일률적으로 쿨다운 자가 치유합니다.
+3. **토큰 자가 치유**: 토큰 만료 시 메모리 내에서 자동 갱신하고 `credentials.json`에 원자적으로 저장합니다. 진짜 자격 증명 무효만 영구 비활성화합니다. 스로틀 같은 일시적 실패는 쿨다운 후 자동으로 복구되고, 한도가 소진되었거나 업스트림이 정지한 계정은 사용이 중지됩니다.
 
 4. **스트리밍 출력**: 네 가지 프로토콜 모두 스트리밍을 지원합니다; `stream:false`일 때도 서비스 내부에서는 여전히 이벤트 스트림을 디코딩하고, 수집 완료 후 전체 JSON을 한 번에 반환합니다. 업스트림 오류나 스트림 도중의 전송 중단이 발생하면 해당 프로토콜의 오류 이벤트로 스트림을 끝내며, 정상 완료로 위장하지 않습니다; `max_tokens` 도달이나 컨텍스트 소진으로 잘린 경우에도 그 잘림 사유를 그대로 보고합니다.
 
-5. **네트워크 환경**: 배포 서버는 AWS CodeWhisperer/Kiro 엔드포인트(`*.amazonaws.com`)에 액세스할 수 있어야 합니다.
+5. **네트워크 환경**: 배포 서버는 `*.kiro.dev`(기본 엔드포인트)와 `*.amazonaws.com`에 액세스할 수 있어야 합니다. 대화형 로그인은 `*.awsapps.com`도 사용합니다.
 
 ---
 
@@ -491,7 +492,7 @@ kiro2api/
 │   │   └── gemini/                 #   Gemini 네이티브 v1beta
 │   ├── kiro/                       # Kiro 데이터 플레인
 │   │   ├── pool.rs                 #   계정 풀(부하 분산 + 실패 분류 + 쿨다운)
-│   │   ├── provider.rs             #   업스트림 발송 + 엔드포인트 폴백
+│   │   ├── provider.rs             #   업스트림 요청 발송
 │   │   ├── convert.rs              #   모델 매핑 + 요청/응답 변환
 │   │   ├── ensure_fresh.rs / refresh.rs  # 토큰 싱글플라이트 갱신
 │   │   ├── eventstream/            #   AWS eventstream 프레임 디코딩
@@ -522,10 +523,10 @@ kiro2api/
 - [x] 4개 프로토콜 프런트엔드(OpenAI / Anthropic / OpenAI-Responses / Gemini)
 - [x] Anthropic Messages 중추 모 포맷 + 통합 중계 코어
 - [x] 스트리밍(SSE) + 함수 호출 실전달 + 이미지 멀티모달
-- [x] Kiro 계정 풀(다중 계정 라운드로빈, 단계별 쿨다운, 부하 분산)
+- [x] Kiro 계정 풀(다중 계정 스케줄링, 실패 시 쿨다운, 부하 분산)
 - [x] 토큰 싱글플라이트 자동 갱신 + 원자적 저장
-- [x] 엔드포인트 폴백(Kiro/CodeWhisperer/AmazonQ) + 크로스 계정 재시도
-- [x] body-aware 실패 분류(영구 무효만 비활성화, 나머지는 쿨다운 자가 치유)
+- [x] 실패 시 백오프 + 다른 계정으로 재시도
+- [x] body-aware 실패 분류(자격 증명 무효는 영구 비활성화, 일시적 실패는 쿨다운 후 복구, 한도 소진은 사용 중지)
 - [x] 통합 인증 게이트(Bearer / x-api-key / x-goog-api-key / 쿼리 키 `?api_key=`·`?token=`·`?key=`)
 - [x] 웹 관리 패널(자격 증명/로그인/API-KEY/사용량/로그/잔액/설정)
 - [x] 사용자 패널(보유자가 자신의 API-KEY로 로그인)
@@ -557,7 +558,7 @@ kiro2api는 주로 개인이 유지 관리하며, 코드, 문서, 수정 또는 
 
 ## 🙏 감사의 말
 
-[Issues](https://github.com/xwteam/kiro2api/issues)에서 버그 재현, 로그, 호환성 피드백, 기능 제안을 제출해 주신 모든 사용자에게 감사드립니다. 이러한 피드백이 계정 풀, 토큰 자가 치유, 엔드포인트 폴백, 다중 프로토콜 호환, 웹 패널 등 핵심 기능의 발전을 직접적으로 이끌었습니다.
+[Issues](https://github.com/xwteam/kiro2api/issues)에서 버그 재현, 로그, 호환성 피드백, 기능 제안을 제출해 주신 모든 사용자에게 감사드립니다. 이러한 피드백이 계정 풀, 토큰 자가 치유, 실패 시 재시도, 다중 프로토콜 호환, 웹 패널 등 핵심 기능의 발전을 직접적으로 이끌었습니다.
 
 ---
 

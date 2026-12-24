@@ -85,6 +85,14 @@ pub fn tool_use_start(index: u32, id: &str, name: &str) -> SseEvent {
     )
 }
 
+/// `content_block_start`:内容块原样给出(服务端工具调用、搜索结果等不走增量的块)。
+pub fn block_start(index: u32, content_block: serde_json::Value) -> SseEvent {
+    SseEvent::new(
+        "content_block_start",
+        json!({ "type": "content_block_start", "index": index, "content_block": content_block }),
+    )
+}
+
 /// `content_block_delta` / `input_json_delta`:工具入参的一段部分 JSON 文本(累计拼接成完整入参)。
 pub fn input_json_delta(index: u32, partial_json: &str) -> SseEvent {
     SseEvent::new(

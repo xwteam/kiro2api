@@ -82,7 +82,7 @@ curl http://localhost:8080/openai/v1/models \
 
 **レスポンス:**
 
-3 プロトコル共通のカタログ（17 件）を定義順にそのまま返します。`object` は常に `"model"`、`created` は定数 `1700000000`、`owned_by` は定数 `"kiro2api"` です（いずれもハードコードで、時計も上流も読みません）。
+3 プロトコル共通のカタログ（18 件）を定義順にそのまま返します。`object` は常に `"model"`、`created` は定数 `1700000000`、`owned_by` は定数 `"kiro2api"` です（いずれもハードコードで、時計も上流も読みません）。
 
 ```json
 {
@@ -95,6 +95,7 @@ curl http://localhost:8080/openai/v1/models \
     {"id": "claude-opus-4.6", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.7", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-opus-4.8", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
+    {"id": "claude-opus-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-haiku-4.5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "claude-fable-5", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
     {"id": "deepseek-3.2", "object": "model", "created": 1700000000, "owned_by": "kiro2api"},
@@ -114,7 +115,7 @@ curl http://localhost:8080/openai/v1/models \
 > - `opus` / `GPT` などのモデルはより上位の階層が必要です。
 > - サポートされていないモデルをリクエストすると、静かに失敗するのではなく明確に `400`（`INVALID_MODEL_ID`）を返します。
 >
-> ⚠️ 各プロトコルの `/models` が返すのは**バイナリに焼き込まれた共通カタログ**（17 件）です。`GET /v1/models`（= `/openai/v1/models`）・`GET /claude/v1/models`・`GET /v1beta/models`（= `/gemini/v1beta/models`）の 3 つは**同じ id を同じ並び順**で返し、違うのは各プロトコルの形式だけです。アカウントプールもサブスクリプション階層も参照せず、時計も上流も読みません。
+> ⚠️ 各プロトコルの `/models` が返すのは**バイナリに焼き込まれた共通カタログ**（18 件）です。`GET /v1/models`（= `/openai/v1/models`）・`GET /claude/v1/models`・`GET /v1beta/models`（= `/gemini/v1beta/models`）の 3 つは**同じ id を同じ並び順**で返し、違うのは各プロトコルの形式だけです。アカウントプールもサブスクリプション階層も参照せず、時計も上流も読みません。
 >
 > このカタログの id は**すべて中継側が解釈できる**ため、「一覧を引いて、返ってきた id をそのまま指定する」という標準的な流儀が成立します。ただし**利用可否の保証にはなりません**——名前の解決に成功しても、階層が足りないモデルは上流が拒否するため `400`（`INVALID_MODEL_ID`）になり得ます。`400` には別物が 2 つある点に注意してください：**中継が名前を解決できない**場合（メッセージはソース上の文字列そのままで `无法识别的模型名: <name>`）と、**名前は解決できたが当該アカウントの階層で提供されない**場合（上流の `INVALID_MODEL_ID`）です。カタログの id が返すのは常に後者だけです。
 >
@@ -277,7 +278,6 @@ curl -X POST http://localhost:8080/openai/v1/responses \
 > ⚠️ 上記**以外**の `type`（`reasoning`、`local_shell_call` など Responses 側の生成物）は**その項目だけスキップ**され、リクエスト全体が拒否されることはありません。マルチターンではクライアントが直前の `output` をそのまま送り返すため、この種の項目は必ず含まれます。エラー扱いだと**一巡目は通り二巡目で必ず落ちる**状態でした（v0.7.1 で修正）。
 > ⚠️ **`tools` 配列内の組み込みツールは破棄されます。** OpenAI 仕様では `tools` に `type:"function"` 以外に `web_search`、`local_shell`、`file_search` などの**組み込みツール**も含まれます。これらは OpenAI 側のサービスが実行するもので、**仕様上 `name` フィールドを持ちません**。本サーバーの中枢には等価物がなく代理実行もできないため、**解析したうえで破棄し WARN を記録**します（`responses_builtin_tool_dropped`、`tool_type` 付き）。リクエスト自体は失敗しません（v0.7.1 より前は `400 tools[N]: missing field name` となり、組み込みツール一つでターン全体が失敗していました）。**影響**: モデルはその組み込み機能（ウェブ検索など）を利用できません。`name` を持つ `function` / `custom` ツールは従来どおり有効で、`parameters` は省略可能（空オブジェクトスキーマとして扱われます）。
 
-
 **サポートされていません（暗黙の無視ではなく明示的エラー）:** `previous_response_id` — 本サーバーはサーバー側で会話状態を保持しません。指定した場合、黙って無視するのではなく 400 の `invalid_request_error` を返します。毎回のリクエストで会話全体を `input` に含めて送信してください（Codex CLI は既にこの方式で動作しています）。
 
 **レスポンス（非ストリーミング）:**
@@ -381,7 +381,7 @@ Anthropic Claude SDK と互換性のあるエンドポイントです（内部�
 
 ### GET /claude/v1/models
 
-Anthropic 形式のモデル一覧を取得します（OpenAI の `/v1/models` との衝突を避けます）。中身は他の 2 プロトコルの `/models` と**同一の共通カタログ**（17 件・同じ並び順）で、違うのは形式だけです（[GET /openai/v1/models](#get-openaiv1models) の注記を参照）。`display_name` はカタログの表示名、`created_at` は全件に同じ定数 `2026-01-01T00:00:00Z` が入ります。`has_more` は常に `false`、`first_id` / `last_id` はこの一覧の先頭と末尾の id（それぞれ `claude-sonnet-4.5` と `gpt-5.6-sol`）です。
+Anthropic 形式のモデル一覧を取得します（OpenAI の `/v1/models` との衝突を避けます）。中身は他の 2 プロトコルの `/models` と**同一の共通カタログ**（18 件・同じ並び順）で、違うのは形式だけです（[GET /openai/v1/models](#get-openaiv1models) の注記を参照）。`display_name` はカタログの表示名、`created_at` は全件に同じ定数 `2026-01-01T00:00:00Z` が入ります。`has_more` は常に `false`、`first_id` / `last_id` はこの一覧の先頭と末尾の id（それぞれ `claude-sonnet-4.5` と `gpt-5.6-sol`）です。
 
 **リクエスト:**
 
@@ -402,6 +402,7 @@ curl http://localhost:8080/claude/v1/models \
     {"type": "model", "id": "claude-opus-4.6", "display_name": "Claude Opus 4.6", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "claude-opus-4.7", "display_name": "Claude Opus 4.7", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "claude-opus-4.8", "display_name": "Claude Opus 4.8", "created_at": "2026-01-01T00:00:00Z"},
+    {"type": "model", "id": "claude-opus-5", "display_name": "Claude Opus 5", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "claude-haiku-4.5", "display_name": "Claude Haiku 4.5", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "claude-fable-5", "display_name": "Claude Fable 5", "created_at": "2026-01-01T00:00:00Z"},
     {"type": "model", "id": "deepseek-3.2", "display_name": "DeepSeek 3.2", "created_at": "2026-01-01T00:00:00Z"},
@@ -509,7 +510,7 @@ Google Gemini API と互換性のあるエンドポイントです。**すべて
 
 ### GET /gemini/v1beta/models
 
-モデル一覧を取得します。中身は他の 2 プロトコルの `/models` と**同一の共通カタログ**（17 件・同じ並び順）で、違うのは形式だけです（[GET /openai/v1/models](#get-openaiv1models) の注記を参照）。各エントリが持つのは `name`（`models/` を前置した id）と `supportedGenerationMethods`（全件で同じ 2 要素の定数）だけで、`displayName` は出力されず（カタログに表示名はありますが Gemini 形式では常に省略されます）、`description` / `inputTokenLimit` / `outputTokenLimit` といったフィールドもありません。
+モデル一覧を取得します。中身は他の 2 プロトコルの `/models` と**同一の共通カタログ**（18 件・同じ並び順）で、違うのは形式だけです（[GET /openai/v1/models](#get-openaiv1models) の注記を参照）。各エントリが持つのは `name`（`models/` を前置した id）と `supportedGenerationMethods`（全件で同じ 2 要素の定数）だけで、`displayName` は出力されず（カタログに表示名はありますが Gemini 形式では常に省略されます）、`description` / `inputTokenLimit` / `outputTokenLimit` といったフィールドもありません。
 
 **リクエスト:**
 
@@ -530,6 +531,7 @@ curl http://localhost:8080/gemini/v1beta/models \
     {"name": "models/claude-opus-4.6", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/claude-opus-4.7", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/claude-opus-4.8", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
+    {"name": "models/claude-opus-5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/claude-haiku-4.5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/claude-fable-5", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
     {"name": "models/deepseek-3.2", "supportedGenerationMethods": ["generateContent", "streamGenerateContent"]},
@@ -667,7 +669,7 @@ Authorization: Bearer <adminApiKey>
 
 ### PUT /api/admin/config/client-identity
 
-3 フィールドはすべて省略可能です。バージョンは空でない ASCII 数字 3 組をドットで区切り（例 `1.4.178`）、端点は `ide` / `cli` のみ。検証失敗は 400 `{"error":"invalid client identity"}`、設定の読書き失敗は 500。リクエストで指定した項目だけを書き込み、他の項目とキーはそのまま保持します。実行中の設定は変わらず、再起動後に反映されます。応答は `GET` と同じです。IDE の版だけでは新サービスに切り替わらず、CLI の選択が必要です。
+3 フィールドはすべて省略可能です。バージョンは空でない ASCII 数字 3 組をドットで区切り（例 `1.4.178`）、端点は `ide-runtime` / `ide` / `cli` のみ。検証失敗は 400 `{"error":"invalid client identity"}`、設定の読書き失敗は 500。リクエストで指定した項目だけを書き込み、他の項目とキーはそのまま保持します。実行中の設定は変わらず、再起動後に反映されます。応答は `GET` と同じです。IDE の版を変えるだけでは端点は切り替わりません。切り替えるには `upstreamEndpoint` を変更してください。
 
 ```http
 PUT /api/admin/config/client-identity
@@ -724,11 +726,15 @@ curl http://localhost:8080/api/admin/credentials \
 
 > **`failureCount` は累計失敗数、`throttleCount` はスロットルイベント数です。** 以前は入れ違っており、利用停止アカウントが「スロットル 1、失敗 0」と表示されていました。
 
-`statusReason` は**直近の失敗理由**を示します(`none` / `banned` = 上流による利用停止 / `quota` / `token_expired` / `throttled` / `refresh_denied`)。
+`statusReason` は**アカウントが現在使えない理由、または直近の失敗理由**を示します(`none` / `banned` = 上流による利用停止 / `quota` / `token_expired` / `throttled` / `refresh_denied`)。
 
-> **`banned` はアカウントを実際にプールから外します**。他の理由は表示にのみ影響します。クールダウンはタイマーであり時間が経てば自動的に戻りますが、利用停止は上流が下した判断(原文は「アカウントをロックしました。本人確認のためサポートへご連絡ください」)であり、待っても解除されません。タイマーだけで復帰させると、クールダウンが明けた瞬間に再び選ばれ、再び失敗し、再びクールダウン——実リクエストを消費し続ける一方で `available` はそれを利用可能として数えます。パネルは「利用停止」と表示し、カウントは問題なしと言う、互いに矛盾する二つの数字です。したがって利用停止アカウントは選択されず、`available` にも数えられず、`healthStatus` は `unhealthy` を返します。自然回復はしません(ラベルを消すはずの成功が永遠に訪れないため)。**唯一の復帰手段はパネルの「リセット」**です(`POST /api/admin/credentials/{id}/reset`、この判断も併せてクリアされます)。他の理由は従来どおり次回の成功時にクリアされます。この判断は `credentials.json`(`statusReason` キー)に永続化され、起動時に復元されます。メモリ上だけに置くと、デプロイのたびに消えてアカウントが黙ってプールへ戻ってしまうためです。**strike 数とクールダウン期限は引き続き永続化しません**。あれらはタイマーであり、ゼロから始まってもアカウントを少し早く再試行するだけです。判断は違います——プールに入れるかどうかを決めるものだからです。
-
-
+> **次のアカウントは選択されず、`available` にも数えられません：**
+> - `banned`：上流がアカウントを停止しています。この判定は `credentials.json` に保存されて再起動後も有効で、「リセット」でのみ解除できます。
+> - `quota`：枠を使い切っています。回復時刻は保存され、それまでは再起動しても選択されません。時刻を過ぎると自動で復帰します。ただし、リクエストの処理中に枠切れで停止したアカウントは、「リセット」または再起動も必要です。どちらもしない場合は、他に選べるアカウントがなくなったときに自動で再試行されます。
+> - 理由の明確でない `401` / `403` が 2 回連続：使用を停止し、「リセット」または再起動で復帰します。他に選べるアカウントがなくなったときも自動で再試行されます。
+> - クールダウン中：`429`、`5xx`、ネットワークエラーは一時的な失敗としてバックオフ後に再試行します。3 回連続で失敗すると 90 秒のクールダウンに入り、経過後に自動で復帰します。上記の `401` / `403` とは共通のカウンターで数え、一度成功すると 0 に戻ります。カウンターは保存されません。
+>
+> 「リセット」は `POST /api/admin/credentials/{id}/reset` です。その他の `statusReason` は表示用で、次に成功すると消えます。
 
 > **v0.21.0: IDE 新接続先エンドポイント(既定)**
 >
@@ -740,7 +746,7 @@ curl http://localhost:8080/api/admin/credentials \
 > - 旧 IDE クライアントは上流で無効化され、更新が必須です。既定値は IDE `1.7.25`、Node `24.22.1`、対話 SDK `1.0.44`。`config.json` に `"kiroVersion": "0.11.107"` を明示している場合は変更または削除してください。
 > - Social / Builder ID は起動時に既定の `profileArn` をオフラインで補完します。企業 IAM Identity Center で欠けている場合は `ListAvailableProfiles` で検索し、1 件なら採用、複数なら警告して先頭を採用、0 件なら設定エラーとします。結果は認証情報に保存され、管理者が手動設定することもできます。
 > - クライアントのバージョン非対応は全体のエラーです。再試行・アカウント切替・失敗加算をせず、各プロトコルの形式で 400 を返し、error ログに記録して今回の実行中の直近時刻をパネルに表示します。`profileArn` の欠落・無効・見つからない場合は、そのアカウントだけの問題として失敗に数えず次のアカウントで再試行し、全アカウントで失敗したときだけ 400 を返します。「見つからない」結果は 10 分間、照会の通信失敗は 30 秒間再利用し（アカウントを変更すると無効化）、照会で 401/403 が返ったらまずトークンを強制更新して 1 回だけ再照会します。
-> - CLI エンドポイントは任意です。`upstreamEndpoint` の既定は `ide` で、`cli` に設定すると対話、Web 検索、モデル一覧、残高が新サービスを使います。トークン更新は従来どおりです。対話・モデル一覧・残高は動作確認済みです。
+> - CLI エンドポイントは任意です。`upstreamEndpoint` を `cli` に設定すると対話、Web 検索、モデル一覧、残高が新サービスを使います。トークン更新は従来どおりです。対話・モデル一覧・残高は動作確認済みです。
 > - 管理パネルで公式 IDE / CLI 最新版の確認、古い版の強調表示、識別情報の保存が可能です。再起動後に反映されます。API は実行中の値と再起動待ちの保存値（`saved`、`restartRequired`）の両方を返し、パネルは保存値を編集して変更した項目だけを送信します。IDE の版番号だけではサービスは切り替わりません。
 >
 > **v0.19.0:ストリーミングの再試行、アカウント状態と使用量記録**
@@ -798,7 +804,8 @@ curl http://localhost:8080/api/admin/credentials \
 >   `nextResetAt` を優先。管理画面の「リセット」でこの印は消えます。
 > - **サーバー側組み込み検索 `web_search` が実際に動作します**。このツールだけを宣言した場合、
 >   本サービスがリクエストを横取りして上流 MCP 端点を呼び、`server_tool_use` と
->   `web_search_tool_result` の 2 つのコンテンツブロックを返します。他のツールと混在する場合は
+>   `web_search_tool_result` の 2 つのコンテンツブロックを返します。`stream: true` の場合は SSE イベント
+>   ストリームで返します(v0.23.3 以降)。他のツールと混在する場合は
 >   横取りしません(どれを呼ぶかはモデルが決めるため)。検索失敗時は 5xx ではなく空結果を返します。
 > **v0.14.0**:`tlsBackend` を設定で切り替えられます(`native-tls` 既定 / `rustls`、再起動で反映)。
 > 自己署名 CA のプロキシ配下ではどちらか一方しかハンドシェイクできないことが多いためです。
@@ -809,8 +816,8 @@ curl http://localhost:8080/api/admin/credentials \
 > (従来は中国語を約 3 倍過小評価)、ストリーミングの入力トークンも従来の **0 固定**から推定値へ。
 > モデル一覧に **`context_window`** を追加し、`max_tokens` と分離しました。
 > **v0.12.0:選択の優先度と、異なる階層の混在** —— `priority`(小さいほど優先)が**実際に
-> 選択へ影響するようになりました**(従来は `weight` の別名で無効)。**インポートしたアカウント
-> は一律 `999`**(最低)、必要なら手動で設定します。階層が混在する場合、`/v1/models` は全
+> 選択へ影響するようになりました**(従来は `weight` の別名で無効)。**`priority` を指定しない
+> アカウントは一律 `999`** で、追加・インポート時に指定するか手動で設定します。階層が混在する場合、`/v1/models` は全
 > アカウントの**和集合**を返します。本サービスは非対応のアカウントを自動的に読み飛ばし、
 > **どのアカウントでも提供されない**場合にのみ `400` を返します。
 > **v0.11.0 でのツール契約の変更:** `tools[].type` を受け付けます(サーバー側組み込みツールは
@@ -825,21 +832,12 @@ curl http://localhost:8080/api/admin/credentials \
 > を指定するとそのアカウントは明示的に直結します。`http://` / `https://` / `socks5://` に対応。
 > 同一アカウントの**データプレーン、トークン更新、残量照会、モデル一覧、バックグラウンド更新は
 > すべて同じ出口**を使います。
-> **v0.10.0 以降、使用不可と判定されたアカウントは自動的にはプールへ戻りません。** 以前は
-> `banned` のみがそうでした:枠の使い切り(402)は 30 分、明確な失効シグナルのない 401/403 が
-> 2 回続いた場合は 5 分のクールダウンを経て、いずれもローテーションへ復帰していました。
-> そのため、必ず失敗するアカウントを繰り返し再試行していました。現在この 2 種類は `banned` と
-> 同様に使用を停止します。`banned` との違いは**永続性**です:こちらはメモリ上のみで、再起動
-> または「リセット」で復活します(上流の一時的な権限の揺らぎを恒久的な損失にしないため)。
-> `banned` は `statusReason` としてディスクに保存されます。
-> 429 はこの対象外です — 一時的なスロットリングとして再分類されました(バックオフして再試行、
-> アカウントへのペナルティなし)。
 
-> **注意**: プールはリクエストごとにアカウントを選ぶため、「現在のアカウント」という永続的な状態は存在しません。`currentId` は常に `-1`、各行の `isCurrent` は常に `false` を返します（どちらも将来のスティッキー選択モード用の予約フィールドです）。この 2 つで分岐しないでください。
+> **注意**: `priority` モードでは同じアカウントを使い続け、`isCurrent` が使用中のアカウントを示します。起動後に最初のリクエストを処理する前や `balanced` モードでは意味を持ちません。トップレベルの `currentId` は常に `-1` なので使用しないでください。
 
 ### POST /api/admin/credentials
 
-追加・変更・一括インポートでは `provider`（`social`、`builder_id`、`idc`、`api_key`）と `profileArn` を任意で指定できます。一括インポートは内部の `credentials` が外側より優先され、未知の `provider` は無視されます。アカウント単位の `endpoint`（`ide` / `cli`）は認証情報ファイルのみで指定でき、全体設定より優先されます。これらの管理 API は受け付けません。一覧の `hasProfileArn` は有無のみを示します。
+追加・変更・一括インポートでは `provider`（`social`、`builder_id`、`idc`、`api_key`）と `profileArn` を任意で指定できます。一括インポートは内部の `credentials` が外側より優先され、未知の `provider` は無視されます。アカウント単位の `endpoint`（`ide-runtime` / `ide` / `cli`）は認証情報ファイルのみで指定でき、全体設定より優先されます。これらの管理 API は受け付けません。一覧の `hasProfileArn` は有無のみを示します。
 
 新しいアカウント認証情報をプールに追加して永続化します。
 
@@ -863,7 +861,6 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 **`kiroApiKey` があれば `authMethod` の記載に関わらず API Key として扱います** —— `idc` を宣言しつつキーを持つ場合、「clientId と clientSecret は必須」の検証に落ち、本来完全な資格情報が不備と判定されてしまうためです。
 
 逆に `authMethod: api_key` を宣言しながら `kiroApiKey` が無い資格情報は自己矛盾です:提示できる bearer が無いのに API Key 資格情報と判定されるため更新もされず、アカウントを跨ぐ再試行の中で毎回同じ箇所で失敗し続けます。この種の資格情報は**読み込み時に無効化**され、**「リセット」でも復活しません** —— リセットは strike・クールダウン・判定を消すだけで設定自体は変わらず、復活しても同じ失敗に戻るだけです。設定を修正して再起動してください。
-
 
 **リクエスト:**
 
@@ -890,11 +887,11 @@ curl -X POST http://localhost:8080/api/admin/credentials \
 }
 ```
 
-`refreshToken` がすでにプールにある場合は新規追加されず、`message` が `"credential already exists"`、`duplicate` が `true`、`credentialId` は**既存アカウントの id** になります（`email` は不明なら省略されます）。
+同じ `refreshToken` または `kiroApiKey` のアカウントがすでにプールにある場合は新規追加されず、送信した内容も保存されません。`message` が `"credential already exists"`、`duplicate` が `true`、`credentialId` は**既存アカウントの id** になります（`email` は不明なら省略されます）。
 
 ### PUT /api/admin/credentials/{id}
 
-追加・変更・一括インポートでは `provider`（`social`、`builder_id`、`idc`、`api_key`）と `profileArn` を任意で指定できます。一括インポートは内部の `credentials` が外側より優先され、未知の `provider` は無視されます。アカウント単位の `endpoint`（`ide` / `cli`）は認証情報ファイルのみで指定でき、全体設定より優先されます。これらの管理 API は受け付けません。一覧の `hasProfileArn` は有無のみを示します。
+追加・変更・一括インポートでは `provider`（`social`、`builder_id`、`idc`、`api_key`）と `profileArn` を任意で指定できます。一括インポートは内部の `credentials` が外側より優先され、未知の `provider` は無視されます。アカウント単位の `endpoint`（`ide-runtime` / `ide` / `cli`）は認証情報ファイルのみで指定でき、全体設定より優先されます。これらの管理 API は受け付けません。一覧の `hasProfileArn` は有無のみを示します。
 
 既存のアカウント認証情報を更新します。
 
@@ -927,7 +924,7 @@ curl -X DELETE http://localhost:8080/api/admin/credentials/12345 \
 
 ### POST /api/admin/credentials/{id}/disabled
 
-アカウントの有効/無効を切り替えます。
+アカウントの有効/無効を切り替えます。即座に反映され、`credentials.json` に保存されるため、再起動後も維持されます。
 
 **リクエスト:**
 
@@ -949,7 +946,7 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/disabled \
 
 ### POST /api/admin/credentials/{id}/priority
 
-アカウントの優先度を設定します（`balanced` 負荷分散で使用）。優先度は**プール内の重みそのもの**で、大きいほど多くのトラフィックが割り当てられます。1 未満の値は 1 に丸められます。
+アカウントの選択優先度を設定します。**数値が小さいほど優先**され、既定値は `999`、負の値は `0` として扱い、`priority` モードで有効です。重み `weight`（`balanced` モードで大きいほど多くのトラフィックが割り当てられる）とは独立しています。
 
 ボディは `{"priority": <整数>}` のみで、`priority` は必須です（省略すると `422`）。このエンドポイントに独立した `weight` フィールドは**なく**、余分なキーは黙って無視されます。重みを明示的に設定したい場合は `PUT /api/admin/credentials/{id}` に `{"weight": N}` を渡してください。
 
@@ -964,13 +961,13 @@ curl -X POST http://localhost:8080/api/admin/credentials/12345/priority \
 
 ### POST /api/admin/credentials/{id}/reset
 
-アカウントの失敗カウント/クールダウンをクリアします。
+連続失敗カウントとクールダウンをクリアし（累計の `failureCount` は変わりません）、枠切れ、認証失敗、上流による停止で使えなくなったアカウントを復帰させます。管理者が無効化したアカウントと、認証情報の失効で永久に無効化されたアカウントには影響しません。
 
 ### POST /api/admin/credentials/batch-import
 
-追加・変更・一括インポートでは `provider`（`social`、`builder_id`、`idc`、`api_key`）と `profileArn` を任意で指定できます。一括インポートは内部の `credentials` が外側より優先され、未知の `provider` は無視されます。アカウント単位の `endpoint`（`ide` / `cli`）は認証情報ファイルのみで指定でき、全体設定より優先されます。これらの管理 API は受け付けません。一覧の `hasProfileArn` は有無のみを示します。
+追加・変更・一括インポートでは `provider`（`social`、`builder_id`、`idc`、`api_key`）と `profileArn` を任意で指定できます。一括インポートは内部の `credentials` が外側より優先され、未知の `provider` は無視されます。アカウント単位の `endpoint`（`ide-runtime` / `ide` / `cli`）は認証情報ファイルのみで指定でき、全体設定より優先されます。これらの管理 API は受け付けません。一覧の `hasProfileArn` は有無のみを示します。
 
-認証情報を一括インポートします。ボディは必ず `data` キーで包む必要があり、裸の配列を POST すると `422` になります。`data` の中身は配列、KAM 形式の `{accounts: [...]}` オブジェクト、単一オブジェクトのいずれでも構いません。各行を個別に正規化/検証/永続化し、行ごとの結果と件数を返します。各行で有効なのは `refreshToken`（必須。空なら当該行は失敗）、`clientId`/`clientSecret`（`idc` 用。片方だけだとその行は失敗）、`email`（無ければ `nickname` で代替）、`nickname`、`machineId`、`priority`（アカウントの `weight` として保存、1 未満は 1 に丸め）、`region`/`authRegion`/`apiRegion`（`apiRegion` > `authRegion`/`region` の順に採用、いずれも無ければ `us-east-1`）です。KAM 形式の `credentials: {…}` 入れ子があれば、その中の `refreshToken`/`clientId`/`clientSecret`/`region` が最優先されます。`accessToken` / `expiresAt` / `profileArn` は正規化時に無視されます。`authMethod` も読まれません——auth は `clientId` と `clientSecret` が揃っていれば `idc`、そうでなければ `social` と自動判定されます。
+認証情報を一括インポートします。ボディは必ず `data` キーで包む必要があり、裸の配列を POST すると `422` になります。`data` の中身は配列、KAM 形式の `{accounts: [...]}` オブジェクト、単一オブジェクトのいずれでも構いません。各行を個別に正規化/検証/永続化し、行ごとの結果と件数を返します。各行で有効なのは `refreshToken`（必須。空なら当該行は失敗）、`clientId`/`clientSecret`（`idc` 用。片方だけだとその行は失敗）、`email`（無ければ `nickname` で代替）、`nickname`、`machineId`、`provider`、`profileArn`、`priority`（小さいほど優先、既定値 `999`）、`weight`（既定値 `1`）、`region`/`authRegion`/`apiRegion`（`apiRegion` > `authRegion`/`region` の順に採用、いずれも無ければ `us-east-1`）です。KAM 形式の `credentials: {…}` 入れ子があれば、その中のフィールドが外側より優先されます（`machineId` も同様）。`email`、`nickname`、`authRegion`、`apiRegion` は外側だけを読み取ります。`accessToken` / `expiresAt` は正規化時に無視されます。`authMethod` も読まれません——auth は `clientId` と `clientSecret` が揃っていれば `idc`、そうでなければ `social` と自動判定されます。
 
 **リクエスト:**
 
@@ -1035,7 +1032,7 @@ curl -X POST http://localhost:8080/api/admin/login/sso-token \
 
 `bearerToken` は改行区切りのテキスト**全体**を 1 つの文字列として渡すフィールドで、サーバー側が 1 行ずつ分割して処理します（上限 200 行）。必須のため、省略すると `422` になります。`region` は任意（既定は `us-east-1`）で、この 2 つ以外のキーは無視されます。
 
-`{added,failed:[{lineIndex,error}]}` を返します。
+`{added,duplicate,failed:[{lineIndex,error}]}` を返します。
 
 ### API キー管理
 
@@ -1060,7 +1057,7 @@ curl -X POST http://localhost:8080/api/admin/login/sso-token \
 | GET | `/api/admin/credentials/{id}/usage/today` | アカウントの当日サマリー |
 | GET | `/api/admin/credentials/{id}/failure-logs` | 直近の失敗イベント |
 | GET | `/api/admin/credentials/{id}/throttle-logs` | 直近のスロットルイベント |
-| GET | `/api/admin/credentials/{id}/balance` | アカウント残高（5 分キャッシュ） |
+| GET | `/api/admin/credentials/{id}/balance` | アカウント残高（5 分キャッシュ）。`quotaExhausted` は枠切れで現在選択できないかどうかを示し、手動「リセット」後は `false` になります（`remaining` はキャッシュの `0` のままの場合があります） |
 | GET | `/api/admin/credits/global` | 全アカウントの残り積分合計（キャッシュのみ） |
 | GET | `/api/admin/usage/daily` | 日次使用量サマリー |
 | GET | `/api/admin/usage/daily/{date}/records` | 指定日の記録 |
@@ -1098,7 +1095,7 @@ curl http://localhost:8080/api/admin/credentials/12345/usage/today \
 
 ### GET /api/admin/credentials/{id}/throttle-logs
 
-アカウントの直近のスロットル（上流 `429`）イベントをページ分割で取得します（新しい順）。`failure-logs`（`401`/`403`）と**同じ形状**です。
+アカウントの直近のスロットルイベント（上流の `429` 応答と、枠切れと判定されたもの）をページ分割で取得します（新しい順）。`failure-logs`（`401`/`403`）と**同じ形状**です。
 
 **リクエスト:**
 
@@ -1278,7 +1275,7 @@ curl http://localhost:8080/api/admin/config \
 
 ### GET /api/admin/models
 
-`display_name` / `type` / `max_tokens` を含むモデル一覧を取得します（フィールド名はパネルに合わせて snake_case）。各アカウントの上流モデル一覧の**和集合**（キャッシュ）を返し、キャッシュが空なら**プロトコル側の `/models` と同じ共通カタログ**（17 件）にフォールバックします。したがってフォールバック時の id 集合はプロトコル側と一致し、違うのは形式だけです（こちらは `display_name` / `type` / `max_tokens` を持ちます）。和集合が非空のときだけ**上流が実際に返した集合**（＝アカウント階層ごとの真の可用性）になり、カタログより広いことも狭いこともあります。
+`display_name` / `type` / `max_tokens` を含むモデル一覧を取得します（フィールド名はパネルに合わせて snake_case）。各アカウントの上流モデル一覧の**和集合**（キャッシュ）を返し、キャッシュが空なら**プロトコル側の `/models` と同じ共通カタログ**（18 件）にフォールバックします。したがってフォールバック時の id 集合はプロトコル側と一致し、違うのは形式だけです（こちらは `display_name` / `type` / `max_tokens` を持ちます）。和集合が非空のときだけ**上流が実際に返した集合**（＝アカウント階層ごとの真の可用性）になり、カタログより広いことも狭いこともあります。
 
 `type` は常に `"chat"`、`created` は定数 `1700000000`。`rate_multiplier` は上流の値がある場合のみ現れます（カタログへのフォールバック時は常に省略）。`max_tokens` は上流が `0`／未提供のとき `200000` に丸められます。和集合が空だった場合、応答はブロックせずに返しつつ、バックグラウンドで上流の実取得を 1 回だけ起動します（プロセス単位のシングルフライト＋ 60 秒クールダウンで制御されるため、同時アクセスで何度も走ることはありません。次回以降のリクエストで動的な一覧に切り替わります）。
 
@@ -1381,7 +1378,7 @@ curl -X PUT http://localhost:8080/api/admin/config/auth-keys \
 ```json
 {
   "masterApiKey": "sk-マスターキーの平文",
-  "version": "0.23.2",
+  "version": "0.23.3",
   "kiroVersion": "1.7.25",
   "rustVersion": "1.90.0",
   "runMode": "Docker",
@@ -1496,8 +1493,8 @@ curl "http://localhost:8080/api/admin/logs/stream?api_key=sk-あなたのキー"
 |---------|--------------|------|
 | GET | `/admin/api/stats` | `{accounts:[…], summary:{total,active,disabled,in_cooldown}}` |
 | GET | `/admin/api/config` | マスキングされた設定 |
-| POST | `/admin/api/accounts/{id}/enable` | 手動での有効化（メモリ上のみ、再起動でファイルの値にリセット） |
-| POST | `/admin/api/accounts/{id}/disable` | 手動での無効化（メモリ上のみ、再起動でファイルの値にリセット） |
+| POST | `/admin/api/accounts/{id}/enable` | 手動での有効化（即座に反映、再起動後も維持） |
+| POST | `/admin/api/accounts/{id}/disable` | 手動での無効化（即座に反映、再起動後も維持） |
 
 `POST /admin/api/accounts/{id}/disable` は [`POST /api/admin/credentials/{id}/disabled`](#post-apiadmincredentialsiddisabled) に `{"disabled": true}` を送るのと**同じプール操作**の旧綴りです（`…/enable` は同じく `{"disabled": false}` 相当）。新旧で違うのは呼び出し方と応答の形だけなので、ここでは重複して仕様を書きません——新しいほうを使ってください。
 
@@ -1511,7 +1508,7 @@ curl "http://localhost:8080/api/admin/logs/stream?api_key=sk-あなたのキー"
 }
 ```
 
-プールに存在しない id は `404`（`{"error":"account not found","id":"…"}`）。なお「メモリ上のみ」という性質は新旧どちらも同じで（両者とも同一のプール操作を呼ぶだけでディスクへは書きません）、旧側だけの制限ではありません。
+プールに存在しない id は `404`（`{"error":"account not found","id":"…"}`）。新旧どちらも即座に反映され、`credentials.json` に保存されて再起動後も維持されます。
 
 ## ユーザー API
 
@@ -1612,7 +1609,7 @@ curl http://localhost:8080/health
 {
   "service": "kiro2api",
   "status": "ok",
-  "version": "0.23.2"
+  "version": "0.23.3"
 }
 ```
 
@@ -1668,7 +1665,7 @@ API エラーは以下のコードで返されます。
 
 ## レート制限
 
-`MAX_RPM_PER_CREDENTIAL` を設定すると、アカウントごとに 1 分あたりのリクエスト上限が適用されます（`0` = 無制限）。上限に達したアカウントは分級クールダウンに入り、リクエストは他のアカウントへ自動的にローテーションされます。すべてのアカウントが利用不可の場合は `503` を返します。
+`MAX_RPM_PER_CREDENTIAL` を設定すると、アカウントごとに 1 分あたりのリクエスト上限が適用されます（`0` = 無制限）。上限に達したアカウントは直近 1 分間のリクエスト数が上限を下回るまで選択されず、リクエストは他のアカウントへ自動的に回されます。すべてのアカウントが利用不可の場合は `503` を返します。
 
 ## タイムアウト
 

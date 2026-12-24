@@ -42,14 +42,14 @@ fn unix_to_rfc3339(secs: u64) -> Option<String> {
         .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
-/// 健康度分级(展示用):禁用 > 封禁 > 冷却(unhealthy)> 有失败 strike(warning)> 健康。
+/// 健康度分级(展示用):禁用 > 封禁 / 额度耗尽 / 冷却(unhealthy)> 有失败 strike(warning)> 健康。
 ///
 /// 封禁不能落到 `healthy`:冷却是计时器,过期即回池,而封禁是上游给的结论,不随时间解除,
 /// 只看计时器的话冷却一过就会误报健康。
 fn health_status(a: &AccountStat) -> &'static str {
     if a.disabled {
         "disabled"
-    } else if a.status_reason == "banned" || a.in_cooldown {
+    } else if a.status_reason == "banned" || a.quota_exhausted || a.in_cooldown {
         "unhealthy"
     } else if a.strikes > 0 {
         "warning"
@@ -90,7 +90,7 @@ pub struct CredentialStatusItem {
     /// 是否设了代理密码。密码本身绝不返回。
     pub has_proxy_password: bool,
     pub health_status: &'static str,
-    /// 最近一次失败的具体原因:`none` / `banned` / `quota` / `token_expired` / `throttled` /
+    /// 当前不可用的原因,或最近一次失败的具体原因(额度未到恢复时刻时为 `quota`,只让位于 `banned`):`none` / `banned` / `quota` / `token_expired` / `throttled` /
     /// `refresh_denied`。`healthStatus` 答"能不能用",本字段答"为什么不能用"
     /// (未禁用时,`banned` 会让前者报 `unhealthy`)。
     pub status_reason: &'static str,
@@ -2237,10 +2237,13 @@ pub struct BalanceView {
     pub remaining: f64,
     pub usage_percentage: f64,
     pub next_reset_at: Option<i64>,
+    /// 账号此刻是否因额度耗尽不可选。余额是最近一次查到的值(可能来自缓存),手动重置之后
+    /// 余额仍是 0 而账号已经放行,两者要分开看。
+    pub quota_exhausted: bool,
 }
 
 impl BalanceView {
-    fn from_snapshot(id: &str, s: &crate::balance::BalanceSnapshot) -> Self {
+    fn from_snapshot(id: &str, s: &crate::balance::BalanceSnapshot, quota_exhausted: bool) -> Self {
         BalanceView {
             id: id_as_number(id),
             subscription_title: s.subscription_title.clone(),
@@ -2249,6 +2252,7 @@ impl BalanceView {
             remaining: s.remaining,
             usage_percentage: s.usage_percentage,
             next_reset_at: s.next_reset_at,
+            quota_exhausted,
         }
     }
 }
@@ -2266,7 +2270,8 @@ pub async fn credential_balance(
     let now = now_unix();
     // 先查缓存
     if let Some(snap) = state.balance.get_fresh(&id, now).await {
-        return Json(BalanceView::from_snapshot(&id, &snap)).into_response();
+        let blocked = state.pool.lock().await.is_quota_exhausted(&id, now);
+        return Json(BalanceView::from_snapshot(&id, &snap, blocked)).into_response();
     }
     // miss/过期:先确认该 id 存在,保持"未知 id → 404"的既有语义。
     //
@@ -2309,7 +2314,8 @@ pub async fn credential_balance(
                 }
             }
             state.balance.put(id.clone(), snap.clone()).await;
-            Json(BalanceView::from_snapshot(&id, &snap)).into_response()
+            let blocked = state.pool.lock().await.is_quota_exhausted(&id, now);
+            Json(BalanceView::from_snapshot(&id, &snap, blocked)).into_response()
         }
         Err(e) => {
             // 余额拉取失败记 WARN(带账号 id 与错误摘要;上游 HTTP 错误另含状态码和短说明),让「查看日志」页看得到活动;
@@ -2850,6 +2856,15 @@ fn normalized_machine_id(raw: Option<String>) -> Result<Option<String>, &'static
     }
 }
 
+/// 选号优先级:显式给了就用给的,没给取缺省值 999。
+///
+/// 默认不猜由谁先顶上——那是运营决策,交给运营者显式设定(面板可改)。它与 `weight` 无关:
+/// 优先级数字越小越优先,权重越大分到的流量越多,不能互相折算。
+fn priority_or_default(p: Option<i64>) -> u32 {
+    p.map(|p| p.clamp(0, u32::MAX as i64) as u32)
+        .unwrap_or(crate::kiro::credential::DEFAULT_PRIORITY)
+}
+
 /// `authMethod` 串 → 枚举;缺省/未知回落 Social(与前端可选默认一致)。
 /// `"idc"`(大小写不敏感)→ Idc,其余 → Social。
 fn parse_auth_method(s: Option<&str>) -> AuthMethod {
@@ -2865,7 +2880,8 @@ fn parse_auth_method(s: Option<&str>) -> AuthMethod {
 /// 入参 `cred.id` 会被池忽略并重新分配。返回 `(id, email, 是否重复)`;
 /// 落盘失败以 `Err` 返回(调用方转 500)。
 ///
-/// **自带去重**:池锁内先查同 `refresh_token` 是否已存在(原子,防 TOCTOU),已存在则不重复
+/// **自带去重**:池锁内先查同一个账号是否已存在(原子,防 TOCTOU;API Key 凭据比 key,其余比
+/// `refresh_token`),已存在则不重复
 /// 添加、不落盘,返回既有 id;新增才落盘。
 ///
 /// #13(lost update)修复:先在 pool 锁临界区内改池(add),随后经
@@ -2878,7 +2894,7 @@ pub async fn add_credential_to_pool_and_persist(
 ) -> anyhow::Result<(String, Option<String>, bool)> {
     let (id, email, is_duplicate) = {
         let mut pool = state.pool.lock().await;
-        match pool.find_id_by_refresh_token(&cred.refresh_token) {
+        match pool.find_duplicate_id(&cred) {
             Some(existing_id) => (existing_id, cred.email.clone(), true),
             None => {
                 let (id, email) = pool.add_credential(cred);
@@ -2958,12 +2974,6 @@ pub async fn add_credential(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "us-east-1".to_string());
 
-    // weight:优先显式 weight,回落 priority(下限 1),再回落 1。
-    let weight = req
-        .weight
-        .or_else(|| req.priority.map(|p| if p < 1 { 1 } else { p as u32 }))
-        .unwrap_or(1);
-
     let cred = Credential {
         quota_reset_unix: None,
         endpoint: None,
@@ -2981,13 +2991,8 @@ pub async fn add_credential(
         machine_id,
         email: req.email.filter(|s| !s.is_empty()),
         nickname: req.nickname.filter(|s| !s.is_empty()),
-        weight,
-        // 选号优先级:显式给了就用给的,没给取缺省值 999。
-        // 默认不猜由谁先顶上——那是运营决策,交给运营者显式设定(面板可改)。
-        priority: req
-            .priority
-            .map(|p| p.clamp(0, u32::MAX as i64) as u32)
-            .unwrap_or(crate::kiro::credential::DEFAULT_PRIORITY),
+        weight: req.weight.unwrap_or(1),
+        priority: priority_or_default(req.priority),
         label: None,
         disabled: false,
         status_reason: None,
@@ -3256,6 +3261,7 @@ struct NormalizedImportItem {
     api_region: Option<String>,
     machine_id: Option<String>,
     priority: Option<i64>,
+    weight: Option<u32>,
 }
 
 /// 从一个 JSON 对象规整出 `NormalizedImportItem`。
@@ -3283,6 +3289,14 @@ fn normalize_import_object(
     let auth_region = s(obj, "authRegion").or_else(|| region.clone());
     let api_region = s(obj, "apiRegion");
 
+    // 数字字段同样是内层优先、回落外层。
+    let num = |k: &str| -> Option<&serde_json::Number> {
+        creds
+            .and_then(|c| c.get(k))
+            .and_then(|v| v.as_number())
+            .or_else(|| obj.get(k).and_then(|v| v.as_number()))
+    };
+
     Some(NormalizedImportItem {
         refresh_token,
         provider: pick("provider")
@@ -3294,8 +3308,11 @@ fn normalize_import_object(
         client_secret: pick("clientSecret"),
         auth_region,
         api_region,
-        machine_id: s(obj, "machineId").or_else(|| creds.and_then(|c| s(c, "machineId"))),
-        priority: obj.get("priority").and_then(|v| v.as_i64()),
+        machine_id: pick("machineId"),
+        priority: num("priority").and_then(|v| v.as_i64()),
+        weight: num("weight")
+            .and_then(|v| v.as_u64())
+            .map(|w| w.min(u32::MAX as u64) as u32),
     })
 }
 
@@ -3443,12 +3460,6 @@ pub async fn import_credentials_batch(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "us-east-1".to_string());
 
-        // weight:回落 priority(下限 1),再回落 1。
-        let weight = item
-            .priority
-            .map(|p| if p < 1 { 1 } else { p as u32 })
-            .unwrap_or(1);
-
         // machineId 同样过写入闸,但这条路**逐项韧性**:导出文件里的 machineId 可能是带
         // 连字符的 UUID,不为这一个字段把整个账号挡在门外 —— 丢掉非法值,按既有优先级处理:
         // 配了合法的全局 machineId 就用全局值,否则由入池冻结派生并写入
@@ -3467,7 +3478,7 @@ pub async fn import_credentials_batch(
         let cred = Credential {
             quota_reset_unix: None,
             endpoint: None,
-            priority: crate::kiro::credential::DEFAULT_PRIORITY,
+            priority: priority_or_default(item.priority),
             id: String::new(),
             access_token: String::new(),
             refresh_token: item.refresh_token,
@@ -3481,7 +3492,7 @@ pub async fn import_credentials_batch(
             machine_id,
             email: item.email.clone(),
             nickname: item.nickname,
-            weight,
+            weight: item.weight.unwrap_or(1),
             label: None,
             disabled: false,
             status_reason: None,
@@ -3915,12 +3926,14 @@ pub struct SsoTokenFailure {
 #[serde(rename_all = "camelCase")]
 pub struct SsoTokenImportResponse {
     pub added: usize,
+    /// 换到的账号已在池里、没有新增的条数。
+    pub duplicate: usize,
     pub failed: Vec<SsoTokenFailure>,
 }
 
 /// `POST /api/admin/login/sso-token`:批量导入。按行拆分(去空行/空白),逐行走设备码
 /// + portal 自动批准换 token 并落库;每行独立成败(上限 200,超出的行记入 failed)。
-/// 返回 `{added,failed[]}`。
+/// 返回 `{added,duplicate,failed[]}`。
 pub async fn login_sso_token(
     State(state): State<MessagesState>,
     Json(req): Json<SsoTokenImportRequest>,
@@ -3945,12 +3958,13 @@ pub async fn login_sso_token(
         .collect();
 
     let mut added = 0usize;
+    let mut duplicate = 0usize;
     let mut failed: Vec<SsoTokenFailure> = Vec::new();
 
     // 上限截断(与 sso_token::redeem_bulk 的 MAX_BULK 一致语义);超出的行标记为 failed。
     const MAX_BULK: usize = 200;
     for (line_index, bearer) in lines.into_iter() {
-        if added + failed.len() >= MAX_BULK {
+        if added + duplicate + failed.len() >= MAX_BULK {
             failed.push(SsoTokenFailure {
                 line_index,
                 error: "exceeded bulk import cap (200)".into(),
@@ -3965,6 +3979,7 @@ pub async fn login_sso_token(
                 let mut cred = minted_to_credential(minted, now);
                 cred.profile_arn = Some(crate::kiro::credential::BUILDER_ID_DEFAULT_PROFILE.into());
                 match add_credential_to_pool_and_persist(&state, cred).await {
+                    Ok((_, _, true)) => duplicate += 1,
                     Ok(_) => added += 1,
                     Err(_) => failed.push(SsoTokenFailure {
                         line_index,
@@ -3979,7 +3994,12 @@ pub async fn login_sso_token(
         }
     }
 
-    Json(SsoTokenImportResponse { added, failed }).into_response()
+    Json(SsoTokenImportResponse {
+        added,
+        duplicate,
+        failed,
+    })
+    .into_response()
 }
 
 /// 登录会话未找到/过期的统一 404。
@@ -6024,13 +6044,12 @@ mod tests {
         assert_eq!(v["success"], true);
         assert_eq!(v["credentialId"], 6); // max(5)+1
         assert_eq!(v["email"], "a@b.com");
-        // 落盘校验:文件里含新凭据(id=6, weight=3 来自 priority)
+        // 落盘校验:文件里含新凭据;优先级不折算成权重,没给权重就是 1。
         let saved = crate::kiro::credential::load(&path).unwrap();
-        assert!(
-            saved
-                .iter()
-                .any(|c| c.id == "6" && c.weight == 3 && c.refresh_token == "rt-new")
-        );
+        assert!(saved.iter().any(|c| c.id == "6"
+            && c.priority == 3
+            && c.weight == 1
+            && c.refresh_token == "rt-new"));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -6175,6 +6194,91 @@ mod tests {
         assert_eq!(c.weight, 9);
         assert_eq!(c.region, "eu-west-1");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// 批量导入与单条新增同一口径:写明的优先级和权重照用,没写取缺省值,两者互不折算。
+    #[tokio::test]
+    async fn batch_import_keeps_priority_and_weight() {
+        let cfg = cfg_with_temp_creds();
+        let path = cfg.credentials_path.clone();
+        let app = admin_api_router(state_with(vec![], cfg));
+        let (st, v) = send(
+            &app,
+            Method::POST,
+            "/api/admin/credentials/batch-import",
+            Some(
+                r#"{"data":[{"refreshToken":"a","priority":5},{"refreshToken":"b","weight":4},{"refreshToken":"c"},{"refreshToken":"d","priority":-1,"weight":2},{"credentials":{"refreshToken":"e","priority":7},"priority":8,"weight":6}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!((st, &v["added"]), (HttpStatusCode::OK, &json!(5)));
+        let saved = crate::kiro::credential::load(&path).unwrap();
+        let got: Vec<_> = saved.iter().map(|c| (c.priority, c.weight)).collect();
+        assert_eq!(got, [(5, 1), (999, 4), (999, 1), (0, 2), (7, 6)]);
+    }
+
+    /// 同一个 API Key 加两次:第二次要报重复,不能变成两个一样的账号。
+    #[tokio::test]
+    async fn adding_the_same_api_key_twice_is_reported_as_duplicate() {
+        let state = state_with(vec![], cfg_with_temp_creds());
+        let pool = state.pool.clone();
+        let app = admin_api_router(state);
+        for (key, duplicate) in [("ksk_a", false), ("ksk_a", true), ("ksk_b", false)] {
+            let (st, v) = send(
+                &app,
+                Method::POST,
+                "/api/admin/credentials",
+                Some(&json!({ "kiroApiKey": key }).to_string()),
+            )
+            .await;
+            assert_eq!(st, HttpStatusCode::OK, "{v}");
+            assert_eq!(v["duplicate"], duplicate, "{key}:{v}");
+        }
+        assert_eq!(pool.lock().await.len(), 2);
+    }
+
+    /// 额度耗尽的账号重启后(停用态没了,只剩恢复时刻)不能显示成健康。
+    #[tokio::test]
+    async fn quota_exhausted_account_is_not_shown_as_healthy_after_restart() {
+        let mut c = cred("7");
+        c.quota_reset_unix = Some(super::now_unix() + 3_600);
+        let state = state_with(vec![c], cfg_with_temp_creds());
+        let snap = crate::balance::BalanceSnapshot {
+            subscription_title: None,
+            current_usage: 100.0,
+            usage_limit: 100.0,
+            remaining: 0.0,
+            usage_percentage: 100.0,
+            next_reset_at: Some(super::now_unix() as i64 + 3_600),
+            fetched_at_unix: super::now_unix(),
+        };
+        state.balance.put("7", snap).await;
+        let app = admin_api_router(state);
+        let quota_exhausted = || async {
+            let (_, v) = get(&app, "/api/admin/credentials/7/balance").await;
+            v["quotaExhausted"].clone()
+        };
+        assert_eq!(quota_exhausted().await, true);
+        let (_, v) = get(&app, "/api/admin/credentials").await;
+        assert_eq!(v["available"], 0);
+        let a = &v["credentials"][0];
+        assert_eq!(a["disabled"], false);
+        assert_eq!(a["healthStatus"], "unhealthy");
+        assert_eq!(a["statusReason"], "quota");
+        let (st, _) = send(
+            &app,
+            Method::POST,
+            "/api/admin/credentials/7/reset",
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(st, HttpStatusCode::OK);
+        // 余额接口还会回缓存里的 0,但要如实说明账号已经放行。
+        assert_eq!(quota_exhausted().await, false);
+        let (_, v) = get(&app, "/api/admin/credentials").await;
+        assert_eq!(v["available"], 1);
+        assert_eq!(v["credentials"][0]["healthStatus"], "healthy");
+        assert_eq!(v["credentials"][0]["statusReason"], "none");
     }
 
     #[tokio::test]
@@ -7738,6 +7842,13 @@ mod tests {
                 .send()
                 .await
                 .expect("请求应当由代理应答");
+            if want == "alice:" {
+                assert_eq!(
+                    on_disk_proxy(&path, "7"),
+                    (some(stored), None, some("old")),
+                    "等于没改的提交不能改写已存的内容"
+                );
+            }
             let head = rx.try_recv().expect("请求应当经过代理");
             let b64 = base64::engine::general_purpose::STANDARD.encode(want);
             assert_eq!(proxy_auth_of(&head), Some(format!("Basic {b64}")), "{body}");
